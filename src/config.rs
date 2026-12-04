@@ -192,6 +192,10 @@ pub struct EncryptionConfig {
     /// Allow the master key to live inside the data directory (discouraged).
     #[serde(default)]
     pub allow_key_in_data_dir: bool,
+    /// Hide the stream/key/namespace metadata inside the envelope as well.
+    /// Recovery then needs the key to index these frames.
+    #[serde(default)]
+    pub encrypt_metadata: bool,
 }
 
 fn default_encryption_mode() -> String {
@@ -204,6 +208,7 @@ impl Default for EncryptionConfig {
             mode: default_encryption_mode(),
             master_key_path: None,
             allow_key_in_data_dir: false,
+            encrypt_metadata: false,
         }
     }
 }

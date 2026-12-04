@@ -35,6 +35,10 @@ fn encrypted_options(data: &Path, key: &Path, mode: EncryptionMode) -> StorageOp
         .cipher(Arc::new(cipher))
 }
 
+fn encrypted_metadata_options(data: &Path, key: &Path, mode: EncryptionMode) -> StorageOptions {
+    encrypted_options(data, key, mode).encrypt_metadata(true)
+}
+
 fn setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data");
@@ -445,6 +449,156 @@ fn repair_with_cipher_handles_a_torn_encrypted_tail() {
         .open()
         .unwrap();
     assert_eq!(string_of(&engine.get("s", "k0").unwrap().unwrap()), "v0");
+}
+
+#[test]
+fn encrypted_metadata_hides_stream_key_and_namespace() {
+    let (_root, data, key) = setup();
+    let engine = encrypted_metadata_options(&data, &key, EncryptionMode::On)
+        .open()
+        .unwrap();
+    engine
+        .namespace(&["acme"])
+        .insert(
+            "secret-stream",
+            "secret-key",
+            DataValue::String("secret-value".into()),
+        )
+        .unwrap();
+    assert!(
+        engine
+            .namespace(&["acme"])
+            .contains_key("secret-stream", "secret-key")
+    );
+    drop(engine);
+
+    let bytes = all_segment_bytes(&data);
+    for needle in [
+        b"acme".as_slice(),
+        b"secret-stream".as_slice(),
+        b"secret-key".as_slice(),
+        b"secret-value".as_slice(),
+    ] {
+        assert!(
+            !bytes.windows(needle.len()).any(|w| w == needle),
+            "metadata/value leaked to disk: {}",
+            String::from_utf8_lossy(needle)
+        );
+    }
+    assert!(
+        frame_flags(&data).iter().any(|f| f & 0x20 != 0),
+        "expected a metadata-encrypted frame"
+    );
+
+    // Keyless open fails closed.
+    let err = match StorageOptions::new(&data).format_version(2).open() {
+        Ok(_) => panic!("opened metadata-encrypted data without a key"),
+        Err(e) => e,
+    };
+    assert!(matches!(
+        err,
+        LivenError::EncryptedPayloadUnsupported { .. }
+    ));
+
+    // With the key, recovery decrypts metadata and indexes the record.
+    let engine = encrypted_metadata_options(&data, &key, EncryptionMode::On)
+        .open()
+        .unwrap();
+    assert!(
+        engine
+            .namespace(&["acme"])
+            .contains_key("secret-stream", "secret-key")
+    );
+    assert_eq!(
+        string_of(
+            &engine
+                .namespace(&["acme"])
+                .get("secret-stream", "secret-key")
+                .unwrap()
+                .unwrap()
+        ),
+        "secret-value"
+    );
+}
+
+#[test]
+fn encrypted_metadata_reads_mixed_with_plaintext_segments() {
+    let (_root, data, key) = setup();
+    {
+        let engine = StorageOptions::new(&data).format_version(2).open().unwrap();
+        engine
+            .append(
+                "plain-stream",
+                "k0",
+                DataValue::String("plain".into()),
+                false,
+            )
+            .unwrap();
+    }
+    {
+        let engine = encrypted_metadata_options(&data, &key, EncryptionMode::On)
+            .open()
+            .unwrap();
+        engine
+            .append(
+                "hidden-stream",
+                "k1",
+                DataValue::String("hidden".into()),
+                false,
+            )
+            .unwrap();
+    }
+
+    let engine = encrypted_metadata_options(&data, &key, EncryptionMode::On)
+        .open()
+        .unwrap();
+    assert_eq!(
+        string_of(&engine.get("plain-stream", "k0").unwrap().unwrap()),
+        "plain"
+    );
+    assert_eq!(
+        string_of(&engine.get("hidden-stream", "k1").unwrap().unwrap()),
+        "hidden"
+    );
+}
+
+#[test]
+fn shredded_tenant_with_encrypted_metadata_is_purged() {
+    let (_root, data, key) = setup();
+    let engine = encrypted_metadata_options(&data, &key, EncryptionMode::On)
+        .segment_size(256)
+        .open()
+        .unwrap();
+    for i in 0..200 {
+        engine
+            .namespace(&["other"])
+            .insert(
+                "notes",
+                &format!("k{i}"),
+                DataValue::String(format!("v{i}")),
+            )
+            .unwrap();
+    }
+    for i in 0..20 {
+        engine
+            .namespace(&["acme"])
+            .insert(
+                "notes",
+                &format!("secret-key-{i}"),
+                DataValue::String(format!("secret-value-{i}")),
+            )
+            .unwrap();
+    }
+    engine.shred_tenant("acme").unwrap();
+    drop(engine);
+
+    let bytes = all_segment_bytes(&data);
+    assert!(!bytes.windows(b"acme".len()).any(|w| w == b"acme"));
+    assert!(
+        !bytes
+            .windows(b"secret-key-0".len())
+            .any(|w| w == b"secret-key-0")
+    );
 }
 
 #[test]

@@ -63,6 +63,8 @@ pub struct LivenConfig {
     pub encryption_master_key_path: Option<std::path::PathBuf>,
     /// Allow the master key to live inside the data directory (discouraged).
     pub encryption_allow_key_in_data_dir: bool,
+    /// Hide stream/key/namespace metadata inside the envelope as well.
+    pub encrypt_metadata: bool,
 }
 
 impl Default for LivenConfig {
@@ -97,6 +99,7 @@ impl Default for LivenConfig {
             encryption_mode: crate::cipher::EncryptionMode::Off,
             encryption_master_key_path: None,
             encryption_allow_key_in_data_dir: false,
+            encrypt_metadata: false,
         }
     }
 }
@@ -170,6 +173,7 @@ impl Liven {
                     .map_err(|e| crate::error::LivenError::Encryption(e.to_string()))?;
                 options = options
                     .encryption_mode(config.encryption_mode)
+                    .encrypt_metadata(config.encrypt_metadata)
                     .cipher(Arc::new(cipher));
             }
             #[cfg(not(feature = "crypto"))]

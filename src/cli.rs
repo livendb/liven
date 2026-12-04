@@ -477,6 +477,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                         .map_err(|e| format!("encryption key error: {e}"))?;
                     options = options
                         .encryption_mode(encryption_mode)
+                        .encrypt_metadata(config.security.encryption.encrypt_metadata)
                         .cipher(Arc::new(cipher));
                 }
                 #[cfg(not(feature = "crypto"))]

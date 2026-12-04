@@ -28,6 +28,10 @@ pub const FLAG_ENCRYPTED_PAYLOAD: u8 = 0x08;
 /// Bit 0x04 is intentionally skipped: the executor uses it as a transient
 /// `Trash` marker and this bit must never appear on disk.
 pub const FLAG_PAYLOAD_V2: u8 = 0x10;
+/// Frame flag: the cleartext metadata prefix (stream/key/namespace) is itself
+/// inside the AEAD envelope. Implies `FLAG_ENCRYPTED_PAYLOAD`. The AAD then
+/// omits the metadata.
+pub const FLAG_ENCRYPTED_METADATA: u8 = 0x20;
 
 /// Bits that describe a record's logical state and are surfaced to clients.
 /// Storage-internal bits (payload layout, future encryption) must never leak
@@ -419,6 +423,9 @@ pub struct StorageEngine {
     /// Whether this engine encrypts new writes. Reads decrypt `0x08` frames
     /// whenever a cipher is configured, regardless of mode.
     pub encryption_mode: EncryptionMode,
+    /// When true, new encrypted frames also hide the metadata prefix
+    /// (stream/key/namespace) inside the envelope.
+    pub encrypt_metadata: bool,
     /// Optional cipher implementation (feature `crypto`). `None` means encrypted
     /// frames cannot be decrypted and are rejected with an actionable error.
     cipher: Option<Arc<dyn Cipher>>,
@@ -495,14 +502,33 @@ fn decode_frame_payload(
     // Only a CRC-valid frame is a genuine encrypted frame; a torn/garbage header
     // is reported as a CRC mismatch above.
     let payload_v2 = flags & FLAG_PAYLOAD_V2 != 0;
-    let parsed = parse_payload_metadata(payload, payload_v2)?;
 
-    let value = if flags & FLAG_ENCRYPTED_PAYLOAD != 0 {
+    if flags & FLAG_ENCRYPTED_PAYLOAD != 0 {
         // Fail closed when this build has no key: the ciphertext cannot be
         // parsed, and silently returning garbage would be worse than an error.
         let Some(cipher) = cipher else {
             return Err(LivenError::EncryptedPayloadUnsupported { segment_id, offset });
         };
+        if flags & FLAG_ENCRYPTED_METADATA != 0 {
+            if cipher.key_shredded(payload) {
+                return Err(LivenError::Encryption(format!(
+                    "payload key for segment {segment_id} offset {offset} has been shredded"
+                )));
+            }
+            let aad = AadContext {
+                seq_id,
+                timestamp,
+                type_tag,
+                flags,
+                payload_len: payload.len() as u32,
+                metadata: &[],
+            };
+            let plaintext = cipher.decrypt(&aad, payload)?;
+            let parsed = parse_payload_metadata(&plaintext, payload_v2)?;
+            let value = decode_value_bytes(type_tag, &plaintext[parsed.value_offset..])?;
+            return record_from_parsed(seq_id, timestamp, type_tag, flags, parsed, value);
+        }
+        let parsed = parse_payload_metadata(payload, payload_v2)?;
         let envelope = &payload[parsed.value_offset..];
         if cipher.key_shredded(envelope) {
             return Err(LivenError::Encryption(format!(
@@ -518,11 +544,23 @@ fn decode_frame_payload(
             metadata: &payload[..parsed.value_offset],
         };
         let plaintext = cipher.decrypt(&aad, envelope)?;
-        decode_value_bytes(type_tag, &plaintext)?
-    } else {
-        decode_value_bytes(type_tag, &payload[parsed.value_offset..])?
-    };
+        let value = decode_value_bytes(type_tag, &plaintext)?;
+        return record_from_parsed(seq_id, timestamp, type_tag, flags, parsed, value);
+    }
 
+    let parsed = parse_payload_metadata(payload, payload_v2)?;
+    let value = decode_value_bytes(type_tag, &payload[parsed.value_offset..])?;
+    record_from_parsed(seq_id, timestamp, type_tag, flags, parsed, value)
+}
+
+fn record_from_parsed(
+    seq_id: u64,
+    timestamp: i64,
+    type_tag: u8,
+    flags: u8,
+    parsed: ParsedPayload<'_>,
+    value: DataValue,
+) -> crate::error::Result<Record> {
     let stream_key = crate::storage::key::StreamKey::from_str(parsed.key)?;
     Ok(Record {
         sequence_id: seq_id,
@@ -559,6 +597,7 @@ pub struct StorageOptions {
     commit_max_batch_size: usize,
     format_version: u8,
     encryption_mode: EncryptionMode,
+    encrypt_metadata: bool,
     cipher: Option<Arc<dyn Cipher>>,
     /// Benchmark/test only (feature `test-hooks`). `"always"` is the durable
     /// default; anything else skips the per-batch `sync_data`.
@@ -598,6 +637,7 @@ impl StorageOptions {
             commit_max_batch_size: 2_048,
             format_version: 2,
             encryption_mode: EncryptionMode::Off,
+            encrypt_metadata: false,
             cipher: None,
             #[cfg(feature = "test-hooks")]
             sync_mode: "always".to_string(),
@@ -702,6 +742,14 @@ impl StorageOptions {
         self
     }
 
+    /// Hide the metadata prefix (stream, key and namespace components) inside
+    /// the envelope as well. Off by default: cleartext metadata lets recovery
+    /// index without decrypting.
+    pub fn encrypt_metadata(mut self, encrypt: bool) -> Self {
+        self.encrypt_metadata = encrypt;
+        self
+    }
+
     /// **Benchmark/test only.** `"always"` (the only durable setting) fsyncs
     /// before acknowledging; any other value skips the per-batch `sync_data` and
     /// must never be used outside `cargo bench`/tests.
@@ -726,6 +774,7 @@ impl StorageOptions {
             self.commit_max_batch_size,
             self.format_version,
             self.encryption_mode,
+            self.encrypt_metadata,
             self.cipher,
             {
                 #[cfg(feature = "test-hooks")]
@@ -868,6 +917,7 @@ impl StorageEngine {
             commit_max_batch_size,
             format_version,
             EncryptionMode::Off,
+            false,
             None,
             "always".to_string(),
         )
@@ -891,6 +941,7 @@ impl StorageEngine {
         commit_max_batch_size: usize,
         format_version: u8,
         encryption_mode: EncryptionMode,
+        encrypt_metadata: bool,
         cipher: Option<Arc<dyn Cipher>>,
         sync_mode: String,
     ) -> crate::error::Result<Self> {
@@ -1001,6 +1052,7 @@ impl StorageEngine {
             recovery_mode,
             format_version,
             encryption_mode,
+            encrypt_metadata,
             cipher,
             active_segment_v2: Arc::new(AtomicBool::new(false)),
             lock_timeout_secs: 5,
@@ -1073,6 +1125,7 @@ impl StorageEngine {
         let flusher_ns_quota = engine.ns_quota.clone();
         let flusher_cipher = engine.cipher.clone();
         let flusher_encryption_mode = engine.encryption_mode;
+        let flusher_encrypt_metadata = engine.encrypt_metadata;
 
         let flusher_handle = std::thread::spawn(move || {
             run_flusher_loop(
@@ -1105,6 +1158,7 @@ impl StorageEngine {
                 flusher_ns_quota,
                 flusher_cipher,
                 flusher_encryption_mode,
+                flusher_encrypt_metadata,
             );
         });
 
@@ -1311,6 +1365,7 @@ impl StorageEngine {
             recovery_mode: mode,
             format_version: 2,
             encryption_mode: EncryptionMode::Off,
+            encrypt_metadata: false,
             cipher,
             active_segment_v2: Arc::new(AtomicBool::new(false)),
             lock_timeout_secs: 5,
@@ -1550,28 +1605,50 @@ impl StorageEngine {
                     break;
                 }
 
-                // Parse the cleartext metadata prefix only. Encrypted frames are
-                // indexed without decrypting their values; frames whose key was
-                // shredded are skipped (they are unreadable by design and will be
-                // purged by the next compaction).
+                // Parse the metadata prefix. With cleartext metadata this needs no
+                // key; with metadata encryption the whole payload is opened first.
+                // Frames whose key was shredded are skipped (unreadable by design;
+                // the next compaction purges them).
                 if flags & FLAG_ENCRYPTED_PAYLOAD == 0 {
                     plaintext_frames += 1;
                 }
                 let payload_v2 = flags & FLAG_PAYLOAD_V2 != 0;
-                match parse_payload_metadata(&payload_buf, payload_v2) {
-                    Ok(parsed) => {
-                        if flags & FLAG_ENCRYPTED_PAYLOAD != 0 {
-                            let Some(cipher) = self.cipher.as_deref() else {
-                                return Err(LivenError::EncryptedPayloadUnsupported {
-                                    segment_id: *segment_id,
-                                    offset,
-                                });
-                            };
-                            if cipher.key_shredded(&payload_buf[parsed.value_offset..]) {
-                                offset += 26 + payload_len;
-                                continue;
-                            }
+                let decrypted: Option<Vec<u8>> = if flags & FLAG_ENCRYPTED_PAYLOAD != 0 {
+                    let Some(cipher) = self.cipher.as_deref() else {
+                        return Err(LivenError::EncryptedPayloadUnsupported {
+                            segment_id: *segment_id,
+                            offset,
+                        });
+                    };
+                    if flags & FLAG_ENCRYPTED_METADATA != 0 {
+                        if cipher.key_shredded(&payload_buf) {
+                            offset += 26 + payload_len;
+                            continue;
                         }
+                        let aad = AadContext {
+                            seq_id,
+                            timestamp: _timestamp,
+                            type_tag: _type_tag,
+                            flags,
+                            payload_len: payload_buf.len() as u32,
+                            metadata: &[],
+                        };
+                        Some(cipher.decrypt(&aad, &payload_buf)?)
+                    } else {
+                        if let Ok(parsed) = parse_payload_metadata(&payload_buf, payload_v2)
+                            && cipher.key_shredded(&payload_buf[parsed.value_offset..])
+                        {
+                            offset += 26 + payload_len;
+                            continue;
+                        }
+                        None
+                    }
+                } else {
+                    None
+                };
+                let meta_bytes: &[u8] = decrypted.as_deref().unwrap_or(&payload_buf);
+                match parse_payload_metadata(meta_bytes, payload_v2) {
+                    Ok(parsed) => {
                         let namespace = parsed.namespace;
                         let stream_name = parsed.stream_name;
                         let key = parsed.key;
@@ -3355,7 +3432,9 @@ impl StorageEngine {
                 // window) and is resolved after the full payload is parsed below.
                 let mut stream_decided: Option<bool> = None;
                 if let Some(target) = stream_filter {
-                    if payload_prefix_avail >= 2 {
+                    // Encrypted-metadata frames have ciphertext at the payload
+                    // prefix, so membership can only be decided after decoding.
+                    if flags & FLAG_ENCRYPTED_METADATA == 0 && payload_prefix_avail >= 2 {
                         let stream_len = u16::from_be_bytes([peek_buf[26], peek_buf[27]]) as usize;
                         if 2 + stream_len <= payload_prefix_avail {
                             stream_decided =
@@ -3394,11 +3473,16 @@ impl StorageEngine {
                     // recovery does instead of failing the whole scan.
                     if flags & FLAG_ENCRYPTED_PAYLOAD != 0
                         && let Some(cipher) = self.cipher.as_deref()
-                        && let Ok(parsed) =
-                            parse_payload_metadata(target_slice, flags & FLAG_PAYLOAD_V2 != 0)
-                        && cipher.key_shredded(&target_slice[parsed.value_offset..])
                     {
-                        return Ok(None);
+                        let shredded = if flags & FLAG_ENCRYPTED_METADATA != 0 {
+                            cipher.key_shredded(target_slice)
+                        } else {
+                            parse_payload_metadata(target_slice, flags & FLAG_PAYLOAD_V2 != 0)
+                                .is_ok_and(|p| cipher.key_shredded(&target_slice[p.value_offset..]))
+                        };
+                        if shredded {
+                            return Ok(None);
+                        }
                     }
                     match decode_frame_payload(
                         self.cipher.as_deref(),
@@ -4520,6 +4604,7 @@ fn run_flusher_loop(
     ns_quota: Arc<AtomicU64>,
     cipher: Option<Arc<dyn Cipher>>,
     encryption_mode: EncryptionMode,
+    encrypt_metadata: bool,
 ) {
     // Solo-caller fast path: if the channel is empty after a short check,
     // flush immediately instead of waiting out the full drain window.
@@ -4598,6 +4683,7 @@ fn run_flusher_loop(
             &ns_quota,
             cipher.as_deref(),
             encryption_mode.encrypts_writes(),
+            encrypt_metadata,
         ) {
             // Notify all waiting entries of the failure
             for entry in batch.drain(..) {
@@ -4657,6 +4743,7 @@ fn execute_batch_append(
     ns_quota: &Arc<AtomicU64>,
     cipher: Option<&dyn Cipher>,
     encrypt_writes: bool,
+    encrypt_metadata: bool,
 ) -> crate::error::Result<()> {
     let mut active_file_guard = active_file.lock().unwrap();
     let mut active_size_guard = active_size.lock().unwrap();
@@ -4833,6 +4920,7 @@ fn execute_batch_append(
                         payload_v2,
                         cipher,
                         encrypt_writes,
+                        encrypt_metadata,
                         seq_id,
                         timestamp,
                         type_tag,
@@ -4948,6 +5036,7 @@ fn execute_batch_append(
                         payload_v2,
                         cipher,
                         encrypt_writes,
+                        encrypt_metadata,
                         seq_id,
                         timestamp,
                         type_tag,
@@ -5009,6 +5098,7 @@ fn execute_batch_append(
                             payload_v2,
                             cipher,
                             encrypt_writes,
+                            encrypt_metadata,
                             seq_id,
                             timestamp,
                             type_tag,
@@ -5122,6 +5212,7 @@ fn execute_batch_append(
                             payload_v2,
                             cipher,
                             encrypt_writes,
+                            encrypt_metadata,
                             seq_id,
                             timestamp,
                             type_tag,
@@ -5527,6 +5618,7 @@ pub fn bench_encode_payload_for_frame(
     payload_v2: bool,
     cipher: Option<&dyn Cipher>,
     encrypt_writes: bool,
+    encrypt_metadata: bool,
     seq_id: u64,
     timestamp: i64,
 ) -> crate::error::Result<(u8, Vec<u8>)> {
@@ -5541,6 +5633,7 @@ pub fn bench_encode_payload_for_frame(
         payload_v2,
         cipher,
         encrypt_writes,
+        encrypt_metadata,
         seq_id,
         timestamp,
         value_type,
@@ -5580,6 +5673,7 @@ fn encode_payload_for_frame(
     payload_v2: bool,
     cipher: Option<&dyn Cipher>,
     encrypt_writes: bool,
+    encrypt_metadata: bool,
     seq_id: u64,
     timestamp: i64,
     type_tag: u8,
@@ -5605,18 +5699,37 @@ fn encode_payload_for_frame(
                 ));
             };
             flags |= FLAG_ENCRYPTED_PAYLOAD;
-            let envelope_len = ENVELOPE_PREFIX_LEN + value_buf.len() + AEAD_TAG_LEN;
-            let payload_len = (metadata_len + envelope_len) as u32;
-            let aad = AadContext {
-                seq_id,
-                timestamp,
-                type_tag,
-                flags,
-                payload_len,
-                metadata: out.as_slice(),
-            };
-            let envelope = cipher.encrypt(tenant_of(namespace), &aad, &value_buf)?;
-            out.extend_from_slice(&envelope);
+            if encrypt_metadata {
+                // Encrypt the metadata + value together; the AAD then binds only
+                // the header, suite and key index.
+                flags |= FLAG_ENCRYPTED_METADATA;
+                out.extend_from_slice(&value_buf);
+                let payload_len = (ENVELOPE_PREFIX_LEN + out.len() + AEAD_TAG_LEN) as u32;
+                let aad = AadContext {
+                    seq_id,
+                    timestamp,
+                    type_tag,
+                    flags,
+                    payload_len,
+                    metadata: &[],
+                };
+                let envelope = cipher.encrypt(tenant_of(namespace), &aad, out.as_slice())?;
+                out.clear();
+                out.extend_from_slice(&envelope);
+            } else {
+                let envelope_len = ENVELOPE_PREFIX_LEN + value_buf.len() + AEAD_TAG_LEN;
+                let payload_len = (metadata_len + envelope_len) as u32;
+                let aad = AadContext {
+                    seq_id,
+                    timestamp,
+                    type_tag,
+                    flags,
+                    payload_len,
+                    metadata: out.as_slice(),
+                };
+                let envelope = cipher.encrypt(tenant_of(namespace), &aad, &value_buf)?;
+                out.extend_from_slice(&envelope);
+            }
         } else {
             out.extend_from_slice(&value_buf);
         }
@@ -6010,6 +6123,11 @@ fn segment_is_fully_expired(
         if offset + 26 + payload_len > file_len {
             return Ok(false);
         }
+        if flags & FLAG_ENCRYPTED_METADATA != 0 {
+            // The stream name is inside the ciphertext; conservatively keep the
+            // segment rather than applying a policy we cannot evaluate.
+            return Ok(false);
+        }
         if flags & 0x02 == 0 {
             saw_live_frame = true;
             if payload_len < 2 {
@@ -6186,6 +6304,7 @@ mod ack_tests {
             &active_v2,
             &Arc::new(AtomicU64::new(0)),
             None,
+            false,
             false,
         )
         .unwrap();

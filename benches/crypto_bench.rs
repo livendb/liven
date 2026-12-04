@@ -64,6 +64,7 @@ mod imp {
                             true,
                             cipher,
                             encrypt,
+                            false,
                             7,
                             1_700_000_000_000,
                         )
@@ -91,6 +92,7 @@ mod imp {
                 true,
                 Some(cipher),
                 true,
+                false,
                 7,
                 1_700_000_000_000,
             )

@@ -115,9 +115,20 @@ directories keep opening; new segments use the versioned v2 format.
   --repair` loads the key using the same rules as `start` (explicit path or
   `LIVEN_MASTER_KEY`) and calls it.
 - Server config `security.encryption { mode, master_key_path,
-  allow_key_in_data_dir }`; server mode requires `LIVEN_MASTER_KEY` or an
-  explicit path. Embedded `LivenConfig` gained `encryption_mode`,
-  `encryption_master_key_path`, `encryption_allow_key_in_data_dir`.
+  allow_key_in_data_dir, encrypt_metadata }`; server mode requires
+  `LIVEN_MASTER_KEY` or an explicit path. Embedded `LivenConfig` gained
+  `encryption_mode`, `encryption_master_key_path`,
+  `encryption_allow_key_in_data_dir`, `encrypt_metadata`.
+- **`encrypt_metadata`** (opt-in, `StorageOptions::encrypt_metadata()`): streams,
+  keys and namespace components are encrypted with the value, marked by frame
+  flag `0x20`. Recovery must decrypt such frames to index them; keyless open
+  fails closed and shredded frames are skipped. Retention keeps such segments
+  (it cannot evaluate the policy without decrypting). With metadata encrypted a
+  corrupted *inactive*-segment frame cannot have its key identified, so Default
+  recovery still fails closed (`RecoveryRequired`, key label may be empty) and
+  an explicit `--repair` truncation can in principle leave an older version of
+  that key live. Torn *active* tails keep the existing unacknowledged-write
+  semantics.
 - Encryption requires `storage.format_version = 2`; enabling it on a v1
   directory is refused at startup.
 - Benchmarks: `write_path_bench --encrypted` and `--sync off` (test-hooks only),

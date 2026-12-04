@@ -38,6 +38,24 @@ fn open_data(dir: &Path, key: &Path) -> StorageEngine {
     open_data_with_segment(dir, key, 16 * 1024 * 1024)
 }
 
+fn open_metadata_data(dir: &Path, key: &Path) -> StorageEngine {
+    let cipher = open(
+        dir,
+        &MasterKeyConfig {
+            path: Some(key.to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    StorageOptions::new(dir)
+        .format_version(2)
+        .encryption_mode(EncryptionMode::On)
+        .encrypt_metadata(true)
+        .cipher(Arc::new(cipher))
+        .open()
+        .expect("reopen metadata-encrypted database")
+}
+
 fn child() {
     let Ok(dir) = std::env::var("PL_DIR") else {
         return;
@@ -52,6 +70,22 @@ fn child() {
 #[test]
 fn encrypted_power_loss_child() {
     child();
+}
+
+fn metadata_child() {
+    let Ok(dir) = std::env::var("PL_DIR") else {
+        return;
+    };
+    let key = std::env::var("PL_KEY").expect("PL_KEY");
+    let engine = open_metadata_data(Path::new(&dir), Path::new(&key));
+    engine
+        .append(STREAM, "acked", DataValue::String("v".into()), false)
+        .expect("encrypted metadata append");
+}
+
+#[test]
+fn encrypted_metadata_power_loss_child() {
+    metadata_child();
 }
 
 fn shred_child() {
@@ -134,6 +168,32 @@ fn encrypted_ack_survives_power_loss_and_reopens_with_key() {
         assert!(
             engine.get(STREAM, "acked").unwrap().is_some(),
             "seed {seed}: data lost after a failed keyless open"
+        );
+    }
+}
+
+#[test]
+fn encrypted_metadata_ack_survives_power_loss() {
+    for seed in 0..3u64 {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let key = root.path().join("master.key");
+        MasterKey::generate().save(&key).unwrap();
+
+        let status = spawn_named(
+            "encrypted_metadata_power_loss_child",
+            &data,
+            &key,
+            "flush_after_ack",
+            seed,
+        );
+        assert!(!status.success(), "seed {seed}: crash point not reached");
+
+        let engine = open_metadata_data(&data, &key);
+        assert!(
+            engine.get(STREAM, "acked").unwrap().is_some(),
+            "seed {seed}: acknowledged metadata-encrypted write lost"
         );
     }
 }
