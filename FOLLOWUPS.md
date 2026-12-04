@@ -202,3 +202,22 @@ gap:
 Also deferred: `encrypt_metadata` (namespace/key cleartext by default), the Vault
 Transit provider, and the optional post-quantum suite — all planned for later
 Phase 1 increments.
+
+## Phase 2, integrity — remaining items
+
+Integrity increment 1 ships `segment_sealed`, `compacted` and
+`retention_deleted`. Still to do in later Phase 2 increments:
+
+- Emit `shred_purged` from `shred_tenant` (with key indices/segments), and
+  `snapshot`/`backup`/`restore` events when those features land. The event enum
+  already reserves them.
+- Rotate/compact `integrity.log` once it grows large; anchors provide the
+  checkpoints but the log is currently unbounded.
+- A real Vault Transit sign integration test (the HTTP sign/verify methods are
+  mock-tested; the `#[ignore]` test still covers only encrypt/decrypt).
+- Read-only-directory integration test (the code path exists but is only
+  exercised manually).
+- `verify_on_open` re-reads every sealed segment. Benchmark it against large
+  directories and consider a background verifier once snapshots exist.
+- `IntegrityConfig` path checks currently live in the CLI for the external
+  anchor; consider validating it inside `AppConfig::validate` too.

@@ -235,6 +235,32 @@ fn vault_http_client_roundtrips_and_retries_after_auth_failure() {
 }
 
 #[test]
+fn vault_transit_signs_and_verifies() {
+    let responses = vec![
+        (
+            200,
+            r#"{"data":{"signature":"vault:v1:test-signature"}}"#.to_string(),
+        ),
+        (200, r#"{"data":{"valid":true}}"#.to_string()),
+    ];
+    let (port, server) = mock_http_server(responses);
+    let cfg = VaultConfig {
+        address: format!("http://127.0.0.1:{port}"),
+        token: Some("test-token".to_string()),
+        key_name: "liven-integrity".to_string(),
+        ..Default::default()
+    };
+    let client = VaultHttpClient::new(&cfg).unwrap();
+    let signature = client.transit_sign(b"anchor").unwrap();
+    assert_eq!(signature, b"vault:v1:test-signature");
+    assert!(client.transit_verify(b"anchor", &signature).unwrap());
+
+    let requests = server.join().unwrap();
+    assert!(requests[0].contains("POST /v1/transit/sign/liven-integrity HTTP/1.1"));
+    assert!(requests[1].contains("POST /v1/transit/verify/liven-integrity HTTP/1.1"));
+}
+
+#[test]
 fn open_vault_builds_a_provider_with_a_local_mac_key() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data");

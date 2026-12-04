@@ -28,6 +28,21 @@ max_segment_size_mb = 1024
 # Both formats are always readable. Uncomment to opt out of v2:
 # format_version = 1
 
+[integrity]
+# Integrity manifest + segment content hashes (Phase 2).
+# level = "corruption" detects accidental corruption with a hash chain.
+# level = "tamper" additionally signs anchors with an Ed25519 key outside the
+# data directory (signing_key_path / signing_key_env) or a Vault Transit key.
+# Server mode requires external_anchor_path, and it must be outside the data
+# directory. Use a path on durable, separately-protected storage in production.
+enabled = true
+level = "corruption"
+anchor_interval = 1024
+external_anchor_path = "./liven.integrity.anchor"
+# signing_key_path = "/etc/liven/integrity.key"
+# signing_key_env = "LIVEN_INTEGRITY_KEY"
+# vault_signing_key = "liven-integrity"
+
 [limits]
 # Maximum concurrent streams. Each stream has its own timestamp index.
 max_concurrent_streams = 32

@@ -7,6 +7,10 @@ living document; update it as the design lands.
 
 - **Data at rest**: segment files (`.liven`), torn-tail/salvage sidecars
   (`.bak`), exports, backups, and (Phase 2) index snapshots.
+- **Integrity metadata**: `integrity.log`, `anchors/`, and the external anchor
+  file. At `level = corruption` these detect accidental corruption only. At
+  `level = tamper` the anchors are signed by a key outside the data directory
+  (or a Vault Transit key).
 - **Data-encryption keys (DEKs)**: one 32-byte key per tenant.
 - **Master key / KEK**: the root of trust that wraps DEKs.
 
@@ -36,6 +40,19 @@ living document; update it as the design lands.
 | Crash during shred | Shred = append intent → delete key file → fsync dir → append done. Reopen finishes any intent idempotently |
 | A shredded key still decrypts | DEK is deleted; frames become unrecoverable. Recovery **skips** frames whose key is shredded (no corruption report) |
 | Tampered manifest | Manifest lines are JSON; a partial trailing line is truncated on open (an unacked append). Corrupt complete lines fail closed |
+
+## Integrity and tamper evidence
+
+- `level = corruption` is **not tamper-proof**: an attacker with write access
+  to the data directory can rewrite the hash chain and internal anchors. The
+  external anchor detects rollback relative to the server's last anchor, not
+  arbitrary forgery.
+- `level = tamper` requires a signing key outside the data directory (path or
+  env) or a Vault Transit `ed25519` key. Anchors are verified on open; a bad
+  signature, chain break, missing sealed segment, or content-hash mismatch
+  fails closed.
+- Local Ed25519 keys are expected to be 0600. The public key is not secret; the
+  private key must not be backed up with the data directory.
 
 ## What stays readable until the purge
 

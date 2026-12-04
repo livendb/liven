@@ -721,6 +721,9 @@ let db = Liven::open_with_config("./data", config)?;
 | `server` | REST API + WebSocket + embedded Web UI |
 | `tui`    | Interactive terminal dashboard         |
 | `tls`    | mTLS support with X.509 certificates   |
+| `integrity` | Integrity manifest signing (Ed25519); part of `full` |
+| `crypto` | At-rest encryption (XChaCha20-Poly1305) |
+| `pqc`    | Optional hybrid post-quantum KEM/signatures (off) |
 
 ```sh
 # Minimal embedded build

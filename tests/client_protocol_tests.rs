@@ -68,6 +68,7 @@ async fn test_client_protocol_prefixes() {
         },
 
         retention: Default::default(),
+        integrity: Default::default(),
     };
 
     // Spin up storage engine
@@ -161,6 +162,7 @@ async fn test_client_listen_stream() {
         },
 
         retention: Default::default(),
+        integrity: Default::default(),
     };
 
     let engine = Arc::new(StorageEngine::new(&config.storage.data_directory, 1024 * 1024).unwrap());

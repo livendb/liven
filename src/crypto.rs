@@ -719,6 +719,44 @@ impl VaultHttpClient {
         }
         Ok(response)
     }
+
+    /// Sign `input` with a Transit key of type `ed25519`. The key is selected by
+    /// the `VaultConfig::key_name` this client was built with.
+    pub fn transit_sign(&self, input: &[u8]) -> Result<Vec<u8>> {
+        let body = serde_json::json!({
+            "input": base64::engine::general_purpose::STANDARD.encode(input),
+        });
+        let path = format!("/v1/{}/sign/{}", self.mount, self.key_name);
+        let response = self.request(&path, body.to_string().as_bytes())?;
+        let value: serde_json::Value = serde_json::from_slice(&response)
+            .map_err(|e| CryptoError::Vault(format!("bad sign response: {e}")))?;
+        value["data"]["signature"]
+            .as_str()
+            .map(|s| s.as_bytes().to_vec())
+            .ok_or_else(|| CryptoError::Vault("sign response has no signature".into()))
+    }
+
+    /// Verify a Transit signature for `input` with the same key.
+    pub fn transit_verify(&self, input: &[u8], signature: &[u8]) -> Result<bool> {
+        let signature = std::str::from_utf8(signature)
+            .map_err(|_| CryptoError::Vault("signature is not UTF-8".into()))?;
+        let body = serde_json::json!({
+            "input": base64::engine::general_purpose::STANDARD.encode(input),
+            "signature": signature,
+        });
+        let path = format!("/v1/{}/verify/{}", self.mount, self.key_name);
+        let response = self.request(&path, body.to_string().as_bytes())?;
+        let value: serde_json::Value = serde_json::from_slice(&response)
+            .map_err(|e| CryptoError::Vault(format!("bad verify response: {e}")))?;
+        value["data"]["valid"]
+            .as_bool()
+            .ok_or_else(|| CryptoError::Vault("verify response has no valid field".into()))
+    }
+
+    /// Stable id for this signing key (mount + key + namespace).
+    pub fn signing_id(&self) -> String {
+        format!("{}:{}", self.id, self.key_name)
+    }
 }
 
 fn parse_http_response(buf: &[u8]) -> Result<(u16, Vec<u8>)> {

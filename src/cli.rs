@@ -4,7 +4,7 @@ use liven::{storage, types::DataValue};
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
-#[cfg(feature = "server")]
+#[cfg(any(feature = "server", feature = "crypto"))]
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::{env, fs};
@@ -198,15 +198,16 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     match args[1].as_str() {
-        #[cfg(feature = "crypto")]
+        #[cfg(any(feature = "crypto", feature = "integrity"))]
         "keys" => {
             if args.len() < 3 {
                 eprintln!(
-                    "usage: liven keys <init|recovery-init|recovery-export|recovery-rewrap> ..."
+                    "usage: liven keys <init|integrity-init|recovery-init|recovery-export|recovery-rewrap> ..."
                 );
                 exit(2);
             }
             match args[2].as_str() {
+                #[cfg(feature = "crypto")]
                 "init" => {
                     let config = load_config(&args)?;
                     let is_vault = args.iter().any(|a| a == "--vault");
@@ -260,6 +261,53 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                                 eprintln!("error: {e}");
                                 exit(1);
                             }
+                        }
+                    }
+                }
+                #[cfg(feature = "integrity")]
+                "integrity-init" => {
+                    let config = load_config(&args)?;
+                    let mut key_path: Option<PathBuf> = None;
+                    let mut public_path: Option<PathBuf> = None;
+                    let mut i = 3;
+                    while i < args.len() {
+                        if args[i] == "--path" && i + 1 < args.len() {
+                            key_path = Some(PathBuf::from(&args[i + 1]));
+                            i += 2;
+                        } else if args[i] == "--pub" && i + 1 < args.len() {
+                            public_path = Some(PathBuf::from(&args[i + 1]));
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    let data_dir = PathBuf::from(&config.storage.data_directory);
+                    let path = key_path
+                        .or_else(|| {
+                            config
+                                .integrity
+                                .signing_key_path
+                                .as_ref()
+                                .map(PathBuf::from)
+                        })
+                        .unwrap_or_else(liven::integrity::default_signing_key_path);
+                    let canonical_data = data_dir.canonicalize().unwrap_or(data_dir.clone());
+                    let canonical_key = path.canonicalize().unwrap_or(path.clone());
+                    if canonical_key.starts_with(&canonical_data) {
+                        eprintln!(
+                            "error: integrity signing key must be outside the data directory"
+                        );
+                        exit(1);
+                    }
+                    match liven::integrity::init_signing_key(&path, public_path.as_deref()) {
+                        Ok((private, public)) => println!(
+                            "created integrity signing key {} (0600), public {}",
+                            private.display(),
+                            public.display()
+                        ),
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            exit(1);
                         }
                     }
                 }
@@ -605,12 +653,16 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
 
-                let report = storage::StorageEngine::repair_with_cipher(
+                let integrity_options = config
+                    .integrity_options()
+                    .map_err(|e| format!("integrity: {e}"))?;
+                let report = storage::StorageEngine::repair_with_cipher_and_integrity(
                     data_directory,
                     max_segment_size as u64,
                     storage::RecoveryMode::Repair,
                     cipher,
                     args.contains(&"--accept-stale-risk".to_string()),
+                    integrity_options,
                 )?;
 
                 println!("\n=== Repair Report ===");
@@ -768,6 +820,31 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
             }
+
+            let mut integrity_options = config
+                .integrity_options()
+                .map_err(|e| format!("integrity: {e}"))?;
+            if config.integrity.enabled {
+                let Some(anchor) = config.integrity.external_anchor_path.as_ref() else {
+                    return Err(
+                        "server mode requires integrity.external_anchor_path (outside the data directory)"
+                            .into(),
+                    );
+                };
+                let data = Path::new(data_directory)
+                    .canonicalize()
+                    .unwrap_or_else(|_| PathBuf::from(data_directory));
+                let anchor = Path::new(anchor)
+                    .canonicalize()
+                    .unwrap_or_else(|_| PathBuf::from(anchor));
+                if anchor.starts_with(&data) {
+                    return Err(
+                        "integrity.external_anchor_path must be outside the data directory".into(),
+                    );
+                }
+                integrity_options.require_external_anchor = true;
+            }
+            options = options.integrity(integrity_options);
 
             let mut engine = options.open()?;
 
@@ -1163,7 +1240,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 };
             #[cfg(not(feature = "crypto"))]
-            let import_cipher: Option<Arc<dyn liven::cipher::Cipher>> = None;
+            let import_cipher: Option<std::sync::Arc<dyn liven::cipher::Cipher>> = None;
             let db_addr = format!("{}:{}", config.server.host, config.server.db_port);
             let mut client = if let Some(key) = auth_key {
                 let full_addr = format!("{}?auth_key={}", db_addr, key);
@@ -1407,7 +1484,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 };
             #[cfg(not(feature = "crypto"))]
-            let export_cipher: Option<Arc<dyn liven::cipher::Cipher>> = None;
+            let export_cipher: Option<std::sync::Arc<dyn liven::cipher::Cipher>> = None;
             let require_encrypted =
                 export_mode == liven::cipher::EncryptionMode::Required && !allow_plaintext_export;
             let db_addr = format!("{}:{}", config.server.host, config.server.db_port);

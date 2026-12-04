@@ -86,6 +86,10 @@ pub enum LivenError {
     #[error("encryption error: {0}")]
     Encryption(String),
 
+    /// Integrity manifest, anchor or segment-hash verification failure.
+    #[error("integrity error: {0}")]
+    Integrity(String),
+
     // ── Query / Pipeline ──────────────────────────────────────────
     /// The query string could not be parsed.
     #[error("parse error: {0}")]
@@ -238,6 +242,7 @@ impl WireError {
             LivenError::KeyTooLong { .. } => "key_too_long",
             LivenError::Config(_) => "config_error",
             LivenError::Encryption(_) => "encryption_error",
+            LivenError::Integrity(_) => "integrity_error",
             LivenError::Parse(_) => "parse_error",
             LivenError::InvalidPipeline(_) => "invalid_pipeline",
             LivenError::Query(_) => "query_error",

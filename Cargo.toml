@@ -37,7 +37,7 @@ path = "src/main.rs"
 
 [features]
 default = ["full"]
-full = ["server", "tui"]
+full = ["server", "tui", "integrity"]
 # Test-only crash injection and power-loss simulation hooks. OFF in release
 # binaries: without it, no env reads and no hot-path checks are compiled in.
 # Enabled automatically for `cargo test` and `cargo bench` through the self
@@ -52,6 +52,8 @@ server = [
 ]
 tui = ["dep:ratatui", "dep:crossterm"]
 tls = ["dep:tokio-rustls", "dep:rustls-pemfile", "dep:x509-parser"]
+# Integrity manifest signing (Phase 2). Pure-Rust Ed25519.
+integrity = ["dep:ed25519-dalek"]
 # At-rest encryption (Phase 1). Pure-Rust crypto only.
 crypto = [
     "dep:chacha20poly1305",

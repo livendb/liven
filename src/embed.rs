@@ -68,6 +68,9 @@ pub struct LivenConfig {
     pub encryption_allow_key_in_data_dir: bool,
     /// Hide stream/key/namespace metadata inside the envelope as well.
     pub encrypt_metadata: bool,
+    /// Integrity manifest, content-hash verification and anchor settings.
+    /// Default: enabled at corruption-detection level.
+    pub integrity: crate::integrity::IntegrityOptions,
 }
 
 impl Default for LivenConfig {
@@ -104,6 +107,7 @@ impl Default for LivenConfig {
             encryption_master_key_path: None,
             encryption_allow_key_in_data_dir: false,
             encrypt_metadata: false,
+            integrity: crate::integrity::IntegrityOptions::default(),
         }
     }
 }
@@ -167,7 +171,8 @@ impl Liven {
             .commit_drain_window_us(config.commit_drain_window_us)
             .commit_max_batch_size(config.commit_max_batch_size)
             .format_version(config.format_version)
-            .scan_threads(config.scan_threads);
+            .scan_threads(config.scan_threads)
+            .integrity(config.integrity.clone());
 
         if config.encryption_mode.encrypts_writes() {
             #[cfg(feature = "crypto")]
@@ -204,6 +209,17 @@ impl Liven {
         Ok(Self {
             engine: Arc::new(engine),
         })
+    }
+
+    /// Current integrity state (`disabled`, `bootstrapping`, `ready` or
+    /// `degraded`).
+    pub fn integrity_status(&self) -> crate::integrity::IntegrityStatus {
+        self.engine.integrity_status()
+    }
+
+    /// Manifest head `(event_seq, hash)`, or `None` when integrity is disabled.
+    pub fn integrity_head(&self) -> Option<(u64, [u8; 32])> {
+        self.engine.integrity_head()
     }
 
     /// Executes a LIVEN query string and returns matching records.

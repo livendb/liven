@@ -798,6 +798,7 @@ fn start_tcp_server(
         },
 
         retention: Default::default(),
+        integrity: Default::default(),
     };
 
     let handle = std::thread::spawn(move || {

@@ -268,6 +268,125 @@ fn embedded_security_default() -> SecurityConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct IntegrityConfig {
+    /// Enable the append-only integrity manifest. Default: true.
+    #[serde(default = "default_integrity_enabled")]
+    pub enabled: bool,
+    /// `corruption` (hash chain + external anchors) or `tamper` (signed anchors).
+    #[serde(default = "default_integrity_level")]
+    pub level: String,
+    /// Write a signed anchor every N manifest events. Default: 1024.
+    #[serde(default = "default_integrity_anchor_interval")]
+    pub anchor_interval: u64,
+    /// Latest anchor stored outside the data directory. Mandatory in server mode.
+    pub external_anchor_path: Option<String>,
+    /// Refuse to start without an external anchor (server mode).
+    #[serde(default)]
+    pub require_external_anchor: bool,
+    /// Ed25519 signing key for tamper evidence. Must be outside the data directory.
+    pub signing_key_path: Option<String>,
+    /// Environment variable containing the signing key (raw/hex/base64).
+    pub signing_key_env: Option<String>,
+    /// Vault Transit `ed25519` key used to sign anchors. Uses
+    /// `security.encryption.vault` for the address/token/mount/namespace.
+    pub vault_signing_key: Option<String>,
+    /// Bootstrap existing directories in the background. Default: true.
+    #[serde(default = "default_integrity_bootstrap")]
+    pub bootstrap: bool,
+    /// Verify sealed segment hashes on open. Default: true.
+    #[serde(default = "default_integrity_verify_on_open")]
+    pub verify_on_open: bool,
+    /// Warn and continue when the data directory is read-only. Default: true.
+    #[serde(default = "default_integrity_warn_read_only")]
+    pub warn_only_read_only: bool,
+}
+
+fn default_integrity_enabled() -> bool {
+    true
+}
+
+fn default_integrity_level() -> String {
+    "corruption".to_string()
+}
+
+fn default_integrity_anchor_interval() -> u64 {
+    1024
+}
+
+fn default_integrity_bootstrap() -> bool {
+    true
+}
+
+fn default_integrity_verify_on_open() -> bool {
+    true
+}
+
+fn default_integrity_warn_read_only() -> bool {
+    true
+}
+
+impl Default for IntegrityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            level: default_integrity_level(),
+            anchor_interval: default_integrity_anchor_interval(),
+            external_anchor_path: None,
+            require_external_anchor: false,
+            signing_key_path: None,
+            signing_key_env: None,
+            vault_signing_key: None,
+            bootstrap: true,
+            verify_on_open: true,
+            warn_only_read_only: true,
+        }
+    }
+}
+
+impl IntegrityConfig {
+    pub fn to_options(&self) -> Result<crate::integrity::IntegrityOptions, String> {
+        let level = crate::integrity::IntegrityLevel::parse(&self.level).ok_or_else(|| {
+            format!(
+                "integrity.level = '{}': use corruption or tamper",
+                self.level
+            )
+        })?;
+        if level == crate::integrity::IntegrityLevel::TamperEvidence
+            && self.signing_key_path.is_none()
+            && self.signing_key_env.is_none()
+            && self.vault_signing_key.is_none()
+        {
+            return Err(
+                "integrity.level = tamper requires a signing key path, env or vault_signing_key"
+                    .to_string(),
+            );
+        }
+        if self.anchor_interval == 0 {
+            return Err("integrity.anchor_interval must be greater than zero".to_string());
+        }
+        if self.require_external_anchor && self.external_anchor_path.is_none() {
+            return Err(
+                "integrity.require_external_anchor requires integrity.external_anchor_path"
+                    .to_string(),
+            );
+        }
+        Ok(crate::integrity::IntegrityOptions {
+            enabled: self.enabled,
+            level,
+            anchor_interval: self.anchor_interval,
+            external_anchor_path: self.external_anchor_path.as_ref().map(PathBuf::from),
+            require_external_anchor: self.require_external_anchor,
+            signing_key_path: self.signing_key_path.as_ref().map(PathBuf::from),
+            signing_key_env: self.signing_key_env.clone(),
+            vault_signing: None,
+            bootstrap: self.bootstrap,
+            verify_on_open: self.verify_on_open,
+            warn_only_read_only: self.warn_only_read_only,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RetentionConfig {
     #[serde(default)]
     pub default_max_age_secs: u64,
@@ -304,9 +423,31 @@ pub struct AppConfig {
     pub security: SecurityConfig,
     #[serde(default)]
     pub retention: RetentionConfig,
+    #[serde(default)]
+    pub integrity: IntegrityConfig,
 }
 
 impl AppConfig {
+    /// Build the runtime integrity options, including Vault Transit signing
+    /// settings inherited from the encryption Vault block.
+    pub fn integrity_options(&self) -> Result<crate::integrity::IntegrityOptions, String> {
+        let mut options = self.integrity.to_options()?;
+        if let Some(key) = &self.integrity.vault_signing_key {
+            let vault = self.security.encryption.vault.as_ref().ok_or_else(|| {
+                "integrity.vault_signing_key requires security.encryption.vault".to_string()
+            })?;
+            options.vault_signing = Some(crate::integrity::VaultSigningConfig {
+                address: vault.address.clone(),
+                token: vault.token.clone(),
+                token_file: vault.token_file.as_ref().map(PathBuf::from),
+                namespace: vault.namespace.clone(),
+                mount: vault.mount.clone(),
+                key_name: key.clone(),
+            });
+        }
+        Ok(options)
+    }
+
     /// Loads config from the default liven.toml file path.
     /// Used by the server binary — reads liven.toml, liven.conf,
     /// and environment variables.
@@ -355,6 +496,12 @@ impl AppConfig {
             .set_default("retention.default_max_age_secs", 0)?
             .set_default("retention.check_interval_secs", 60)?
             .set_default("retention.streams", HashMap::<String, u64>::new())?
+            .set_default("integrity.enabled", true)?
+            .set_default("integrity.level", "corruption")?
+            .set_default("integrity.anchor_interval", 1024)?
+            .set_default("integrity.bootstrap", true)?
+            .set_default("integrity.verify_on_open", true)?
+            .set_default("integrity.warn_only_read_only", true)?
             // Layer 2: Read and parse local configurations
             .add_source(
                 File::from(std::path::Path::new("liven.toml"))
@@ -481,6 +628,12 @@ impl AppConfig {
         if let Some(value) = config.security.encryption.master_key_path.as_mut() {
             *value = resolve_path(&base_dir, value);
         }
+        if let Some(value) = config.integrity.external_anchor_path.as_mut() {
+            *value = resolve_path(&base_dir, value);
+        }
+        if let Some(value) = config.integrity.signing_key_path.as_mut() {
+            *value = resolve_path(&base_dir, value);
+        }
         if let Some(vault) = config.security.encryption.vault.as_mut() {
             if let Some(value) = vault.manifest_mac_key_path.as_mut() {
                 *value = resolve_path(&base_dir, value);
@@ -555,6 +708,9 @@ impl AppConfig {
                 self.storage.format_version
             ));
         }
+        self.integrity
+            .to_options()
+            .map_err(|e| format!("integrity: {e}"))?;
         let encryption_mode = crate::cipher::EncryptionMode::parse(&self.security.encryption.mode)
             .ok_or_else(|| {
                 format!(
@@ -696,6 +852,7 @@ impl AppConfig {
                 ztna: None,
             },
             retention: RetentionConfig::default(),
+            integrity: IntegrityConfig::default(),
         }
     }
 }

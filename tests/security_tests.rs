@@ -138,6 +138,7 @@ async fn test_auth_key_handshake_lifecycle() {
         },
 
         retention: Default::default(),
+        integrity: Default::default(),
     };
 
     // Spin up storage engine
@@ -279,6 +280,7 @@ async fn test_rest_auth_key_challenge_login_lifecycle() {
         },
 
         retention: Default::default(),
+        integrity: Default::default(),
     };
 
     // Spin up storage engine
@@ -703,6 +705,7 @@ async fn test_session_role_downgrade_takes_effect_immediately() {
         },
 
         retention: Default::default(),
+        integrity: Default::default(),
     };
 
     let engine =

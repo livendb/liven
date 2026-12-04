@@ -46,6 +46,38 @@ directories keep opening; new segments use the versioned v2 format.
   importable; encrypted exports use the new `LIVENX01` container. Code that
   called the old signatures must pass `None, false` (import: `None`).
 
+### Phase 2 — integrity manifest and anchors (increment 1)
+
+- **Integrity is on by default for new directories.** An append-only
+  `integrity.log` records `segment_sealed`, `compacted` and
+  `retention_deleted` events with a BLAKE3 hash chain and per-segment content
+  hashes. `snapshots/`, backup and restore events are reserved for the next
+  increments.
+- **Two levels:** `corruption` (hash chain + external anchors; not
+  tamper-proof) and `tamper` (Ed25519-signed anchors with a key outside the data
+  directory, or a Vault Transit `ed25519` key). Server mode requires
+  `integrity.external_anchor_path`; the external anchor detects rollback.
+- **Incremental hashing:** the active segment's BLAKE3 state is updated during
+  appends and finalized at seal; seals never re-read or decrypt a segment.
+  Compaction records the output hash before unlinking inputs.
+- **Existing directories bootstrap in the background.** Open returns
+  immediately with status `bootstrapping`; inactive segments are hashed and
+  recorded. `integrity.enabled = false` opts out; read-only directories are
+  warn-only (`warn_only_read_only`).
+- **Repair rebaselines:** `--repair` re-hashes truncated/salvaged segments and
+  appends fresh `segment_sealed` records so the manifest matches the repaired
+  state. `StorageEngine::repair_with_cipher_and_integrity` passes the configured
+  signing/anchor options; the old entry point remains for corruption-level
+  manifests.
+- **New API/config:** `integrity::{IntegrityLevel, IntegrityOptions,
+  IntegrityStatus, VaultSigningConfig, SegmentHashState}`;
+  `StorageOptions::integrity()`, `StorageEngine::{integrity_status,
+  integrity_head}`; `LivenConfig::integrity`; server `[integrity]` config;
+  `liven keys integrity-init`. New `LivenError::Integrity` (wire code
+  `integrity_error`).
+- **Feature:** `integrity` (pure-Rust `ed25519-dalek`) is part of `full` and is
+  default-on. Without the feature, integrity runs at corruption level only.
+
 ### Changed
 
 - **Compaction copies frames verbatim** (header + payload) instead of decoding

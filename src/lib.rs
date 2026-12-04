@@ -41,6 +41,7 @@ pub mod embed;
 pub mod error;
 pub mod executor;
 pub mod import_export;
+pub mod integrity;
 pub mod parser;
 #[cfg(feature = "test-hooks")]
 mod power_loss;

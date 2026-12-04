@@ -1,5 +1,9 @@
 use crate::cipher::{AEAD_TAG_LEN, AadContext, Cipher, ENVELOPE_PREFIX_LEN, EncryptionMode};
 use crate::error::LivenError;
+use crate::integrity::{
+    Integrity, IntegrityOptions, IntegrityStatus, SealedSegment, SegmentHashState,
+    hash_segment_file,
+};
 use crate::types::{DataValue, LogPointer, Record};
 use crossbeam_skiplist::SkipMap;
 use fs2::FileExt;
@@ -9,7 +13,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
@@ -457,6 +461,14 @@ pub struct StorageEngine {
     /// Highest segment ID observed across both ranges. Used only to seed the
     /// compaction counter so a leftover compacted file is never reused.
     max_segment_id: u64,
+    /// Phase 2 integrity manifest and anchors. `None` when disabled.
+    integrity: Option<Arc<Integrity>>,
+    /// Current integrity state (ready / bootstrapping / degraded).
+    integrity_status: Arc<RwLock<IntegrityStatus>>,
+    /// Incremental BLAKE3 state for the active segment.
+    active_hash: Arc<Mutex<SegmentHashState>>,
+    /// Background bootstrap thread for pre-existing directories.
+    bootstrap_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 use std::cell::RefCell;
@@ -615,6 +627,7 @@ pub struct StorageOptions {
     /// default; anything else skips the per-batch `sync_data`.
     #[cfg(feature = "test-hooks")]
     sync_mode: String,
+    integrity: IntegrityOptions,
 }
 
 impl std::fmt::Debug for StorageOptions {
@@ -654,6 +667,7 @@ impl StorageOptions {
             cipher: None,
             #[cfg(feature = "test-hooks")]
             sync_mode: "always".to_string(),
+            integrity: IntegrityOptions::default(),
         }
     }
 
@@ -764,10 +778,16 @@ impl StorageOptions {
     }
 
     /// Dedicated scan-decryption pool size. `0` (default) uses a conservative
-    /// auto value (`min(available_parallelism, 8)`), separate from Rayon's
-    /// global pool so scans cannot starve the flusher or async server.
+    /// auto value (`min(available_parallelism, 8)`), separate from Rayon's global
+    /// pool so scans cannot starve the flusher or async server.
     pub fn scan_threads(mut self, n: usize) -> Self {
         self.scan_threads = n;
+        self
+    }
+
+    /// Configure the Phase 2 integrity manifest and anchors.
+    pub fn integrity(mut self, options: IntegrityOptions) -> Self {
+        self.integrity = options;
         self
     }
 
@@ -808,6 +828,7 @@ impl StorageOptions {
                     "always".to_string()
                 }
             },
+            self.integrity,
         )?;
         // Limits that do not participate in recovery are applied after open.
         engine.max_key_bytes = self.max_key_bytes;
@@ -943,6 +964,7 @@ impl StorageEngine {
             0,
             None,
             "always".to_string(),
+            IntegrityOptions::default(),
         )
     }
 
@@ -968,6 +990,7 @@ impl StorageEngine {
         scan_threads: usize,
         cipher: Option<Arc<dyn Cipher>>,
         sync_mode: String,
+        integrity_options: IntegrityOptions,
     ) -> crate::error::Result<Self> {
         if !matches!(format_version, 1 | 2) {
             return Err(LivenError::Config(format!(
@@ -987,6 +1010,9 @@ impl StorageEngine {
         }
         let path = data_dir.as_ref().to_path_buf();
         ensure_data_dir(&path)?;
+        let integrity_open = Integrity::open(&path, &integrity_options)?;
+        let integrity = integrity_open.manager;
+        let integrity_status = Arc::new(RwLock::new(integrity_open.status));
 
         let max_scan_results: usize = 100_000;
         let scan_pool = build_scan_pool(scan_threads);
@@ -1086,6 +1112,10 @@ impl StorageEngine {
             recovery_report: None,
             max_normal_segment_id: 0,
             max_segment_id: 0,
+            integrity,
+            integrity_status,
+            active_hash: Arc::new(Mutex::new(SegmentHashState::empty(format_version))),
+            bootstrap_handle: None,
         };
 
         engine.recover()?;
@@ -1153,6 +1183,8 @@ impl StorageEngine {
         let flusher_cipher = engine.cipher.clone();
         let flusher_encryption_mode = engine.encryption_mode;
         let flusher_encrypt_metadata = engine.encrypt_metadata;
+        let flusher_integrity = engine.integrity.clone();
+        let flusher_active_hash = engine.active_hash.clone();
 
         let flusher_handle = std::thread::spawn(move || {
             run_flusher_loop(
@@ -1186,6 +1218,8 @@ impl StorageEngine {
                 flusher_cipher,
                 flusher_encryption_mode,
                 flusher_encrypt_metadata,
+                flusher_integrity,
+                flusher_active_hash,
             );
         });
 
@@ -1331,7 +1365,48 @@ impl StorageEngine {
         accept_stale_risk: bool,
     ) -> crate::error::Result<RecoveryReport> {
         let path = data_dir.as_ref().to_path_buf();
+        // Repair must update an existing manifest, but never create one for a
+        // directory that did not opt into integrity. Signed manifests require
+        // the caller to pass the signing options through the extended API.
+        let integrity = if path.join(crate::integrity::INTEGRITY_LOG).exists() {
+            IntegrityOptions {
+                enabled: true,
+                bootstrap: false,
+                verify_on_open: false,
+                ..IntegrityOptions::default()
+            }
+        } else {
+            IntegrityOptions {
+                enabled: false,
+                ..IntegrityOptions::default()
+            }
+        };
+        Self::repair_with_cipher_and_integrity(
+            path,
+            max_segment_size,
+            mode,
+            cipher,
+            accept_stale_risk,
+            integrity,
+        )
+    }
+
+    /// Extended repair entry point used by the CLI so a tamper-evidence
+    /// manifest can be updated with the configured signing key and external
+    /// anchor path.
+    pub fn repair_with_cipher_and_integrity<P: AsRef<Path>>(
+        data_dir: P,
+        max_segment_size: u64,
+        mode: RecoveryMode,
+        cipher: Option<Arc<dyn Cipher>>,
+        accept_stale_risk: bool,
+        integrity_options: IntegrityOptions,
+    ) -> crate::error::Result<RecoveryReport> {
+        let path = data_dir.as_ref().to_path_buf();
         ensure_data_dir(&path)?;
+        let integrity_open = Integrity::open(&path, &integrity_options)?;
+        let integrity = integrity_open.manager;
+        let integrity_status = Arc::new(RwLock::new(integrity_open.status));
 
         // Minimal engine construction — only what recover() needs.
         let skipmap = Arc::new(SkipMap::new());
@@ -1406,6 +1481,10 @@ impl StorageEngine {
             recovery_report: None,
             max_normal_segment_id: 0,
             max_segment_id: 0,
+            integrity,
+            integrity_status,
+            active_hash: Arc::new(Mutex::new(SegmentHashState::empty(2))),
+            bootstrap_handle: None,
         };
 
         engine.recover()?;
@@ -1421,6 +1500,20 @@ impl StorageEngine {
     /// are always below `u64::MAX / 2`; compaction output is always above it.
     pub fn active_segment_id(&self) -> u64 {
         self.active_segment_id.load(Ordering::SeqCst)
+    }
+
+    /// Current integrity state (`disabled`, `bootstrapping`, `ready` or
+    /// `degraded`).
+    pub fn integrity_status(&self) -> IntegrityStatus {
+        self.integrity.as_ref().map_or_else(
+            || self.integrity_status.read().unwrap().clone(),
+            |i| i.status(),
+        )
+    }
+
+    /// Manifest head `(event_seq, hash)`, or `None` when integrity is disabled.
+    pub fn integrity_head(&self) -> Option<(u64, [u8; 32])> {
+        self.integrity.as_ref().map(|integrity| integrity.head())
     }
 
     /// Helper to get a segment path from its ID
@@ -1892,6 +1985,43 @@ impl StorageEngine {
         let mut active_size_guard = self.active_size.lock().unwrap();
         *active_file_guard = Some(file);
         *active_size_guard = active_len;
+        *self.active_hash.lock().unwrap() = SegmentHashState::from_file(&active_path, active_id)?;
+        drop(active_file_guard);
+        drop(active_size_guard);
+
+        if let Some(integrity) = self.integrity.clone() {
+            if self.recovery_mode == RecoveryMode::Repair {
+                self.rebaseline_integrity_after_repair(active_id, &integrity)?;
+                *self.integrity_status.write().unwrap() = IntegrityStatus::Ready;
+                integrity.set_status(IntegrityStatus::Ready);
+            } else {
+                let missing = integrity.verify_segments(&self.data_dir, active_id)?;
+                if missing.is_empty() {
+                    *self.integrity_status.write().unwrap() = IntegrityStatus::Ready;
+                    integrity.set_status(IntegrityStatus::Ready);
+                } else if integrity.bootstrap_enabled() && integrity.allows_bootstrap() {
+                    *self.integrity_status.write().unwrap() = IntegrityStatus::Bootstrapping;
+                    integrity.set_status(IntegrityStatus::Bootstrapping);
+                    self.bootstrap_handle =
+                        Some(integrity.spawn_bootstrap(self.data_dir.clone(), missing));
+                } else if integrity.level() == crate::integrity::IntegrityLevel::TamperEvidence {
+                    return Err(LivenError::Integrity(format!(
+                        "{} segment(s) are not covered by the signed integrity manifest (first: {})",
+                        missing.len(),
+                        missing[0]
+                    )));
+                } else {
+                    let reason = format!(
+                        "{} segment(s) have no integrity manifest entry and bootstrap is disabled",
+                        missing.len()
+                    );
+                    warn!("integrity: {reason}");
+                    *self.integrity_status.write().unwrap() =
+                        IntegrityStatus::Degraded(reason.clone());
+                    integrity.set_status(IntegrityStatus::Degraded(reason));
+                }
+            }
+        }
 
         // Log recovery summary if any issues were found
         if report.had_issues {
@@ -1966,6 +2096,42 @@ impl StorageEngine {
 
         self.recovery_report = Some(report);
 
+        Ok(())
+    }
+
+    /// After offline repair, every inactive segment may have been truncated or
+    /// rewritten. Re-hash the final files and append fresh `SegmentSealed`
+    /// records so the manifest describes the repaired state. This runs only in
+    /// `RecoveryMode::Repair`.
+    fn rebaseline_integrity_after_repair(
+        &self,
+        _active_id: u64,
+        integrity: &Integrity,
+    ) -> crate::error::Result<()> {
+        let mut segments = Vec::new();
+        for entry in fs::read_dir(&self.data_dir).map_err(LivenError::Io)? {
+            let entry = entry.map_err(LivenError::Io)?;
+            let path = entry.path();
+            if path.is_file()
+                && path.extension().and_then(|s| s.to_str()) == Some("liven")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && let Ok(id) = stem.parse::<u64>()
+            {
+                segments.push((id, path));
+            }
+        }
+        segments.sort_by_key(|(id, _)| *id);
+        for (id, path) in segments {
+            let sealed = hash_segment_file(&path, id)?;
+            let unchanged = integrity
+                .latest_sealed(id)
+                .is_some_and(|(len, hash)| len == sealed.file_len && hash == sealed.content_hash);
+            if !unchanged {
+                info!("integrity: rebaselining repaired segment {id}");
+                integrity.append_segment_sealed(&sealed, "repair")?;
+            }
+        }
+        integrity.anchor_now()?;
         Ok(())
     }
 
@@ -3027,14 +3193,18 @@ impl StorageEngine {
             .open(&new_path)
             .map_err(LivenError::Io)?;
         pl_create(&new_path);
-        if self.format_version == 2 {
+        let header_bytes = if self.format_version == 2 {
             let header = SegmentHeaderV2::new(new_active_id).encode();
             let mut writer = &file;
             writer.write_all(&header).map_err(LivenError::Io)?;
             pl_write(&new_path, 0, SEGMENT_HEADER_LEN);
-        }
+            header.to_vec()
+        } else {
+            Vec::new()
+        };
         sync_data_dir(&self.data_dir).map_err(LivenError::Io)?;
 
+        seal_active_hash(&self.active_hash, self.integrity.as_deref(), "rollover")?;
         *active_file_guard = Some(file);
         self.active_segment_v2
             .store(self.format_version == 2, Ordering::SeqCst);
@@ -3043,6 +3213,8 @@ impl StorageEngine {
         } else {
             0
         };
+        *self.active_hash.lock().unwrap() =
+            SegmentHashState::new(new_active_id, self.format_version, &header_bytes);
         info!("Rolled over to new active segment {new_active_id} (purge)");
         Ok(())
     }
@@ -3715,14 +3887,18 @@ impl StorageEngine {
         comp_file.lock_exclusive().map_err(LivenError::Io)?;
         test_crash_point("after_create");
 
-        let mut offset = if self.format_version == 2 {
+        let header_bytes = if self.format_version == 2 {
             let header = SegmentHeaderV2::new(compacted_segment_id).encode();
             comp_file.write_all(&header).map_err(LivenError::Io)?;
             pl_write(&compacted_path, 0, SEGMENT_HEADER_LEN);
-            SEGMENT_HEADER_LEN
+            header.to_vec()
         } else {
-            0u64
+            Vec::new()
         };
+        let mut output_hash =
+            SegmentHashState::new(compacted_segment_id, self.format_version, &header_bytes);
+        let mut offset = header_bytes.len() as u64;
+        let input_ids: Vec<u64> = inactive_segments.iter().map(|(id, _)| *id).collect();
 
         // Group rewritten pointers to batch updates: (old, new) so the swap can
         // verify the entry still points at the frame we read.
@@ -3861,6 +4037,7 @@ impl StorageEngine {
             };
             comp_file.write_all(&frame_buf).map_err(LivenError::Io)?;
             pl_write(&compacted_path, offset, offset + frame_len);
+            output_hash.update_frames(&frame_buf, seq_id, seq_id, 1);
             new_pointers.insert(compound_key, (pointer, new_ptr));
             offset += frame_len;
         }
@@ -3884,6 +4061,13 @@ impl StorageEngine {
         // copy on disk, never neither.
         sync_data_dir(&self.data_dir).map_err(LivenError::Io)?;
         test_crash_point("after_sync_dir");
+
+        if let Some(integrity) = &self.integrity {
+            if let Some(sealed) = output_hash.seal() {
+                integrity.append_segment_sealed(&sealed, "compaction")?;
+            }
+            integrity.append_compacted(&input_ids, &[compacted_segment_id], "compaction")?;
+        }
 
         // Swap pointers. The flusher holds  while applying a group
         // commit, including its index updates, so taking the same mutex here closes
@@ -3946,6 +4130,21 @@ impl StorageEngine {
         );
         Ok(())
     }
+}
+
+/// Finalize the active segment's incremental content hash and record a
+/// `SegmentSealed` manifest event. The caller must already have fsynced the
+/// segment and must hold `active_file` so no append can race the seal.
+fn seal_active_hash(
+    active_hash: &Arc<Mutex<SegmentHashState>>,
+    integrity: Option<&Integrity>,
+    reason: &str,
+) -> crate::error::Result<()> {
+    let sealed: Option<SealedSegment> = active_hash.lock().unwrap().seal();
+    if let (Some(integrity), Some(sealed)) = (integrity, sealed) {
+        integrity.append_segment_sealed(&sealed, reason)?;
+    }
+    Ok(())
 }
 
 /// Test-only crash injection point for the compaction crash-consistency test.
@@ -4746,6 +4945,8 @@ fn run_flusher_loop(
     cipher: Option<Arc<dyn Cipher>>,
     encryption_mode: EncryptionMode,
     encrypt_metadata: bool,
+    integrity: Option<Arc<Integrity>>,
+    active_hash: Arc<Mutex<SegmentHashState>>,
 ) {
     // Solo-caller fast path: if the channel is empty after a short check,
     // flush immediately instead of waiting out the full drain window.
@@ -4825,6 +5026,8 @@ fn run_flusher_loop(
             cipher.as_deref(),
             encryption_mode.encrypts_writes(),
             encrypt_metadata,
+            integrity.as_deref(),
+            &active_hash,
         ) {
             // Notify all waiting entries of the failure
             for entry in batch.drain(..) {
@@ -4885,6 +5088,8 @@ fn execute_batch_append(
     cipher: Option<&dyn Cipher>,
     encrypt_writes: bool,
     encrypt_metadata: bool,
+    integrity: Option<&Integrity>,
+    active_hash: &Arc<Mutex<SegmentHashState>>,
 ) -> crate::error::Result<()> {
     let mut active_file_guard = active_file.lock().unwrap();
     let mut active_size_guard = active_size.lock().unwrap();
@@ -4936,8 +5141,11 @@ fn execute_batch_append(
             LivenError::Io(e)
         })?;
 
+        seal_active_hash(active_hash, integrity, "rollover")?;
         *active_file_guard = Some(file);
         *active_size_guard = SEGMENT_HEADER_LEN;
+        *active_hash.lock().unwrap() =
+            SegmentHashState::new(new_active_id, format_version, &header);
         active_segment_v2.store(true, Ordering::SeqCst);
     }
     let payload_v2 = active_segment_v2.load(Ordering::Relaxed);
@@ -5439,8 +5647,10 @@ fn execute_batch_append(
             })?;
         pl_create(&new_path);
         test_crash_point("rollover_after_create");
+        let mut header_bytes = Vec::new();
         if format_version == 2 {
             let header = SegmentHeaderV2::new(new_active_id).encode();
+            header_bytes.extend_from_slice(&header);
             let mut writer = &file;
             writer.write_all(&header).map_err(|e| {
                 failed.store(true, Ordering::SeqCst);
@@ -5456,13 +5666,16 @@ fn execute_batch_append(
         })?;
         test_crash_point("rollover_after_dir_sync");
 
+        seal_active_hash(active_hash, integrity, "rollover")?;
         *active_file_guard = Some(file);
-        active_segment_v2.store(format_version == 2, Ordering::SeqCst);
         *active_size_guard = if format_version == 2 {
             SEGMENT_HEADER_LEN
         } else {
             0
         };
+        *active_hash.lock().unwrap() =
+            SegmentHashState::new(new_active_id, format_version, &header_bytes);
+        active_segment_v2.store(format_version == 2, Ordering::SeqCst);
         info!("Rolled over to new active segment: {}", new_active_id);
     }
 
@@ -5521,6 +5734,23 @@ fn execute_batch_append(
     }
 
     let segment_id = write_segment_id;
+    let batch_first_seq = batch_records_to_add
+        .first()
+        .map(|(record, ..)| record.sequence_id)
+        .unwrap_or(0);
+    let batch_last_seq = batch_records_to_add
+        .last()
+        .map(|(record, ..)| record.sequence_id)
+        .unwrap_or(0);
+    let batch_frame_count = batch_records_to_add.len() as u64;
+    if batch_frame_count > 0 {
+        active_hash.lock().unwrap().update_frames(
+            &frame_buf,
+            batch_first_seq,
+            batch_last_seq,
+            batch_frame_count,
+        );
+    }
 
     let mut offset_acc = current_offset;
     let mut records_iter = batch_records_to_add.into_iter();
@@ -6173,6 +6403,16 @@ impl StorageEngine {
                 continue;
             }
 
+            if let Some(integrity) = &self.integrity {
+                integrity.append_retention_deleted(
+                    &[segment_id],
+                    self.current_sequence_id
+                        .load(Ordering::SeqCst)
+                        .saturating_sub(1),
+                    "retention",
+                )?;
+            }
+
             let freed_bytes = path.metadata().map(|m| m.len()).unwrap_or(0);
             let keys: Vec<IndexKey> = self
                 .skipmap
@@ -6447,6 +6687,8 @@ mod ack_tests {
             None,
             false,
             false,
+            None,
+            &Arc::new(Mutex::new(SegmentHashState::empty(2))),
         )
         .unwrap();
 
@@ -6467,6 +6709,9 @@ impl Drop for StorageEngine {
 
         // Wait for flusher thread to complete
         if let Some(handle) = self.flusher_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.bootstrap_handle.take() {
             let _ = handle.join();
         }
 
