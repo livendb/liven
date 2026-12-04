@@ -848,8 +848,9 @@ pub struct OpenedCrypto {
     pub source: String,
     /// KEK fingerprint (also the manifest `provider_id`).
     pub fingerprint: String,
-    /// Unwrapped DEKs, keyed by key index (one atomic-map lookup per write).
-    dek_cache: Mutex<HashMap<u32, Arc<Zeroizing<[u8; 32]>>>>,
+    /// Unwrapped DEKs and their keyed AEAD instances, by key index (one map
+    /// lookup per frame; the XChaCha20 key schedule is not redone per frame).
+    dek_cache: Mutex<HashMap<u32, Arc<CachedKey>>>,
     /// Tenant -> active key index, so writes do not re-scan the registry.
     tenant_key: Mutex<HashMap<String, u32>>,
     /// Per-frame nonce CSPRNG.
@@ -877,17 +878,33 @@ pub fn open(data_dir: &Path, cfg: &MasterKeyConfig) -> Result<OpenedCrypto> {
     })
 }
 
+/// A DEK plus the AEAD instance keyed by it. Keeping the keyed cipher avoids
+/// re-running the XChaCha20 key schedule on every frame.
+struct CachedKey {
+    #[allow(dead_code)]
+    dek: Zeroizing<[u8; 32]>,
+    cipher: XChaCha20Poly1305,
+}
+
+impl CachedKey {
+    fn new(dek: Zeroizing<[u8; 32]>) -> Result<Self> {
+        let cipher = XChaCha20Poly1305::new_from_slice(&dek[..])
+            .map_err(|_| CryptoError::InvalidMasterKey("bad DEK length".to_string()))?;
+        Ok(Self { dek, cipher })
+    }
+}
+
 impl OpenedCrypto {
-    fn dek_by_index(&self, index: u32) -> Result<Arc<Zeroizing<[u8; 32]>>> {
+    fn dek_by_index(&self, index: u32) -> Result<Arc<CachedKey>> {
         if let Some(d) = self.dek_cache.lock().unwrap().get(&index).cloned() {
             return Ok(d);
         }
-        let d = Arc::new(self.registry.dek(index)?);
+        let d = Arc::new(CachedKey::new(self.registry.dek(index)?)?);
         self.dek_cache.lock().unwrap().insert(index, d.clone());
         Ok(d)
     }
 
-    fn dek_for_tenant(&self, tenant: &str) -> Result<(u32, Arc<Zeroizing<[u8; 32]>>)> {
+    fn dek_for_tenant(&self, tenant: &str) -> Result<(u32, Arc<CachedKey>)> {
         let cached = self.tenant_key.lock().unwrap().get(tenant).copied();
         if let Some(index) = cached
             && let Ok(d) = self.dek_by_index(index)
@@ -895,7 +912,7 @@ impl OpenedCrypto {
             return Ok((index, d));
         }
         let (index, dek) = self.registry.dek_for_tenant(tenant)?;
-        let dek = Arc::new(dek);
+        let dek = Arc::new(CachedKey::new(dek)?);
         self.tenant_key
             .lock()
             .unwrap()
@@ -948,9 +965,8 @@ impl Cipher for OpenedCrypto {
         }
         let aad_bytes = data_aad(aad, suite, index);
         let nonce = self.next_nonce();
-        let cipher = XChaCha20Poly1305::new_from_slice(&dek[..])
-            .map_err(|_| LivenError::Encryption("bad DEK length".into()))?;
-        let ct = cipher
+        let ct = dek
+            .cipher
             .encrypt(
                 XNonce::from_slice(&nonce),
                 Payload {
@@ -980,9 +996,8 @@ impl Cipher for OpenedCrypto {
         let dek = self
             .dek_by_index(index)
             .map_err(|e| LivenError::Encryption(e.to_string()))?;
-        let cipher = XChaCha20Poly1305::new_from_slice(&dek[..])
-            .map_err(|_| LivenError::Encryption("bad DEK length".into()))?;
-        let pt = cipher
+        let pt = dek
+            .cipher
             .decrypt(
                 XNonce::from_slice(&envelope[5..5 + 24]),
                 Payload {
