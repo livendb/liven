@@ -26,7 +26,7 @@ pub enum AckError {
 pub struct ShutdownSentinel;
 
 /// Represents write operations enqueued in the group-commit ring buffer.
-pub enum LogEntry {
+pub(crate) enum LogEntry {
     Single {
         /// Namespace path (empty for the default namespace).
         namespace: Vec<String>,
@@ -76,7 +76,7 @@ pub struct LogRingBuffer {
 }
 
 impl LogRingBuffer {
-    pub fn new(tx: std::sync::mpsc::SyncSender<LogEntry>) -> Self {
+    pub(crate) fn new(tx: std::sync::mpsc::SyncSender<LogEntry>) -> Self {
         Self { tx }
     }
 
@@ -115,7 +115,7 @@ impl LogRingBuffer {
     }
 
     /// Enqueues a transaction without waiting for response.
-    pub fn tx_send(&self, entry: LogEntry) -> crate::error::Result<()> {
+    pub(crate) fn tx_send(&self, entry: LogEntry) -> crate::error::Result<()> {
         self.tx
             .send(entry)
             .map_err(|_| crate::error::LivenError::FlusherTerminated)

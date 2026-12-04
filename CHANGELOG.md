@@ -28,13 +28,12 @@ directories keep opening; new segments use the versioned v2 format.
 - `StorageEngine::new_with_tuning*` are deprecated in favour of
   `StorageOptions`; they still work for one release.
 - **Namespaces.** `StorageEngine::namespace(&[&str])` and `Liven::namespace(&[&str])`
-  return a scoped handle (insert/upsert/delete/get/scan/list_keys). The same
-  stream/key in different namespaces never collide. Supporting changes:
-  `StorageEngine::streams_set` is now keyed by `IndexKey` (was `String`),
-  `StorageEngine::timestamp_indexes` is keyed by the namespace+stream prefix
-  `IndexKey` (was `String` stream name), and `ring_buffer::LogEntry` write
-  variants gained `namespace`/`ns_ram` fields. Code that matched or constructed
-  those types directly must update.
+  return a scoped handle (insert/upsert/delete/get/scan/list_keys) and are the
+  public route. `StorageEngine::streams_set` and
+  `StorageEngine::timestamp_indexes` are now `pub(crate)` (keyed by `IndexKey`),
+  `ring_buffer::LogEntry` is `pub(crate)` and its write variants gained
+  `namespace`/`ns_ram`, and the `*_ns` storage method variants are `pub(crate)`.
+  Code that matched or constructed those types directly must update.
 - New error `LivenError::NamespaceIndexRamLimitExceeded { namespace, .. }` when a
   tenant exceeds `max_namespace_index_ram_mb`. Wire code:
   `namespace_index_ram_limit_exceeded`.

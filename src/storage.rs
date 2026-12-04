@@ -358,7 +358,7 @@ pub struct StorageEngine {
     flush_fsyncs: Arc<AtomicU64>,
     flush_batches: Arc<AtomicU64>,
     flush_entries: Arc<AtomicU64>,
-    pub streams_set: Arc<Mutex<HashSet<IndexKey>>>,
+    pub(crate) streams_set: Arc<Mutex<HashSet<IndexKey>>>,
     /// Keys with an in-flight `insert` that has been enqueued but not yet
     /// acknowledged. Used to preserve insert uniqueness after the executor
     /// releases `write_lock` before the ack wait.
@@ -383,7 +383,8 @@ pub struct StorageEngine {
     /// active frame. All writers still serialise on the flusher thread and the
     /// `active_file` mutex, so writes are globally ordered regardless.
     pub write_lock: Arc<Mutex<()>>,
-    pub timestamp_indexes: Arc<Mutex<HashMap<IndexKey, Arc<timestamp_index::TimestampIndex>>>>,
+    pub(crate) timestamp_indexes:
+        Arc<Mutex<HashMap<IndexKey, Arc<timestamp_index::TimestampIndex>>>>,
     /// Exact per-namespace index-RAM counters. Looked up once per handle/write so
     /// accounting is a single atomic add.
     namespace_ram: Arc<Mutex<HashMap<Vec<String>, Arc<AtomicU64>>>>,
@@ -1011,7 +1012,12 @@ impl StorageEngine {
     }
 
     /// Namespace-aware [`contains_key`](Self::contains_key).
-    pub fn contains_key_ns(&self, namespace: &[String], stream_name: &str, key: &str) -> bool {
+    pub(crate) fn contains_key_ns(
+        &self,
+        namespace: &[String],
+        stream_name: &str,
+        key: &str,
+    ) -> bool {
         self.index_key_ns(namespace, stream_name, key)
             .is_ok_and(|k| self.skipmap.contains_key(&k))
     }
@@ -1027,7 +1033,7 @@ impl StorageEngine {
     }
 
     /// Namespace-aware [`pointer`](Self::pointer).
-    pub fn pointer_ns(
+    pub(crate) fn pointer_ns(
         &self,
         namespace: &[String],
         stream_name: &str,
@@ -2332,7 +2338,7 @@ impl StorageEngine {
     }
 
     /// Namespace-aware [`replace`](Self::replace).
-    pub fn replace_ns(
+    pub(crate) fn replace_ns(
         &self,
         namespace: &[String],
         stream_name: &str,
@@ -2388,7 +2394,7 @@ impl StorageEngine {
     }
 
     /// Namespace-aware [`append`](Self::append).
-    pub fn append_ns(
+    pub(crate) fn append_ns(
         &self,
         namespace: &[String],
         stream_name: &str,
@@ -2404,7 +2410,7 @@ impl StorageEngine {
 
     /// Unique insert into a namespace: fails if the key is already live or an
     /// insert for the same key is in flight.
-    pub fn insert_ns(
+    pub(crate) fn insert_ns(
         &self,
         namespace: &[String],
         stream_name: &str,
@@ -2498,7 +2504,7 @@ impl StorageEngine {
     }
 
     /// Namespace-aware [`append_tombstone_batch`](Self::append_tombstone_batch).
-    pub fn append_tombstone_batch_ns(
+    pub(crate) fn append_tombstone_batch_ns(
         &self,
         namespace: &[String],
         stream_name: &str,
@@ -2680,7 +2686,7 @@ impl StorageEngine {
     }
 
     /// Namespace-aware [`get`](Self::get).
-    pub fn get_ns(
+    pub(crate) fn get_ns(
         &self,
         namespace: &[String],
         stream_name: &str,
@@ -2700,7 +2706,7 @@ impl StorageEngine {
     }
 
     /// Lists all streams in `namespace`, decoding them from the stream-prefix set.
-    pub fn list_streams_ns(&self, namespace: &[String]) -> Vec<String> {
+    pub(crate) fn list_streams_ns(&self, namespace: &[String]) -> Vec<String> {
         let Ok(ns_prefix) = IndexKey::namespace_prefix(namespace) else {
             return Vec::new();
         };
@@ -2753,7 +2759,7 @@ impl StorageEngine {
     }
 
     /// Namespace-aware [`list_keys`](Self::list_keys).
-    pub fn list_keys_ns(&self, namespace: &[String], stream_name: &str) -> Vec<String> {
+    pub(crate) fn list_keys_ns(&self, namespace: &[String], stream_name: &str) -> Vec<String> {
         let Ok(prefix) = IndexKey::stream_prefix(namespace, stream_name) else {
             return Vec::new();
         };
@@ -2833,7 +2839,7 @@ impl StorageEngine {
     }
 
     /// Namespace-aware [`scan_live_stream`](Self::scan_live_stream).
-    pub fn scan_live_stream_ns(
+    pub(crate) fn scan_live_stream_ns(
         &self,
         namespace: &[String],
         stream_name: &str,
@@ -4006,7 +4012,7 @@ impl StorageEngine {
     }
 
     /// Namespace-aware [`scan_by_time_range`](Self::scan_by_time_range).
-    pub fn scan_by_time_range_ns(
+    pub(crate) fn scan_by_time_range_ns(
         &self,
         namespace: &[String],
         stream_name: &str,
