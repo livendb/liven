@@ -200,9 +200,11 @@ pub struct StorageEngine {
     /// Incremented on each segment rollover, independent of the sequence ID.
     pub segment_id_counter: Arc<AtomicU64>,
     /// Serialises operations that do a read-check-then-write.
-    /// Held by single Insert, single Upsert, InsertBatch, UpsertBatch, Update,
-    /// DeleteKey, PipelineUpdate and PipelineDelete (full-scan path). In other
-    /// words every mutating path takes it, so writers are globally serialised.
+    /// Held by Insert, InsertBatch, Update, DeleteKey, Empty, Drop,
+    /// PipelineUpdate and PipelineDelete. Upsert and UpsertBatch do **not**
+    /// take it: they are last-writer-wins and replace a key with a single
+    /// active frame. All writers still serialise on the flusher thread and the
+    /// `active_file` mutex, so writes are globally ordered regardless.
     pub write_lock: Arc<Mutex<()>>,
     pub timestamp_indexes: Arc<Mutex<HashMap<String, Arc<timestamp_index::TimestampIndex>>>>,
     /// Handle to the background flusher thread for clean shutdown coordination.
@@ -951,9 +953,11 @@ impl StorageEngine {
                                     ts_idx.entry(stream_name.to_string()).or_insert_with(|| {
                                         Arc::new(timestamp_index::TimestampIndex::new())
                                     });
-                                Arc::get_mut(entry)
-                                    .unwrap()
-                                    .insert(_timestamp, seq_id, pointer);
+                                // `TimestampIndex::insert` takes `&self` (SkipMap
+                                // interior mutability), so no exclusive `Arc`
+                                // access is required and a shared index can be
+                                // populated safely.
+                                entry.insert(_timestamp, seq_id, pointer);
                             }
                         }
                     }
@@ -1124,7 +1128,6 @@ impl StorageEngine {
                 );
             }
 
-            let mut segment_corrupted = false;
             let mut truncate_to: Option<u64> = None;
             let mut truncate_marker: Option<PathBuf> = None;
 
@@ -1143,7 +1146,10 @@ impl StorageEngine {
                     match tear.kind {
                         TearKind::Header => warn!(
                             "Torn header at offset {} in segment {} ({} bytes discarded). Truncating to {}.",
-                            tear.offset, tear.segment_id, tear.file_len - tear.offset, t
+                            tear.offset,
+                            tear.segment_id,
+                            tear.file_len - tear.offset,
+                            t
                         ),
                         TearKind::Payload => warn!(
                             "Torn payload at offset {} in segment {} (declared {} bytes, {} available). Truncating to {}.",
@@ -1155,15 +1161,24 @@ impl StorageEngine {
                         ),
                         TearKind::Crc => warn!(
                             "CRC mismatch at offset {} in segment {} - torn write assumed. Truncating to offset {} ({} bytes discarded).",
-                            tear.offset, tear.segment_id, t, tear.file_len - t
+                            tear.offset,
+                            tear.segment_id,
+                            t,
+                            tear.file_len - t
                         ),
                         TearKind::Parse => warn!(
                             "Unparseable payload at offset {} in segment {} - torn write assumed. Truncating to {} ({} bytes discarded).",
-                            tear.offset, tear.segment_id, t, tear.file_len - t
+                            tear.offset,
+                            tear.segment_id,
+                            t,
+                            tear.file_len - t
                         ),
                         TearKind::Trailing => warn!(
                             "Trailing bytes after last frame in segment {} (offset {}, {} bytes discarded). Truncating to {}.",
-                            tear.segment_id, tear.offset, tear.file_len - tear.offset, t
+                            tear.segment_id,
+                            tear.offset,
+                            tear.file_len - tear.offset,
+                            t
                         ),
                     }
                     report
@@ -1185,45 +1200,27 @@ impl StorageEngine {
                         report.had_issues = true;
                     }
                     TearKind::Crc | TearKind::Parse => {
+                        // Unreachable after the inactive-segment change in
+                        // `handle_tear`, but kept defensive: report the region
+                        // and leave the index untouched. Removing index entries
+                        // here would drop acknowledged keys from the readable
+                        // prefix.
                         let approx_keys = self
                             .skipmap
                             .iter()
                             .filter(|e| e.value().segment_id == tear.segment_id)
                             .count();
-                        if tear.kind == TearKind::Crc {
-                            warn!(
-                                "CRC mismatch in inactive segment {} at offset {} - skipping segment (~{} keys potentially affected).",
-                                tear.segment_id, tear.offset, approx_keys
-                            );
-                        } else {
-                            warn!(
-                                "Unparseable payload in inactive segment {} at offset {} - skipping segment (~{} keys affected).",
-                                tear.segment_id, tear.offset, approx_keys
-                            );
-                        }
+                        warn!(
+                            "Corrupt region in inactive segment {} at offset {} - leaving segment in place (~{} indexed keys unaffected).",
+                            tear.segment_id, tear.offset, approx_keys
+                        );
                         report
                             .skipped_segments
                             .push((tear.segment_id, tear.offset, approx_keys));
                         report.had_issues = true;
-                        segment_corrupted = true;
                     }
                     TearKind::Trailing => {}
                 },
-            }
-
-            if segment_corrupted {
-                let keys_to_remove: Vec<String> = self
-                    .skipmap
-                    .iter()
-                    .filter(|e| e.value().segment_id == tear.segment_id)
-                    .map(|e| e.key().clone())
-                    .collect();
-                for key in &keys_to_remove {
-                    if self.skipmap.remove(key).is_some() {
-                        let overhead = primary_charge(key);
-                        self.index_ram_bytes.fetch_sub(overhead, Ordering::SeqCst);
-                    }
-                }
             }
 
             if let Some(target) = truncate_to {
@@ -1358,10 +1355,16 @@ impl StorageEngine {
             });
         }
 
-        // Inactive segments are left on disk and simply stop contributing
-        // frames after the tear, matching pre-salvage behavior. Repair may
-        // still truncate them above, after salvaging stranded frames.
-        if !is_active && kind != TearKind::Trailing {
+        // Inactive segments with a torn header/payload are left on disk and
+        // simply stop contributing frames; those tears are always at EOF, so
+        // no valid frame is discarded. CRC/parse failures are different: they
+        // can sit mid-file and leave the readable prefix intact, so they fall
+        // through to a backed-up truncation like the active segment. Keys are
+        // never removed from the index here (see `process_deferred_tears`).
+        if !is_active
+            && kind != TearKind::Trailing
+            && !matches!(kind, TearKind::Crc | TearKind::Parse)
+        {
             return Ok(TearDecision::SkipRemainder);
         }
 
