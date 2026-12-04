@@ -136,6 +136,10 @@ harness = false
 name = "write_path_bench"
 harness = false
 
+[[bench]]
+name = "crypto_bench"
+harness = false
+
 [package.metadata.deb]
 maintainer = "LIVEN Maintainers <team@livendb.com>"
 copyright = "2026, LIVEN Maintainers <team@livendb.com>"

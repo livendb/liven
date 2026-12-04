@@ -120,6 +120,11 @@ directories keep opening; new segments use the versioned v2 format.
   `encryption_master_key_path`, `encryption_allow_key_in_data_dir`.
 - Encryption requires `storage.format_version = 2`; enabling it on a v1
   directory is refused at startup.
+- Benchmarks: `write_path_bench --encrypted` and `--sync off` (test-hooks only),
+  plus `crypto_bench` (payload encode/decode microbenchmarks and a 100k-record
+  read-path comparison). Results in `bench-results/2026-12-04-phase1-crypto.md`.
+- The keyed AEAD instance is cached per DEK, so the XChaCha20 key schedule is
+  not repeated for every frame.
 
 ## [0.1.4] — unreleased
 

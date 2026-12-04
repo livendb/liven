@@ -36,6 +36,7 @@ struct Args {
     max_fds: usize,
     max_index_ram_mb: usize,
     encrypted: bool,
+    sync: String,
 }
 
 impl Default for Args {
@@ -54,6 +55,7 @@ impl Default for Args {
             max_fds: 64,
             max_index_ram_mb: 1024,
             encrypted: false,
+            sync: "always".to_string(),
         }
     }
 }
@@ -131,10 +133,13 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|e: std::num::ParseIntError| e.to_string())?
             }
             "--encrypted" => args.encrypted = true,
+            "--sync" => {
+                args.sync = iter.next().ok_or("--sync needs a value")?;
+            }
             "--bench" => {}
             "--help" | "-h" => {
                 println!(
-                    "write_path_bench --writers 1,8,32,128 --ops 200 --modes embedded,executor-hold,executor-narrow,tcp [--encrypted]"
+                    "write_path_bench --writers 1,8,32,128 --ops 200 --modes embedded,executor-hold,executor-narrow,tcp [--encrypted] [--sync always|off]"
                 );
                 std::process::exit(0);
             }
@@ -145,7 +150,7 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn make_engine(args: &Args, dir: &std::path::Path) -> Arc<StorageEngine> {
-    #[cfg_attr(not(feature = "crypto"), allow(unused_mut))]
+    #[allow(unused_mut)]
     let mut options = StorageOptions::new(dir)
         .segment_size(args.segment_mb * 1024 * 1024)
         .recovery_mode(RecoveryMode::Default)
@@ -156,6 +161,18 @@ fn make_engine(args: &Args, dir: &std::path::Path) -> Arc<StorageEngine> {
         .broadcast_capacity(4_096)
         .commit_drain_window_us(5_000)
         .commit_max_batch_size(2_048);
+
+    #[cfg(feature = "test-hooks")]
+    {
+        options = options.sync_mode(&args.sync);
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        assert_eq!(
+            args.sync, "always",
+            "--sync requires the 'test-hooks' feature"
+        );
+    }
 
     if args.encrypted {
         #[cfg(feature = "crypto")]

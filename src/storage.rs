@@ -560,6 +560,10 @@ pub struct StorageOptions {
     format_version: u8,
     encryption_mode: EncryptionMode,
     cipher: Option<Arc<dyn Cipher>>,
+    /// Benchmark/test only (feature `test-hooks`). `"always"` is the durable
+    /// default; anything else skips the per-batch `sync_data`.
+    #[cfg(feature = "test-hooks")]
+    sync_mode: String,
 }
 
 impl std::fmt::Debug for StorageOptions {
@@ -595,6 +599,8 @@ impl StorageOptions {
             format_version: 2,
             encryption_mode: EncryptionMode::Off,
             cipher: None,
+            #[cfg(feature = "test-hooks")]
+            sync_mode: "always".to_string(),
         }
     }
 
@@ -696,6 +702,15 @@ impl StorageOptions {
         self
     }
 
+    /// **Benchmark/test only.** `"always"` (the only durable setting) fsyncs
+    /// before acknowledging; any other value skips the per-batch `sync_data` and
+    /// must never be used outside `cargo bench`/tests.
+    #[cfg(feature = "test-hooks")]
+    pub fn sync_mode(mut self, mode: &str) -> Self {
+        self.sync_mode = mode.to_string();
+        self
+    }
+
     #[allow(deprecated)]
     pub fn open(self) -> crate::error::Result<StorageEngine> {
         let mut engine = StorageEngine::open_engine(
@@ -712,6 +727,16 @@ impl StorageOptions {
             self.format_version,
             self.encryption_mode,
             self.cipher,
+            {
+                #[cfg(feature = "test-hooks")]
+                {
+                    self.sync_mode.clone()
+                }
+                #[cfg(not(feature = "test-hooks"))]
+                {
+                    "always".to_string()
+                }
+            },
         )?;
         // Limits that do not participate in recovery are applied after open.
         engine.max_key_bytes = self.max_key_bytes;
@@ -844,6 +869,7 @@ impl StorageEngine {
             format_version,
             EncryptionMode::Off,
             None,
+            "always".to_string(),
         )
     }
 
@@ -866,6 +892,7 @@ impl StorageEngine {
         format_version: u8,
         encryption_mode: EncryptionMode,
         cipher: Option<Arc<dyn Cipher>>,
+        sync_mode: String,
     ) -> crate::error::Result<Self> {
         if !matches!(format_version, 1 | 2) {
             return Err(LivenError::Config(format!(
@@ -886,7 +913,6 @@ impl StorageEngine {
         let path = data_dir.as_ref().to_path_buf();
         ensure_data_dir(&path)?;
 
-        let sync_mode: String = "always".to_string();
         let max_scan_results: usize = 100_000;
 
         let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(max_connections));
@@ -5486,6 +5512,59 @@ pub fn serialize_payload_v2_into(
 /// (empty) namespace maps to the empty tenant.
 fn tenant_of(namespace: &[String]) -> &str {
     namespace.first().map(String::as_str).unwrap_or("")
+}
+
+/// Benchmark-only wrapper around [`encode_payload_for_frame`]. The function is
+/// on the hot write path and deliberately not public.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn bench_encode_payload_for_frame(
+    namespace: &[String],
+    stream_name: &str,
+    key: &str,
+    value: &DataValue,
+    payload_v2: bool,
+    cipher: Option<&dyn Cipher>,
+    encrypt_writes: bool,
+    seq_id: u64,
+    timestamp: i64,
+) -> crate::error::Result<(u8, Vec<u8>)> {
+    let mut out = Vec::new();
+    let value_type = value.type_tag();
+    let flags = encode_payload_for_frame(
+        &mut out,
+        namespace,
+        stream_name,
+        key,
+        value,
+        payload_v2,
+        cipher,
+        encrypt_writes,
+        seq_id,
+        timestamp,
+        value_type,
+        FLAG_ACTIVE,
+    )?;
+    Ok((flags, out))
+}
+
+/// Benchmark-only wrapper around [`decode_frame_payload`].
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn bench_decode_frame_payload(
+    cipher: Option<&dyn Cipher>,
+    payload: &[u8],
+    seq_id: u64,
+    timestamp: i64,
+    type_tag: u8,
+    flags: u8,
+) -> crate::error::Result<Record> {
+    let crc = crc32fast::hash(payload);
+    decode_frame_payload(
+        cipher, payload, crc, 0, 0, seq_id, timestamp, type_tag, flags,
+    )
 }
 
 /// Encode one frame payload into `out`: cleartext metadata followed by either
