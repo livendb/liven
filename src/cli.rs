@@ -347,6 +347,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     max_segment_size as u64,
                     storage::RecoveryMode::Repair,
                     cipher,
+                    args.contains(&"--accept-stale-risk".to_string()),
                 )?;
 
                 println!("\n=== Repair Report ===");

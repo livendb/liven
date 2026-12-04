@@ -154,6 +154,14 @@ pub enum LivenError {
         keys: String,
     },
 
+    /// `--repair` would truncate a corrupted frame whose metadata is encrypted,
+    /// so the key it belongs to cannot be identified to stop an older version
+    /// resurfacing. The operator must opt in explicitly.
+    #[error(
+        "segment {segment_id} at offset {offset}: the corrupted frame has encrypted metadata, so its key cannot be identified; truncating could leave an older value of that key live. Re-run with --accept-stale-risk to accept this risk."
+    )]
+    StaleRiskNotAccepted { segment_id: u64, offset: u64 },
+
     // ── On-disk format ────────────────────────────────────────────
     /// A segment uses an on-disk format this build cannot read. Recovery must
     /// never treat it as a torn v1 tail, or it could truncate valid data.
@@ -243,6 +251,7 @@ impl WireError {
             LivenError::SegmentLockTimeout { .. } => "segment_lock_timeout",
             LivenError::StrictCrcMismatch { .. } => "strict_crc_mismatch",
             LivenError::RecoveryRequired { .. } => "recovery_required",
+            LivenError::StaleRiskNotAccepted { .. } => "stale_risk_not_accepted",
             LivenError::UnsupportedFormatVersion { .. } => "unsupported_format_version",
             LivenError::CorruptSegmentHeader { .. } => "corrupt_segment_header",
             LivenError::EncryptedPayloadUnsupported { .. } => "encrypted_payload_unsupported",

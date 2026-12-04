@@ -3,6 +3,7 @@ use crate::error::LivenError;
 use crate::types::{DataValue, LogPointer, Record};
 use crossbeam_skiplist::SkipMap;
 use fs2::FileExt;
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -86,6 +87,10 @@ pub struct RecoveryReport {
     /// reported meaningfully under `EncryptionMode::Required`, where it flags
     /// data that was written before encryption was enabled.
     pub plaintext_frames: usize,
+    /// Frames `--repair --accept-stale-risk` truncated whose metadata was
+    /// encrypted, so their key could not be identified. Each entry is
+    /// `(segment_id, offset)`.
+    pub stale_risk_frames: Vec<(u64, u64)>,
     /// Whether any recovery action was taken (false for clean startups).
     pub had_issues: bool,
 }
@@ -426,6 +431,9 @@ pub struct StorageEngine {
     /// When true, new encrypted frames also hide the metadata prefix
     /// (stream/key/namespace) inside the envelope.
     pub encrypt_metadata: bool,
+    /// Repair-only: allow truncating a corrupted frame whose encrypted metadata
+    /// makes its key unidentifiable (an older version may resurface).
+    pub accept_stale_risk: bool,
     /// Optional cipher implementation (feature `crypto`). `None` means encrypted
     /// frames cannot be decrypted and are rejected with an actionable error.
     cipher: Option<Arc<dyn Cipher>>,
@@ -1053,6 +1061,7 @@ impl StorageEngine {
             format_version,
             encryption_mode,
             encrypt_metadata,
+            accept_stale_risk: false,
             cipher,
             active_segment_v2: Arc::new(AtomicBool::new(false)),
             lock_timeout_secs: 5,
@@ -1286,17 +1295,22 @@ impl StorageEngine {
         max_segment_size: u64,
         mode: RecoveryMode,
     ) -> crate::error::Result<RecoveryReport> {
-        Self::repair_with_cipher(data_dir, max_segment_size, mode, None)
+        Self::repair_with_cipher(data_dir, max_segment_size, mode, None, false)
     }
 
     /// Like [`repair`](Self::repair), but with a cipher so encrypted frames can
     /// be indexed (their metadata is cleartext) and their keys extracted during
     /// salvage. Salvaged frames are copied byte-for-byte, never re-encrypted.
+    ///
+    /// `accept_stale_risk` permits truncating a corrupted frame whose metadata is
+    /// encrypted (its key cannot be identified, so an older version may
+    /// resurface). Without it, such a frame aborts repair.
     pub fn repair_with_cipher<P: AsRef<Path>>(
         data_dir: P,
         max_segment_size: u64,
         mode: RecoveryMode,
         cipher: Option<Arc<dyn Cipher>>,
+        accept_stale_risk: bool,
     ) -> crate::error::Result<RecoveryReport> {
         let path = data_dir.as_ref().to_path_buf();
         ensure_data_dir(&path)?;
@@ -1366,6 +1380,7 @@ impl StorageEngine {
             format_version: 2,
             encryption_mode: EncryptionMode::Off,
             encrypt_metadata: false,
+            accept_stale_risk,
             cipher,
             active_segment_v2: Arc::new(AtomicBool::new(false)),
             lock_timeout_secs: 5,
@@ -1902,6 +1917,19 @@ impl StorageEngine {
             }
         }
 
+        if !report.stale_risk_frames.is_empty() {
+            warn!(
+                "RECOVERY: {} corrupted frame(s) with encrypted metadata were truncated under --accept-stale-risk; an older version of those keys may be live",
+                report.stale_risk_frames.len()
+            );
+            for (segment_id, offset) in &report.stale_risk_frames {
+                warn!(
+                    "  Stale-risk frame: segment {} offset {}",
+                    segment_id, offset
+                );
+            }
+        }
+
         report.plaintext_frames = plaintext_frames;
         if self.encryption_mode == EncryptionMode::Required && plaintext_frames > 0 {
             warn!(
@@ -1939,6 +1967,31 @@ impl StorageEngine {
             let is_active = tear.segment_id == active_id;
             let path = self.segment_path(tear.segment_id);
             let file = File::open(&path).map_err(LivenError::Io)?;
+
+            // `--repair` truncation of a corrupted frame whose metadata is
+            // encrypted cannot identify the frame's key, so an older version of
+            // that key could resurface. Require the explicit opt-in.
+            if !is_active
+                && tear.kind != TearKind::Trailing
+                && self.recovery_mode == RecoveryMode::Repair
+                && flags_at(&file, tear.file_len, tear.offset)
+                    .is_some_and(|f| f & FLAG_ENCRYPTED_METADATA != 0)
+                && extract_key_at(&file, tear.file_len, tear.offset).is_none()
+            {
+                if !self.accept_stale_risk {
+                    return Err(LivenError::StaleRiskNotAccepted {
+                        segment_id: tear.segment_id,
+                        offset: tear.offset,
+                    });
+                }
+                warn!(
+                    "ACCEPTING STALE RISK: segment {} offset {} has encrypted metadata; its key cannot be identified and an older value may resurface after truncation",
+                    tear.segment_id, tear.offset
+                );
+                report
+                    .stale_risk_frames
+                    .push((tear.segment_id, tear.offset));
+            }
 
             if matches!(tear.kind, TearKind::Crc | TearKind::Parse) {
                 self.maybe_backup_for_repair(&path, tear.segment_id, report)?;
@@ -2990,6 +3043,16 @@ impl StorageEngine {
     /// payload read, and oversized/corrupt headers get an fstat bounds check.
     pub fn read_record(&self, pointer: LogPointer) -> crate::error::Result<Record> {
         let file = self.get_or_load_file_handle(pointer.segment_id)?;
+        self.read_record_with_file(&file, pointer)
+    }
+
+    /// Like [`read_record`](Self::read_record) but with an already-resolved file
+    /// handle, so scans can avoid re-locking the handle cache per record.
+    fn read_record_with_file(
+        &self,
+        file: &File,
+        pointer: LogPointer,
+    ) -> crate::error::Result<Record> {
         let offset = pointer.file_offset;
 
         const HEADER_LEN: usize = 26;
@@ -3270,7 +3333,10 @@ impl StorageEngine {
             return Ok(Vec::new());
         };
 
-        let mut records: Vec<Record> = Vec::new();
+        // Snapshot the stream's live pointers, then read/decrypt them in
+        // parallel. `par_iter().collect()` preserves index order.
+        let mut entries: Vec<(IndexKey, LogPointer)> =
+            Vec::with_capacity(effective_limit.min(4096));
         for entry in self
             .skipmap
             .range::<IndexKey, _>((Bound::Included(&prefix), Bound::Unbounded))
@@ -3278,33 +3344,43 @@ impl StorageEngine {
             if !prefix.is_prefix_of(entry.key()) {
                 break; // past this stream's key range
             }
-            if records.len() >= effective_limit {
+            if entries.len() >= effective_limit {
                 break;
             }
+            entries.push((entry.key().clone(), *entry.value()));
+        }
 
-            let key = entry.key();
-            let mut pointer = *entry.value();
-            self.frames_read.fetch_add(1, Ordering::Relaxed);
-            let record = match self.read_record(pointer) {
-                Ok(r) => Some(r),
-                Err(_) => {
-                    // Compaction may have relocated the record; retry once with a
-                    // fresh pointer, and give up if it is now gone.
-                    pointer = match self.skipmap.get(key) {
-                        Some(e) => *e.value(),
-                        None => continue,
-                    };
-                    self.frames_read.fetch_add(1, Ordering::Relaxed);
-                    self.read_record(pointer).ok()
-                }
-            };
-            if let Some(rec) = record {
-                // Structured keys make the stream part of the index prefix, so
-                // no post-hoc stream-name check is needed (and a stream name
-                // containing ':' cannot collide).
-                records.push(rec);
+        // Resolve each referenced segment's handle once; the per-record path
+        // otherwise locks the handle cache for every read.
+        let mut handles: HashMap<u64, Arc<File>> = HashMap::new();
+        for (_, pointer) in &entries {
+            if !handles.contains_key(&pointer.segment_id)
+                && let Ok(file) = self.get_or_load_file_handle(pointer.segment_id)
+            {
+                handles.insert(pointer.segment_id, file);
             }
         }
+
+        let mut records: Vec<Record> = entries
+            .par_iter()
+            .with_min_len(512)
+            .filter_map(|(key, pointer)| {
+                self.frames_read.fetch_add(1, Ordering::Relaxed);
+                if let Some(file) = handles.get(&pointer.segment_id)
+                    && let Ok(r) = self.read_record_with_file(file, *pointer)
+                {
+                    return Some(r);
+                }
+                // Compaction may have relocated the record; retry once with a
+                // fresh pointer, and give up if it is gone.
+                let pointer = match self.skipmap.get(key) {
+                    Some(e) => *e.value(),
+                    None => return None,
+                };
+                self.frames_read.fetch_add(1, Ordering::Relaxed);
+                self.read_record(pointer).ok()
+            })
+            .collect();
 
         if records.len() >= self.max_scan_results && max_records > self.max_scan_results {
             return Err(LivenError::Query(format!(
@@ -4247,6 +4323,16 @@ fn collect_stranded(
         pos += frame_len;
     }
     Ok((frames, pos))
+}
+
+/// Read the flag byte of the frame at `offset`, if a complete header exists.
+fn flags_at(file: &File, file_len: u64, offset: u64) -> Option<u8> {
+    if offset.saturating_add(26) > file_len {
+        return None;
+    }
+    let mut header = [0u8; 26];
+    file.read_exact_at(&mut header, offset).ok()?;
+    Some(header[17])
 }
 
 /// Extract an `IndexKey` from a frame at `offset` even if the payload is torn

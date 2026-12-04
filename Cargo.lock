@@ -1503,6 +1503,7 @@ dependencies = [
  "rand 0.8.6",
  "rand_chacha 0.3.1",
  "ratatui",
+ "rayon",
  "rmp-serde",
  "rust-embed",
  "rustls-pemfile",

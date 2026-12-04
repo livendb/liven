@@ -4,6 +4,7 @@ use crate::storage::key::IndexKey;
 use crate::types::Query;
 use crate::types::{AggregateStrategy, DataValue, FilterExpr, Op, PipelineStage, Record};
 use futures_util::stream::{self, Stream, StreamExt};
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -1964,31 +1965,37 @@ pub fn try_apply_pipeline_stages_to_vec(
             } => {
                 // Strict: a present-but-invalid vector field is an error, never a
                 // silent zero. Records that do not have the field are not candidates.
-                let mut kept = Vec::with_capacity(records.len());
-                for r in records.drain(..) {
-                    let Some(val) = evaluate_record_field(&r, field) else {
-                        continue;
-                    };
-                    let record_vec = to_vector_strict(&val).map_err(|e| {
-                        crate::error::LivenError::Query(format!(
-                            "vector_filter on field '{field}': {e}"
-                        ))
-                    })?;
-                    if record_vec.len() != query_vector.len() {
-                        return Err(crate::error::LivenError::Query(format!(
-                            "vector_filter on field '{field}': dimension mismatch \
+                // Scoring is parallel; `into_par_iter().collect()` preserves order.
+                let scored: Vec<Result<Option<Record>, LivenError>> = std::mem::take(records)
+                    .into_par_iter()
+                    .map(|r| {
+                        let Some(val) = evaluate_record_field(&r, field) else {
+                            return Ok(None);
+                        };
+                        let record_vec = to_vector_strict(&val).map_err(|e| {
+                            crate::error::LivenError::Query(format!(
+                                "vector_filter on field '{field}': {e}"
+                            ))
+                        })?;
+                        if record_vec.len() != query_vector.len() {
+                            return Err(crate::error::LivenError::Query(format!(
+                                "vector_filter on field '{field}': dimension mismatch \
 (record has {} int8 value(s), query has {})",
-                            record_vec.len(),
-                            query_vector.len()
-                        )));
-                    }
-                    if let Some(sim) = cosine_similarity(&record_vec, query_vector) {
-                        if sim >= threshold.into_inner() {
-                            kept.push(r);
+                                record_vec.len(),
+                                query_vector.len()
+                            )));
                         }
-                    }
-                }
-                *records = kept;
+                        let keep = cosine_similarity(&record_vec, query_vector)
+                            .is_some_and(|sim| sim >= threshold.into_inner());
+                        Ok(keep.then_some(r))
+                    })
+                    .collect();
+                *records = scored
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .flatten()
+                    .collect();
             }
             PipelineStage::VectorSearch {
                 field,
@@ -2003,34 +2010,44 @@ pub fn try_apply_pipeline_stages_to_vec(
                 use std::cmp::Reverse;
                 use std::collections::BinaryHeap;
 
-                // Bounded min-heap of the best `top_k` candidates — memory O(k),
-                // not O(matches). Filter stages before this one have already
-                // narrowed `records`.
+                // Score every candidate in parallel, then keep the best `top_k`
+                // in a bounded heap — memory O(k), not O(matches).
+                let candidates: Vec<Result<Option<ScoredCandidate>, LivenError>> =
+                    std::mem::take(records)
+                        .into_par_iter()
+                        .with_min_len(512)
+                        .map(|r| {
+                            let Some(val) = evaluate_record_field(&r, field) else {
+                                return Ok(None);
+                            };
+                            let record_vec = to_vector_strict(&val).map_err(|e| {
+                                crate::error::LivenError::Query(format!(
+                                    "vector_search on field '{field}': {e}"
+                                ))
+                            })?;
+                            if record_vec.len() != query_vector.len() {
+                                return Err(crate::error::LivenError::Query(format!(
+                                    "vector_search on field '{field}': dimension mismatch \
+(record has {} int8 value(s), query has {})",
+                                    record_vec.len(),
+                                    query_vector.len()
+                                )));
+                            }
+                            let score = cosine_similarity(&record_vec, query_vector).unwrap_or(0.0);
+                            Ok(Some(ScoredCandidate {
+                                score,
+                                sequence_id: r.sequence_id,
+                                record: r,
+                            }))
+                        })
+                        .collect();
                 let mut heap: BinaryHeap<Reverse<ScoredCandidate>> =
                     BinaryHeap::with_capacity(top_k + 1);
-                for r in records.drain(..) {
-                    let Some(val) = evaluate_record_field(&r, field) else {
+                for candidate in candidates.into_iter().collect::<Result<Vec<_>, _>>()? {
+                    let Some(candidate) = candidate else {
                         continue;
                     };
-                    let record_vec = to_vector_strict(&val).map_err(|e| {
-                        crate::error::LivenError::Query(format!(
-                            "vector_search on field '{field}': {e}"
-                        ))
-                    })?;
-                    if record_vec.len() != query_vector.len() {
-                        return Err(crate::error::LivenError::Query(format!(
-                            "vector_search on field '{field}': dimension mismatch \
-(record has {} int8 value(s), query has {})",
-                            record_vec.len(),
-                            query_vector.len()
-                        )));
-                    }
-                    let score = cosine_similarity(&record_vec, query_vector).unwrap_or(0.0);
-                    heap.push(Reverse(ScoredCandidate {
-                        score,
-                        sequence_id: r.sequence_id,
-                        record: r,
-                    }));
+                    heap.push(Reverse(candidate));
                     if heap.len() > *top_k {
                         // Drop the current worst candidate.
                         heap.pop();

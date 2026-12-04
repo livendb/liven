@@ -385,6 +385,7 @@ fn compact_salvage_reopen_reads_encrypted_frames() {
         512,
         liven::storage::RecoveryMode::Repair,
         Some(Arc::new(open_crypto(&data, &key))),
+        false,
     )
     .unwrap();
     assert!(
@@ -438,6 +439,7 @@ fn repair_with_cipher_handles_a_torn_encrypted_tail() {
         1024 * 1024,
         liven::storage::RecoveryMode::Repair,
         Some(Arc::new(open_crypto(&data, &key))),
+        false,
     )
     .unwrap();
     assert!(
@@ -599,6 +601,84 @@ fn shredded_tenant_with_encrypted_metadata_is_purged() {
             .windows(b"secret-key-0".len())
             .any(|w| w == b"secret-key-0")
     );
+}
+
+#[test]
+fn repair_refuses_unidentifiable_encrypted_metadata_without_opt_in() {
+    let (_root, data, key) = setup();
+    {
+        let engine = encrypted_metadata_options(&data, &key, EncryptionMode::On)
+            .segment_size(256)
+            .open()
+            .unwrap();
+        for i in 0..200 {
+            engine
+                .append(
+                    "s",
+                    &format!("k{i}"),
+                    DataValue::String(format!("v{i}")),
+                    false,
+                )
+                .unwrap();
+        }
+    }
+
+    // Corrupt the last frame of the first (inactive) segment.
+    let first = segment_files(&data).into_iter().next().unwrap();
+    let mut bytes = fs::read(&first).unwrap();
+    let mut off = if bytes.starts_with(&SEGMENT_MAGIC) {
+        64
+    } else {
+        0
+    };
+    let mut last = off;
+    while off + 26 <= bytes.len() {
+        let payload_len = u32::from_be_bytes([
+            bytes[off + 18],
+            bytes[off + 19],
+            bytes[off + 20],
+            bytes[off + 21],
+        ]) as usize;
+        if off + 26 + payload_len > bytes.len() {
+            break;
+        }
+        last = off;
+        off += 26 + payload_len;
+    }
+    let payload_len = u32::from_be_bytes([
+        bytes[last + 18],
+        bytes[last + 19],
+        bytes[last + 20],
+        bytes[last + 21],
+    ]) as usize;
+    assert!(payload_len > 0);
+    bytes[last + 26 + payload_len / 2] ^= 0xff;
+    fs::write(&first, &bytes).unwrap();
+
+    let err = match StorageEngine::repair_with_cipher(
+        &data,
+        256,
+        liven::storage::RecoveryMode::Repair,
+        Some(Arc::new(open_crypto(&data, &key))),
+        false,
+    ) {
+        Ok(_) => panic!("repair must refuse an unidentifiable encrypted-metadata frame"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, LivenError::StaleRiskNotAccepted { .. }),
+        "expected StaleRiskNotAccepted, got {err:?}"
+    );
+
+    let report = StorageEngine::repair_with_cipher(
+        &data,
+        256,
+        liven::storage::RecoveryMode::Repair,
+        Some(Arc::new(open_crypto(&data, &key))),
+        true,
+    )
+    .unwrap();
+    assert!(!report.stale_risk_frames.is_empty());
 }
 
 #[test]

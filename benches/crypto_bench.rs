@@ -163,6 +163,12 @@ mod imp {
         let query =
             parse_query(r#"from("emb") | vector_search(value, vec([1, 1, 2, 3, 4, 5, 6, 7]), 10)"#)
                 .unwrap();
+        // Key-equality filters are pushed down to the primary index, so this is a
+        // point lookup rather than a stream scan.
+        let point_query = parse_query(r#"from("emb") | filter(key == "k42")"#).unwrap();
+        let keys: Vec<String> = (0..1_000)
+            .map(|i| format!("k{}", (i * 97) % RECORDS))
+            .collect();
 
         let mut group = c.benchmark_group("read_path");
         group.sample_size(10);
@@ -174,6 +180,18 @@ mod imp {
             });
             group.bench_function(BenchmarkId::new("vector_search", label), |b| {
                 b.iter(|| black_box(execute_query(engine, &query).unwrap()));
+            });
+            group.bench_function(BenchmarkId::new("filtered_point_query", label), |b| {
+                b.iter(|| black_box(execute_query(engine, &point_query).unwrap()));
+            });
+
+            let mut idx = 0usize;
+            group.bench_function(BenchmarkId::new("point_lookup", label), |b| {
+                b.iter(|| {
+                    let key = &keys[idx % keys.len()];
+                    idx += 1;
+                    black_box(engine.get("emb", key).unwrap())
+                });
             });
         }
         group.finish();

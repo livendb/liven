@@ -136,6 +136,18 @@ must not collide through write, compaction, recovery or retention) and per-names
 quota enforcement. Run the power-loss harness (`tests/power_loss_tests.rs`, a
 namespaced crash point) because the write path changes.
 
+## Phase 2 — sealed-segment footer with key-identity tokens
+
+With `encrypt_metadata`, a corrupted frame's key cannot be identified, so
+`--repair` needs `--accept-stale-risk` and an older version of that key may
+resurface. Add a footer to each sealed segment: a keyed list of
+`(frame_seq_id → key-identity token)` for every frame, where the token is a
+keyed hash of the `IndexKey` (keyed by a segment-local key derived from the
+DEK). Recovery can then drop the right stale key without revealing metadata.
+The footer must be written and fsynced when the segment seals, covered by a
+CRC/MAC, and ignored (fail closed) if missing or unauthenticated. This belongs
+with the Phase 2 index-snapshot/watermark work.
+
 ## Phase 1 — explicit rewrite path (v1→v2 payload upgrade, DEK rotation)
 
 Compaction now copies frames **verbatim** (header + payload) and no longer

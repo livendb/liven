@@ -37,6 +37,9 @@ directories keep opening; new segments use the versioned v2 format.
 - New error `LivenError::NamespaceIndexRamLimitExceeded { namespace, .. }` when a
   tenant exceeds `max_namespace_index_ram_mb`. Wire code:
   `namespace_index_ram_limit_exceeded`.
+- `StorageEngine::repair_with_cipher` gained an `accept_stale_risk: bool`
+  argument. `RecoveryReport` gained `stale_risk_frames` and
+  `LivenError::StaleRiskNotAccepted` (wire code `stale_risk_not_accepted`).
 
 ### Changed
 
@@ -136,6 +139,17 @@ directories keep opening; new segments use the versioned v2 format.
   read-path comparison). Results in `bench-results/2026-12-04-phase1-crypto.md`.
 - The keyed AEAD instance is cached per DEK, so the XChaCha20 key schedule is
   not repeated for every frame.
+- **Parallel reads.** `scan_live_stream` and the `vector_filter` /
+  `vector_search` stages use Rayon (pure Rust) with pre-resolved segment
+  handles. Full-scan encryption overhead fell to ~11% on the test machine;
+  point lookups and key-filtered queries remain ~+60%.
+- **`--repair --accept-stale-risk`.** With `encrypt_metadata`, a corrupted
+  inactive-segment frame cannot have its key identified. `--repair` now refuses
+  (`StaleRiskNotAccepted`) unless the operator passes `--accept-stale-risk`;
+  accepted frames are logged and listed in `RecoveryReport::stale_risk_frames`.
+- Benchmark backend findings and the proposed optional AES-256-GCM suite are in
+  `bench-results/2026-12-04-phase1-crypto.md` and
+  `docs/aes-gcm-suite-design.md`.
 
 ## [0.1.4] — unreleased
 
