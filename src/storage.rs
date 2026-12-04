@@ -465,6 +465,16 @@ fn decode_frame_header(h: &[u8]) -> (u64, i64, u8, u8, usize, u32) {
     (seq_id, timestamp, type_tag, flags, payload_len, crc32)
 }
 
+/// Reject frames whose payload is encrypted: this build cannot parse them and
+/// must fail closed with an actionable error instead of decoding ciphertext.
+#[inline]
+fn reject_encrypted_payload(flags: u8, segment_id: u64, offset: u64) -> crate::error::Result<()> {
+    if flags & FLAG_ENCRYPTED_PAYLOAD != 0 {
+        return Err(LivenError::EncryptedPayloadUnsupported { segment_id, offset });
+    }
+    Ok(())
+}
+
 fn decode_frame_payload(
     payload: &[u8],
     declared_crc: u32,
@@ -479,6 +489,9 @@ fn decode_frame_payload(
     if actual_crc != declared_crc {
         return Err(LivenError::CrcMismatch { segment_id, offset });
     }
+    // Only a CRC-valid frame is a genuine encrypted frame; a torn/garbage header
+    // is reported as a CRC mismatch above.
+    reject_encrypted_payload(flags, segment_id, offset)?;
 
     let (namespace, stream_name, key, value) =
         deserialize_payload_borrowed(payload, type_tag, flags & FLAG_PAYLOAD_V2 != 0)?;
@@ -1377,6 +1390,10 @@ impl StorageEngine {
                     segment_torn = true;
                     break;
                 }
+
+                // An encrypted frame cannot be indexed by this build; fail closed
+                // with an actionable error instead of decoding ciphertext.
+                reject_encrypted_payload(flags, *segment_id, offset)?;
 
                 // Decode payload to extract stream name and key
                 match deserialize_payload_borrowed(
@@ -3028,6 +3045,7 @@ impl StorageEngine {
                     }
                 }
 
+                let seg_id = *segment_id;
                 let payload_record = READ_STAGING_BUFFER.with(|buf_cell| {
                     let mut local_buf = buf_cell.borrow_mut();
                     if local_buf.len() < payload_len {
@@ -3044,6 +3062,9 @@ impl StorageEngine {
                     let target_slice = &local_buf[..payload_len];
 
                     let actual_crc = crc32fast::hash(target_slice);
+                    if actual_crc == crc32 {
+                        reject_encrypted_payload(flags, seg_id, offset)?;
+                    }
                     if actual_crc == crc32
                         && let Ok((namespace, stream_name, key, value)) =
                             deserialize_payload_borrowed(

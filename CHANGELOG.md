@@ -46,6 +46,15 @@ directories keep opening; new segments use the versioned v2 format.
   `Arc<AtomicU64>` counter. Optional `max_namespace_index_ram_mb` quota (hard
   reject naming the namespace) with a one-time high-water warning at ~90%.
 
+### Security
+
+- Frames carrying the reserved encrypted-payload flag (`0x08`) are rejected
+  explicitly (`LivenError::EncryptedPayloadUnsupported`, wire code
+  `encrypted_payload_unsupported`) on live reads, history scans and recovery,
+  instead of being parsed as plaintext. The error explains that a newer Liven
+  and the segment key are required. Torn/garbage headers still surface as CRC
+  tears (the check runs only for CRC-valid frames).
+
 ## [0.1.4] — unreleased
 
 Durability and upgrade release. **0.1.0–0.1.3 can lose acknowledged data** in the two situations

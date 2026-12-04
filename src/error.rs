@@ -162,6 +162,12 @@ pub enum LivenError {
     #[error("segment {segment_id} has a corrupt v2 header; refusing to open it")]
     CorruptSegmentHeader { segment_id: u64 },
 
+    /// A frame carries the encrypted-payload flag, which this build cannot read.
+    #[error(
+        "segment {segment_id} offset {offset}: payload is encrypted (flag 0x08); open it with a Liven version that supports encryption and provide the segment key"
+    )]
+    EncryptedPayloadUnsupported { segment_id: u64, offset: u64 },
+
     /// A v2 segment's embedded id disagrees with its filename.
     #[error(
         "segment file for id {segment_id} declares id {declared_id} in its header; refusing to open it"
@@ -234,6 +240,7 @@ impl WireError {
             LivenError::RecoveryRequired { .. } => "recovery_required",
             LivenError::UnsupportedFormatVersion { .. } => "unsupported_format_version",
             LivenError::CorruptSegmentHeader { .. } => "corrupt_segment_header",
+            LivenError::EncryptedPayloadUnsupported { .. } => "encrypted_payload_unsupported",
             LivenError::SegmentIdMismatch { .. } => "segment_id_mismatch",
         }
     }
