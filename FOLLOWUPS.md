@@ -37,3 +37,34 @@ that must move to `LivenFrame::Err`:
 REST is unchanged in status code and body (the machine code is now in
 `x-liven-error-code`), and the WebSocket error object gained an optional
 `code` field, so REST/WS consumers do not depend on the removed record.
+
+## 0.1.x backport — never parse a v2 segment as v1
+
+0.1.x binaries must refuse a file that starts with the v2 magic instead of
+treating the 64-byte header as a frame (which could truncate the file as a
+torn v1 tail). Apply this guard before the 0.2.0 format change:
+
+```rust
+// src/storage.rs, at the top of the per-segment loop in `recover()` and in
+// `scan_segment_frames()` / `segment_is_fully_expired()`.
+const SEGMENT_MAGIC: [u8; 8] = *b"LIVENv2\0";
+
+let mut magic = [0u8; 8];
+if file_len >= 8 {
+    file.read_exact_at(&mut magic, 0).map_err(LivenError::Io)?;
+    if magic == SEGMENT_MAGIC {
+        return Err(LivenError::Storage(format!(
+            "segment {} uses the v2 on-disk format; upgrade LIVEN to open it "
+            + "(refusing to truncate it)",
+            segment_id
+        )));
+    }
+}
+```
+
+The guard must run before any tear/truncation logic and must not modify the
+file. In 0.2.0 the same detection is implemented by
+`detect_segment_format`, which returns `V2`, `V2TornHeader` (safe reset: no
+frame can exist before the fixed header), or a fail-closed error for an
+unsupported version, a corrupt header with frames present, or a
+segment-id/filename mismatch.
