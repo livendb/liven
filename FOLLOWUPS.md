@@ -136,6 +136,27 @@ must not collide through write, compaction, recovery or retention) and per-names
 quota enforcement. Run the power-loss harness (`tests/power_loss_tests.rs`, a
 namespaced crash point) because the write path changes.
 
+## Phase 1 completion follow-ups
+
+- **Linux x86_64 results.** `.github/workflows/bench-crypto.yml` and
+  `scripts/run-bench-linux.sh` exist, but no Linux result file has been recorded
+  yet (this session ran on macOS). The absolute point-lookup budget is ≤2 µs
+  added p99 for values ≤1 KiB on Linux x86_64.
+- **AES-GCM (design only).** If implemented, the proposed `epoch32 || seq_id64`
+  nonce scheme has a ~2^-32 reuse risk per crash that loses a frame; a future
+  version needs a persisted per-DEK counter or durable epoch.
+- **Vault TLS.** Loopback `http://` and `unix://` only. Remote TLS needs a
+  verified pure-Rust rustls provider, or external termination.
+- **TLS provider.** Current `server` TLS still builds `aws-lc-sys`; trade-offs
+  are in `docs/tls-provider-options.md`. External termination is the supported
+  pure-Rust deployment for now.
+- **PQC.** Off by default; RustCrypto `ml-kem`/`ml-dsa` are unaudited. Hash-chain
+  anchoring (Phase 2) and a restore command are not built.
+- **Sidecar/export purge.** Shredding removes segment frames but not previously
+  written exports, torn-tail backups, salvage segments or Phase 2 backups.
+- **Metadata-encrypted repair** still needs the Phase 2 sealed-segment footer
+  for key-identity tokens.
+
 ## Phase 2 — sealed-segment footer with key-identity tokens
 
 With `encrypt_metadata`, a corrupted frame's key cannot be identified, so
