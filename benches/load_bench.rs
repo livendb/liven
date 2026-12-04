@@ -792,6 +792,7 @@ fn start_tcp_server(
             mode: "none".to_string(),
             auth_key: None,
             master_key: None,
+            encryption: Default::default(),
             ztna: None,
         },
 

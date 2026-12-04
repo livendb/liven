@@ -1,3 +1,4 @@
+use crate::cipher::{AEAD_TAG_LEN, AadContext, Cipher, ENVELOPE_PREFIX_LEN, EncryptionMode};
 use crate::error::LivenError;
 use crate::types::{DataValue, LogPointer, Record};
 use crossbeam_skiplist::SkipMap;
@@ -77,6 +78,10 @@ pub struct RecoveryReport {
     /// is removed from the index so a stale value or a deleted key cannot be
     /// resurrected.
     pub dropped_keys: Vec<(String, u64, u64)>,
+    /// Number of unencrypted frames seen while replaying the log. Only
+    /// reported meaningfully under `EncryptionMode::Required`, where it flags
+    /// data that was written before encryption was enabled.
+    pub plaintext_frames: usize,
     /// Whether any recovery action was taken (false for clean startups).
     pub had_issues: bool,
 }
@@ -411,6 +416,12 @@ pub struct StorageEngine {
     /// On-disk format for newly created segments (1 headerless, 2 versioned).
     /// Existing files are detected independently and both are always readable.
     pub format_version: u8,
+    /// Whether this engine encrypts new writes. Reads decrypt `0x08` frames
+    /// whenever a cipher is configured, regardless of mode.
+    pub encryption_mode: EncryptionMode,
+    /// Optional cipher implementation (feature `crypto`). `None` means encrypted
+    /// frames cannot be decrypted and are rejected with an actionable error.
+    cipher: Option<Arc<dyn Cipher>>,
     /// True when the active segment uses the v2 payload layout. Payload v2 is
     /// only written into v2-format segments so a v1 directory stays readable by
     /// 0.1.x binaries until it rolls over.
@@ -434,6 +445,7 @@ use std::cell::RefCell;
 
 thread_local! {
     static SERIALIZATION_BUFFER: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(4096));
+    static VALUE_BUFFER: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(1024));
     static READ_STAGING_BUFFER: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(4096));
     static FRAME_BUFFER: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(256 * 1024));
 }
@@ -465,17 +477,8 @@ fn decode_frame_header(h: &[u8]) -> (u64, i64, u8, u8, usize, u32) {
     (seq_id, timestamp, type_tag, flags, payload_len, crc32)
 }
 
-/// Reject frames whose payload is encrypted: this build cannot parse them and
-/// must fail closed with an actionable error instead of decoding ciphertext.
-#[inline]
-fn reject_encrypted_payload(flags: u8, segment_id: u64, offset: u64) -> crate::error::Result<()> {
-    if flags & FLAG_ENCRYPTED_PAYLOAD != 0 {
-        return Err(LivenError::EncryptedPayloadUnsupported { segment_id, offset });
-    }
-    Ok(())
-}
-
 fn decode_frame_payload(
+    cipher: Option<&dyn Cipher>,
     payload: &[u8],
     declared_crc: u32,
     segment_id: u64,
@@ -491,19 +494,43 @@ fn decode_frame_payload(
     }
     // Only a CRC-valid frame is a genuine encrypted frame; a torn/garbage header
     // is reported as a CRC mismatch above.
-    reject_encrypted_payload(flags, segment_id, offset)?;
+    let payload_v2 = flags & FLAG_PAYLOAD_V2 != 0;
+    let parsed = parse_payload_metadata(payload, payload_v2)?;
 
-    let (namespace, stream_name, key, value) =
-        deserialize_payload_borrowed(payload, type_tag, flags & FLAG_PAYLOAD_V2 != 0)?;
-    let stream_key = crate::storage::key::StreamKey::from_str(key)?;
+    let value = if flags & FLAG_ENCRYPTED_PAYLOAD != 0 {
+        // Fail closed when this build has no key: the ciphertext cannot be
+        // parsed, and silently returning garbage would be worse than an error.
+        let Some(cipher) = cipher else {
+            return Err(LivenError::EncryptedPayloadUnsupported { segment_id, offset });
+        };
+        let envelope = &payload[parsed.value_offset..];
+        if cipher.key_shredded(envelope) {
+            return Err(LivenError::Encryption(format!(
+                "payload key for segment {segment_id} offset {offset} has been shredded"
+            )));
+        }
+        let aad = AadContext {
+            seq_id,
+            timestamp,
+            type_tag,
+            flags,
+            payload_len: payload.len() as u32,
+            metadata: &payload[..parsed.value_offset],
+        };
+        let plaintext = cipher.decrypt(&aad, envelope)?;
+        decode_value_bytes(type_tag, &plaintext)?
+    } else {
+        decode_value_bytes(type_tag, &payload[parsed.value_offset..])?
+    };
 
+    let stream_key = crate::storage::key::StreamKey::from_str(parsed.key)?;
     Ok(Record {
         sequence_id: seq_id,
         timestamp,
         type_tag,
         flags: flags & LOGICAL_FLAGS_MASK,
-        namespace,
-        stream_name: stream_name.to_string(),
+        namespace: parsed.namespace,
+        stream_name: parsed.stream_name.to_string(),
         key: stream_key,
         value,
     })
@@ -515,7 +542,7 @@ fn decode_frame_payload(
 /// All fields have defaults, so `StorageOptions::new(path).open()` is the
 /// minimal form. The older `new_with_*` constructors remain as compatibility
 /// wrappers for one release.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StorageOptions {
     data_dir: PathBuf,
     max_segment_size: u64,
@@ -531,6 +558,21 @@ pub struct StorageOptions {
     commit_drain_window_us: u64,
     commit_max_batch_size: usize,
     format_version: u8,
+    encryption_mode: EncryptionMode,
+    cipher: Option<Arc<dyn Cipher>>,
+}
+
+impl std::fmt::Debug for StorageOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StorageOptions")
+            .field("data_dir", &self.data_dir)
+            .field("max_segment_size", &self.max_segment_size)
+            .field("recovery_mode", &self.recovery_mode)
+            .field("format_version", &self.format_version)
+            .field("encryption_mode", &self.encryption_mode)
+            .field("cipher", &self.cipher.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl StorageOptions {
@@ -551,6 +593,8 @@ impl StorageOptions {
             commit_drain_window_us: 5_000,
             commit_max_batch_size: 2_048,
             format_version: 2,
+            encryption_mode: EncryptionMode::Off,
+            cipher: None,
         }
     }
 
@@ -638,9 +682,23 @@ impl StorageOptions {
         self
     }
 
+    /// Select whether new writes are encrypted. `Off` (the default) still
+    /// decrypts existing `0x08` frames when a [`cipher`](Self::cipher) is set.
+    pub fn encryption_mode(mut self, mode: EncryptionMode) -> Self {
+        self.encryption_mode = mode;
+        self
+    }
+
+    /// Install the at-rest cipher. Required for `On`/`Required` writes and for
+    /// reading any encrypted frame.
+    pub fn cipher(mut self, cipher: Arc<dyn Cipher>) -> Self {
+        self.cipher = Some(cipher);
+        self
+    }
+
     #[allow(deprecated)]
     pub fn open(self) -> crate::error::Result<StorageEngine> {
-        let mut engine = StorageEngine::new_with_tuning_and_format(
+        let mut engine = StorageEngine::open_engine(
             self.data_dir,
             self.max_segment_size,
             self.recovery_mode,
@@ -652,6 +710,8 @@ impl StorageOptions {
             self.commit_drain_window_us,
             self.commit_max_batch_size,
             self.format_version,
+            self.encryption_mode,
+            self.cipher,
         )?;
         // Limits that do not participate in recovery are applied after open.
         engine.max_key_bytes = self.max_key_bytes;
@@ -770,10 +830,58 @@ impl StorageEngine {
         commit_max_batch_size: usize,
         format_version: u8,
     ) -> crate::error::Result<Self> {
+        Self::open_engine(
+            data_dir,
+            max_segment_size,
+            recovery_mode,
+            max_streams,
+            max_index_ram_bytes,
+            max_fds,
+            max_connections,
+            broadcast_capacity,
+            commit_drain_window_us,
+            commit_max_batch_size,
+            format_version,
+            EncryptionMode::Off,
+            None,
+        )
+    }
+
+    /// Internal constructor: the single place that starts the flusher and runs
+    /// recovery, allowing the cipher to be installed before `recover()` (which
+    /// needs it to skip shredded frames and decrypt-aware reads).
+    #[allow(clippy::too_many_arguments)]
+    #[allow(deprecated)]
+    fn open_engine<P: AsRef<Path>>(
+        data_dir: P,
+        max_segment_size: u64,
+        recovery_mode: RecoveryMode,
+        max_streams: usize,
+        max_index_ram_bytes: u64,
+        max_fds: usize,
+        max_connections: usize,
+        broadcast_capacity: usize,
+        commit_drain_window_us: u64,
+        commit_max_batch_size: usize,
+        format_version: u8,
+        encryption_mode: EncryptionMode,
+        cipher: Option<Arc<dyn Cipher>>,
+    ) -> crate::error::Result<Self> {
         if !matches!(format_version, 1 | 2) {
             return Err(LivenError::Config(format!(
                 "storage.format_version = {format_version}: only 1 and 2 are supported"
             )));
+        }
+        if encryption_mode.encrypts_writes() && cipher.is_none() {
+            return Err(LivenError::Config(
+                "encryption_mode requires a cipher, but none was configured".to_string(),
+            ));
+        }
+        if encryption_mode.encrypts_writes() && format_version == 1 {
+            return Err(LivenError::Config(
+                "storage.format_version = 1 cannot hold encrypted frames; use format_version = 2"
+                    .to_string(),
+            ));
         }
         let path = data_dir.as_ref().to_path_buf();
         ensure_data_dir(&path)?;
@@ -866,6 +974,8 @@ impl StorageEngine {
             commit_max_batch_size,
             recovery_mode,
             format_version,
+            encryption_mode,
+            cipher,
             active_segment_v2: Arc::new(AtomicBool::new(false)),
             lock_timeout_secs: 5,
             recovery_report: None,
@@ -931,6 +1041,8 @@ impl StorageEngine {
         let flusher_format = engine.format_version;
         let flusher_active_v2 = engine.active_segment_v2.clone();
         let flusher_ns_quota = engine.ns_quota.clone();
+        let flusher_cipher = engine.cipher.clone();
+        let flusher_encryption_mode = engine.encryption_mode;
 
         let flusher_handle = std::thread::spawn(move || {
             run_flusher_loop(
@@ -961,6 +1073,8 @@ impl StorageEngine {
                 flusher_format,
                 flusher_active_v2,
                 flusher_ns_quota,
+                flusher_cipher,
+                flusher_encryption_mode,
             );
         });
 
@@ -1088,6 +1202,18 @@ impl StorageEngine {
         max_segment_size: u64,
         mode: RecoveryMode,
     ) -> crate::error::Result<RecoveryReport> {
+        Self::repair_with_cipher(data_dir, max_segment_size, mode, None)
+    }
+
+    /// Like [`repair`](Self::repair), but with a cipher so encrypted frames can
+    /// be indexed (their metadata is cleartext) and their keys extracted during
+    /// salvage. Salvaged frames are copied byte-for-byte, never re-encrypted.
+    pub fn repair_with_cipher<P: AsRef<Path>>(
+        data_dir: P,
+        max_segment_size: u64,
+        mode: RecoveryMode,
+        cipher: Option<Arc<dyn Cipher>>,
+    ) -> crate::error::Result<RecoveryReport> {
         let path = data_dir.as_ref().to_path_buf();
         ensure_data_dir(&path)?;
 
@@ -1154,6 +1280,8 @@ impl StorageEngine {
             commit_max_batch_size: 2048,
             recovery_mode: mode,
             format_version: 2,
+            encryption_mode: EncryptionMode::Off,
+            cipher,
             active_segment_v2: Arc::new(AtomicBool::new(false)),
             lock_timeout_secs: 5,
             recovery_report: None,
@@ -1252,6 +1380,7 @@ impl StorageEngine {
         // segment) would see `current = None` and resurrect a deleted key.
         let mut seq_watermarks: HashMap<IndexKey, u64> = HashMap::new();
         let mut report = RecoveryReport::default();
+        let mut plaintext_frames = 0usize;
 
         for (segment_id, path) in &segments {
             let mut file = File::open(path).map_err(LivenError::Io)?;
@@ -1337,7 +1466,7 @@ impl StorageEngine {
                     header_buf[14],
                     header_buf[15],
                 ]);
-                let type_tag = header_buf[16];
+                let _type_tag = header_buf[16];
                 let flags = header_buf[17];
                 let payload_len = u32::from_be_bytes([
                     header_buf[18],
@@ -1391,17 +1520,31 @@ impl StorageEngine {
                     break;
                 }
 
-                // An encrypted frame cannot be indexed by this build; fail closed
-                // with an actionable error instead of decoding ciphertext.
-                reject_encrypted_payload(flags, *segment_id, offset)?;
-
-                // Decode payload to extract stream name and key
-                match deserialize_payload_borrowed(
-                    &payload_buf,
-                    type_tag,
-                    flags & FLAG_PAYLOAD_V2 != 0,
-                ) {
-                    Ok((namespace, stream_name, key, _value)) => {
+                // Parse the cleartext metadata prefix only. Encrypted frames are
+                // indexed without decrypting their values; frames whose key was
+                // shredded are skipped (they are unreadable by design and will be
+                // purged by the next compaction).
+                if flags & FLAG_ENCRYPTED_PAYLOAD == 0 {
+                    plaintext_frames += 1;
+                }
+                let payload_v2 = flags & FLAG_PAYLOAD_V2 != 0;
+                match parse_payload_metadata(&payload_buf, payload_v2) {
+                    Ok(parsed) => {
+                        if flags & FLAG_ENCRYPTED_PAYLOAD != 0 {
+                            let Some(cipher) = self.cipher.as_deref() else {
+                                return Err(LivenError::EncryptedPayloadUnsupported {
+                                    segment_id: *segment_id,
+                                    offset,
+                                });
+                            };
+                            if cipher.key_shredded(&payload_buf[parsed.value_offset..]) {
+                                offset += 26 + payload_len;
+                                continue;
+                            }
+                        }
+                        let namespace = parsed.namespace;
+                        let stream_name = parsed.stream_name;
+                        let key = parsed.key;
                         let index_key = IndexKey::new(&namespace, stream_name, key.as_bytes())?;
                         let stream_prefix = IndexKey::stream_prefix(&namespace, stream_name)?;
                         let ns_ram = self.namespace_counter(&namespace);
@@ -1650,6 +1793,14 @@ impl StorageEngine {
             if report.salvaged_frames > 0 {
                 warn!("  Salvaged {} frame(s) total", report.salvaged_frames);
             }
+        }
+
+        report.plaintext_frames = plaintext_frames;
+        if self.encryption_mode == EncryptionMode::Required && plaintext_frames > 0 {
+            warn!(
+                "ENCRYPTION: {} unencrypted frame(s) remain at startup; run compaction to rewrite them",
+                plaintext_frames
+            );
         }
 
         info!(
@@ -2570,6 +2721,81 @@ impl StorageEngine {
             .clone()
     }
 
+    /// Crypto-shred `tenant` (the root namespace component): destroy its key,
+    /// drop every index entry under that namespace, then compact so the
+    /// tenant's frames disappear from inactive segments.
+    ///
+    /// The active segment is never rewritten in place, so any of the tenant's
+    /// frames written since the last rollover stay on disk as ciphertext until
+    /// the segment is sealed. They are unreadable immediately because the key is
+    /// gone; a subsequent compaction (after rollover) removes them physically.
+    pub fn shred_tenant(&self, tenant: &str) -> crate::error::Result<()> {
+        if tenant.is_empty() {
+            return Err(LivenError::Config(
+                "shred_tenant requires a non-empty tenant name".to_string(),
+            ));
+        }
+        let Some(cipher) = self.cipher.as_deref() else {
+            return Err(LivenError::Config(
+                "shred_tenant requires a configured cipher".to_string(),
+            ));
+        };
+        cipher.shred_tenant(tenant)?;
+
+        let mut removed: Vec<(IndexKey, Vec<String>, LogPointer)> = Vec::new();
+        for entry in self.skipmap.iter() {
+            let Some((namespace, _stream)) = entry.key().decode_stream() else {
+                continue;
+            };
+            if namespace.first().map(String::as_str) == Some(tenant) {
+                removed.push((entry.key().clone(), namespace, *entry.value()));
+            }
+        }
+
+        let mut streams_to_drop: HashSet<IndexKey> = HashSet::new();
+        let mut namespaces_to_drop: HashSet<Vec<String>> = HashSet::new();
+        for (index_key, namespace, pointer) in &removed {
+            let stream_prefix = index_key.stream_prefix_of();
+            streams_to_drop.insert(stream_prefix.clone());
+            namespaces_to_drop.insert(namespace.clone());
+            if self.skipmap.remove(index_key).is_some() {
+                let charge = primary_charge(index_key);
+                self.index_ram_bytes.fetch_sub(charge, Ordering::SeqCst);
+                self.namespace_counter(namespace)
+                    .fetch_sub(charge, Ordering::SeqCst);
+                self.timestamp_adapter(&stream_prefix).on_tombstone(
+                    index_key,
+                    &stream_prefix,
+                    *pointer,
+                );
+            }
+        }
+        {
+            let mut set = self.streams_set.lock().unwrap();
+            for prefix in streams_to_drop {
+                set.remove(&prefix);
+            }
+        }
+        {
+            let mut map = self.namespace_ram.lock().unwrap();
+            for namespace in namespaces_to_drop {
+                map.remove(&namespace);
+            }
+        }
+        self.namespace_ram.lock().unwrap().remove(
+            &removed
+                .iter()
+                .map(|(_, ns, _)| ns.clone())
+                .next()
+                .unwrap_or_default(),
+        );
+
+        // Drop the tenant's frames from inactive segments. Anything still in
+        // the active segment is unreadable (key destroyed) and is purged on the
+        // next compaction after rollover.
+        self.compact()
+    }
+
     /// A namespace-scoped handle (insert/get/upsert/delete/scan/list_keys).
     /// The handle holds the namespace's exact RAM counter so writes are a
     /// single atomic add.
@@ -2655,6 +2881,7 @@ impl StorageEngine {
 
         if frame_len <= n {
             return decode_frame_payload(
+                self.cipher.as_deref(),
                 &chunk[HEADER_LEN..frame_len],
                 crc32,
                 pointer.segment_id,
@@ -2685,6 +2912,7 @@ impl StorageEngine {
             }
 
             decode_frame_payload(
+                self.cipher.as_deref(),
                 target_slice,
                 crc32,
                 pointer.segment_id,
@@ -3062,36 +3290,47 @@ impl StorageEngine {
                     let target_slice = &local_buf[..payload_len];
 
                     let actual_crc = crc32fast::hash(target_slice);
-                    if actual_crc == crc32 {
-                        reject_encrypted_payload(flags, seg_id, offset)?;
+                    if actual_crc != crc32 {
+                        return Ok(None);
                     }
-                    if actual_crc == crc32
-                        && let Ok((namespace, stream_name, key, value)) =
-                            deserialize_payload_borrowed(
-                                target_slice,
-                                type_tag,
-                                flags & FLAG_PAYLOAD_V2 != 0,
-                            )
-                        && let Ok(stream_key) = crate::storage::key::StreamKey::from_str(key)
+                    // Shredded frames are unreadable by design; skip them like
+                    // recovery does instead of failing the whole scan.
+                    if flags & FLAG_ENCRYPTED_PAYLOAD != 0
+                        && let Some(cipher) = self.cipher.as_deref()
+                        && let Ok(parsed) =
+                            parse_payload_metadata(target_slice, flags & FLAG_PAYLOAD_V2 != 0)
+                        && cipher.key_shredded(&target_slice[parsed.value_offset..])
                     {
-                        // For stream names longer than the peek window, decide now.
-                        if let Some(target) = stream_filter {
-                            if stream_decided.is_none() && stream_name != target {
-                                return Ok(None);
-                            }
-                        }
-                        return Ok(Some(Record {
-                            sequence_id: seq_id,
-                            timestamp,
-                            type_tag,
-                            flags: flags & LOGICAL_FLAGS_MASK,
-                            namespace,
-                            stream_name: stream_name.to_string(),
-                            key: stream_key,
-                            value,
-                        }));
+                        return Ok(None);
                     }
-                    Ok::<Option<Record>, LivenError>(None)
+                    match decode_frame_payload(
+                        self.cipher.as_deref(),
+                        target_slice,
+                        crc32,
+                        seg_id,
+                        offset,
+                        seq_id,
+                        timestamp,
+                        type_tag,
+                        flags,
+                    ) {
+                        Ok(rec) => {
+                            // For stream names longer than the peek window, decide now.
+                            if let Some(target) = stream_filter {
+                                if stream_decided.is_none() && rec.stream_name != target {
+                                    return Ok(None);
+                                }
+                            }
+                            Ok(Some(rec))
+                        }
+                        // Encryption failures must surface: silently skipping a
+                        // frame we cannot decrypt would hide acknowledged data.
+                        Err(e @ LivenError::EncryptedPayloadUnsupported { .. })
+                        | Err(e @ LivenError::Encryption(_)) => Err(e),
+                        // Malformed/decodable-but-invalid frames keep the historical
+                        // behaviour of being skipped by scans.
+                        Err(_) => Ok(None),
+                    }
                 })?;
 
                 if let Some(rec) = payload_record {
@@ -4182,6 +4421,8 @@ fn run_flusher_loop(
     format_version: u8,
     active_segment_v2: Arc<AtomicBool>,
     ns_quota: Arc<AtomicU64>,
+    cipher: Option<Arc<dyn Cipher>>,
+    encryption_mode: EncryptionMode,
 ) {
     // Solo-caller fast path: if the channel is empty after a short check,
     // flush immediately instead of waiting out the full drain window.
@@ -4258,6 +4499,8 @@ fn run_flusher_loop(
             format_version,
             &active_segment_v2,
             &ns_quota,
+            cipher.as_deref(),
+            encryption_mode.encrypts_writes(),
         ) {
             // Notify all waiting entries of the failure
             for entry in batch.drain(..) {
@@ -4315,6 +4558,8 @@ fn execute_batch_append(
     format_version: u8,
     active_segment_v2: &Arc<AtomicBool>,
     ns_quota: &Arc<AtomicU64>,
+    cipher: Option<&dyn Cipher>,
+    encrypt_writes: bool,
 ) -> crate::error::Result<()> {
     let mut active_file_guard = active_file.lock().unwrap();
     let mut active_size_guard = active_size.lock().unwrap();
@@ -4477,23 +4722,25 @@ fn execute_batch_append(
                         .as_millis() as i64;
 
                     let type_tag = value.type_tag();
-                    let mut flags = if *is_tombstone {
+                    let base_flags = if *is_tombstone {
                         FLAG_TOMBSTONE
                     } else {
                         FLAG_ACTIVE
                     };
-                    if payload_v2 {
-                        flags |= FLAG_PAYLOAD_V2;
-                        serialize_payload_v2_into(
-                            namespace,
-                            stream_name,
-                            key.as_str(),
-                            value,
-                            &mut local_buf,
-                        );
-                    } else {
-                        serialize_payload_into(stream_name, key.as_str(), value, &mut local_buf);
-                    }
+                    let flags = encode_payload_for_frame(
+                        &mut local_buf,
+                        namespace,
+                        stream_name,
+                        key.as_str(),
+                        value,
+                        payload_v2,
+                        cipher,
+                        encrypt_writes,
+                        seq_id,
+                        timestamp,
+                        type_tag,
+                        base_flags,
+                    )?;
                     let payload_len = local_buf.len() as u32;
                     let crc32 = crc32fast::hash(&local_buf);
 
@@ -4595,19 +4842,20 @@ fn execute_batch_append(
                         .as_millis() as i64;
 
                     let type_tag = value.type_tag();
-                    let mut flags = FLAG_ACTIVE;
-                    if payload_v2 {
-                        flags |= FLAG_PAYLOAD_V2;
-                        serialize_payload_v2_into(
-                            namespace,
-                            stream_name,
-                            key.as_str(),
-                            value,
-                            &mut local_buf,
-                        );
-                    } else {
-                        serialize_payload_into(stream_name, key.as_str(), value, &mut local_buf);
-                    }
+                    let flags = encode_payload_for_frame(
+                        &mut local_buf,
+                        namespace,
+                        stream_name,
+                        key.as_str(),
+                        value,
+                        payload_v2,
+                        cipher,
+                        encrypt_writes,
+                        seq_id,
+                        timestamp,
+                        type_tag,
+                        FLAG_ACTIVE,
+                    )?;
                     let payload_len = local_buf.len() as u32;
                     let crc32 = crc32fast::hash(&local_buf);
 
@@ -4654,26 +4902,21 @@ fn execute_batch_append(
                             .map_err(|e| LivenError::Internal(e.to_string()))?
                             .as_millis() as i64;
 
-                        let mut flags = FLAG_TOMBSTONE;
                         let type_tag = DataValue::Null.type_tag();
-
-                        if payload_v2 {
-                            flags |= FLAG_PAYLOAD_V2;
-                            serialize_payload_v2_into(
-                                namespace,
-                                stream_name,
-                                key.as_str(),
-                                &DataValue::Null,
-                                &mut local_buf,
-                            );
-                        } else {
-                            serialize_payload_into(
-                                stream_name,
-                                key.as_str(),
-                                &DataValue::Null,
-                                &mut local_buf,
-                            );
-                        }
+                        let flags = encode_payload_for_frame(
+                            &mut local_buf,
+                            namespace,
+                            stream_name,
+                            key.as_str(),
+                            &DataValue::Null,
+                            payload_v2,
+                            cipher,
+                            encrypt_writes,
+                            seq_id,
+                            timestamp,
+                            type_tag,
+                            FLAG_TOMBSTONE,
+                        )?;
                         let payload_len = local_buf.len() as u32;
                         let crc32 = crc32fast::hash(&local_buf);
 
@@ -4773,24 +5016,20 @@ fn execute_batch_append(
                             .map_err(|e| LivenError::Internal(e.to_string()))?
                             .as_millis() as i64;
                         let type_tag = value.type_tag();
-                        let mut flags = FLAG_ACTIVE;
-                        if payload_v2 {
-                            flags |= FLAG_PAYLOAD_V2;
-                            serialize_payload_v2_into(
-                                namespace,
-                                stream_name,
-                                key.as_str(),
-                                value,
-                                &mut local_buf,
-                            );
-                        } else {
-                            serialize_payload_into(
-                                stream_name,
-                                key.as_str(),
-                                value,
-                                &mut local_buf,
-                            );
-                        }
+                        let flags = encode_payload_for_frame(
+                            &mut local_buf,
+                            namespace,
+                            stream_name,
+                            key.as_str(),
+                            value,
+                            payload_v2,
+                            cipher,
+                            encrypt_writes,
+                            seq_id,
+                            timestamp,
+                            type_tag,
+                            FLAG_ACTIVE,
+                        )?;
                         let payload_len = local_buf.len() as u32;
                         let crc32 = crc32fast::hash(&local_buf);
                         let start_idx = frame_buf.len() as u64;
@@ -5123,6 +5362,20 @@ fn encode_value_into(value: &DataValue, buf: &mut Vec<u8>) {
 }
 
 pub fn serialize_payload_into(stream_name: &str, key: &str, value: &DataValue, buf: &mut Vec<u8>) {
+    serialize_metadata_into(&[], stream_name, key, false, buf);
+    encode_value_into(value, buf);
+}
+
+/// Write the cleartext metadata prefix of a payload: `u16 stream | stream |
+/// u16 key | key`, plus `u8 ns_count | (u16 len | component)*` when
+/// `payload_v2`. The returned buffer can be used directly as the AEAD AAD.
+fn serialize_metadata_into(
+    namespace: &[String],
+    stream_name: &str,
+    key: &str,
+    payload_v2: bool,
+    buf: &mut Vec<u8>,
+) {
     buf.clear();
     let stream_bytes = stream_name.as_bytes();
     let key_bytes = key.as_bytes();
@@ -5131,7 +5384,13 @@ pub fn serialize_payload_into(stream_name: &str, key: &str, value: &DataValue, b
     buf.extend_from_slice(stream_bytes);
     buf.extend_from_slice(&(key_bytes.len() as u16).to_be_bytes());
     buf.extend_from_slice(key_bytes);
-    encode_value_into(value, buf);
+    if payload_v2 {
+        buf.push(namespace.len() as u8);
+        for component in namespace {
+            buf.extend_from_slice(&(component.len() as u16).to_be_bytes());
+            buf.extend_from_slice(component.as_bytes());
+        }
+    }
 }
 
 /// v2 payload: `u16 stream | stream | u16 key | key | u8 ns_count |
@@ -5148,27 +5407,87 @@ pub fn serialize_payload_v2_into(
     value: &DataValue,
     buf: &mut Vec<u8>,
 ) {
-    buf.clear();
-    let stream_bytes = stream_name.as_bytes();
-    let key_bytes = key.as_bytes();
-
-    buf.extend_from_slice(&(stream_bytes.len() as u16).to_be_bytes());
-    buf.extend_from_slice(stream_bytes);
-    buf.extend_from_slice(&(key_bytes.len() as u16).to_be_bytes());
-    buf.extend_from_slice(key_bytes);
-    buf.push(namespace.len() as u8);
-    for component in namespace {
-        buf.extend_from_slice(&(component.len() as u16).to_be_bytes());
-        buf.extend_from_slice(component.as_bytes());
-    }
+    serialize_metadata_into(namespace, stream_name, key, true, buf);
     encode_value_into(value, buf);
 }
 
-fn deserialize_payload_borrowed(
-    payload: &[u8],
-    type_tag: u8,
+/// The tenant used for DEK selection: the root namespace component. The default
+/// (empty) namespace maps to the empty tenant.
+fn tenant_of(namespace: &[String]) -> &str {
+    namespace.first().map(String::as_str).unwrap_or("")
+}
+
+/// Encode one frame payload into `out`: cleartext metadata followed by either
+/// the plaintext value bytes or an AEAD envelope. Returns the frame flags, which
+/// include `0x08`/`0x10` as appropriate and must be used to build the AAD.
+#[allow(clippy::too_many_arguments)]
+fn encode_payload_for_frame(
+    out: &mut Vec<u8>,
+    namespace: &[String],
+    stream_name: &str,
+    key: &str,
+    value: &DataValue,
     payload_v2: bool,
-) -> crate::error::Result<(Vec<String>, &str, &str, DataValue)> {
+    cipher: Option<&dyn Cipher>,
+    encrypt_writes: bool,
+    seq_id: u64,
+    timestamp: i64,
+    type_tag: u8,
+    base_flags: u8,
+) -> crate::error::Result<u8> {
+    serialize_metadata_into(namespace, stream_name, key, payload_v2, out);
+    let metadata_len = out.len();
+
+    let mut flags = base_flags;
+    if payload_v2 {
+        flags |= FLAG_PAYLOAD_V2;
+    }
+
+    VALUE_BUFFER.with(|value_cell| {
+        let mut value_buf = value_cell.borrow_mut();
+        value_buf.clear();
+        encode_value_into(value, &mut value_buf);
+
+        if encrypt_writes {
+            let Some(cipher) = cipher else {
+                return Err(LivenError::Encryption(
+                    "encryption_mode requires a cipher".to_string(),
+                ));
+            };
+            flags |= FLAG_ENCRYPTED_PAYLOAD;
+            let envelope_len = ENVELOPE_PREFIX_LEN + value_buf.len() + AEAD_TAG_LEN;
+            let payload_len = (metadata_len + envelope_len) as u32;
+            let aad = AadContext {
+                seq_id,
+                timestamp,
+                type_tag,
+                flags,
+                payload_len,
+                metadata: out.as_slice(),
+            };
+            let envelope = cipher.encrypt(tenant_of(namespace), &aad, &value_buf)?;
+            out.extend_from_slice(&envelope);
+        } else {
+            out.extend_from_slice(&value_buf);
+        }
+        Ok(flags)
+    })
+}
+
+struct ParsedPayload<'a> {
+    namespace: Vec<String>,
+    stream_name: &'a str,
+    key: &'a str,
+    /// Offset of the value (or ciphertext envelope) within the payload.
+    value_offset: usize,
+}
+
+/// Parse only the cleartext metadata of a payload. Recovery uses this so it can
+/// index an encrypted frame without decrypting it.
+fn parse_payload_metadata<'a>(
+    payload: &'a [u8],
+    payload_v2: bool,
+) -> crate::error::Result<ParsedPayload<'a>> {
     if payload.len() < 4 {
         return Err(LivenError::PayloadTooShort { kind: "payload" });
     }
@@ -5228,25 +5547,38 @@ fn deserialize_payload_borrowed(
         Vec::new()
     };
 
-    let value = if type_tag == 8 {
-        let raw_bytes = &payload[val_offset..];
-        let ptr = raw_bytes.as_ptr() as *const i8;
-        let count = raw_bytes.len();
-        // SAFETY: `raw_bytes` is a valid &[u8] slice derived from the payload, whose
-        // lifetime is bounded by the caller's borrow. Reinterpreting u8 as i8 is sound
-        // because both types have the same size (1 byte), alignment (1), and bit layout.
-        // The resulting slice is immediately converted to an owned Vec<i8> via `.to_vec()`,
-        // which copies the bytes, so the resulting DataValue does not borrow from `payload`.
-        // If the type_tag encoding changes or `payload` could be mutated concurrently,
-        // this safety justification would need to be revisited.
-        let vec_i8 = unsafe { std::slice::from_raw_parts(ptr, count) }.to_vec();
-        DataValue::Vector(vec_i8)
-    } else {
-        rmp_serde::from_slice(&payload[val_offset..])
-            .map_err(|e| LivenError::Serialization(e.to_string()))?
-    };
+    Ok(ParsedPayload {
+        namespace,
+        stream_name,
+        key,
+        value_offset: val_offset,
+    })
+}
 
-    Ok((namespace, stream_name, key, value))
+fn decode_value_bytes(type_tag: u8, bytes: &[u8]) -> crate::error::Result<DataValue> {
+    if type_tag == 8 {
+        let ptr = bytes.as_ptr() as *const i8;
+        let count = bytes.len();
+        // SAFETY: `bytes` is a valid slice whose lifetime is bounded by the
+        // caller. Reinterpreting u8 as i8 is sound because both types have the
+        // same size (1 byte), alignment (1), and bit layout. The resulting slice
+        // is immediately converted to an owned Vec<i8> via `.to_vec()`, which
+        // copies the bytes, so the resulting DataValue does not borrow from it.
+        let vec_i8 = unsafe { std::slice::from_raw_parts(ptr, count) }.to_vec();
+        Ok(DataValue::Vector(vec_i8))
+    } else {
+        rmp_serde::from_slice(bytes).map_err(|e| LivenError::Serialization(e.to_string()))
+    }
+}
+
+fn deserialize_payload_borrowed(
+    payload: &[u8],
+    type_tag: u8,
+    payload_v2: bool,
+) -> crate::error::Result<(Vec<String>, &str, &str, DataValue)> {
+    let parsed = parse_payload_metadata(payload, payload_v2)?;
+    let value = decode_value_bytes(type_tag, &payload[parsed.value_offset..])?;
+    Ok((parsed.namespace, parsed.stream_name, parsed.key, value))
 }
 
 pub fn deserialize_payload(payload: &[u8]) -> crate::error::Result<(String, String, DataValue)> {
@@ -5703,6 +6035,8 @@ mod ack_tests {
             2,
             &active_v2,
             &Arc::new(AtomicU64::new(0)),
+            None,
+            false,
         )
         .unwrap();
 

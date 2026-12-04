@@ -58,12 +58,13 @@ directories keep opening; new segments use the versioned v2 format.
 
 ### Security
 
-- Frames carrying the reserved encrypted-payload flag (`0x08`) are rejected
-  explicitly (`LivenError::EncryptedPayloadUnsupported`, wire code
+- Frames carrying the encrypted-payload flag (`0x08`) are decrypted when a
+  cipher is configured. Without one they are still rejected explicitly
+  (`LivenError::EncryptedPayloadUnsupported`, wire code
   `encrypted_payload_unsupported`) on live reads, history scans and recovery,
-  instead of being parsed as plaintext. The error explains that a newer Liven
-  and the segment key are required. Torn/garbage headers still surface as CRC
-  tears (the check runs only for CRC-valid frames).
+  instead of being parsed as plaintext. The error explains that the key is
+  required. Torn/garbage headers still surface as CRC tears (the check runs only
+  for CRC-valid frames).
 
 ### Encryption at rest (feature `crypto`, Phase 1 — in progress)
 
@@ -94,7 +95,26 @@ directories keep opening; new segments use the versioned v2 format.
   payload_len`) plus suite + key index + cleartext metadata. Per-frame nonces
   come from a ChaCha20 CSPRNG seeded and periodically reseeded from the OS (no
   syscall per frame). In-memory DEK cache. `EncryptionMode { off, on, required }`.
-  (Engine wiring and the `security.encryption` config land in the next step.)
+- Engine wiring: `StorageOptions::encryption_mode()` / `.cipher()`; the mode and
+  cipher are installed before `recover()` runs. The flusher writes
+  `flags 0x08|0x10` with the value inside the envelope (`payload_len` covers
+  metadata + envelope); reads rebuild the identical AAD. Recovery indexes from
+  cleartext metadata **without decrypting**, skips frames whose key was shredded,
+  and `Required` reports the number of remaining plaintext frames
+  (`RecoveryReport::plaintext_frames`). `Off` still decrypts existing frames when
+  a cipher is present.
+- `StorageEngine::shred_tenant(tenant)` (crypto-shredding): destroys the tenant's
+  key, removes its index entries, and compacts. Frames in inactive segments are
+  physically removed; frames still in the active segment become unreadable and
+  are purged on the next compaction after rollover.
+- `StorageEngine::repair_with_cipher(..)` lets offline repair/salvage index and
+  salvage encrypted frames (copied verbatim, never re-encrypted).
+- Server config `security.encryption { mode, master_key_path,
+  allow_key_in_data_dir }`; server mode requires `LIVEN_MASTER_KEY` or an
+  explicit path. Embedded `LivenConfig` gained `encryption_mode`,
+  `encryption_master_key_path`, `encryption_allow_key_in_data_dir`.
+- Encryption requires `storage.format_version = 2`; enabling it on a v1
+  directory is refused at startup.
 
 ## [0.1.4] — unreleased
 

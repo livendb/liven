@@ -35,6 +35,7 @@ struct Args {
     segment_mb: u64,
     max_fds: usize,
     max_index_ram_mb: usize,
+    encrypted: bool,
 }
 
 impl Default for Args {
@@ -52,6 +53,7 @@ impl Default for Args {
             segment_mb: 256,
             max_fds: 64,
             max_index_ram_mb: 1024,
+            encrypted: false,
         }
     }
 }
@@ -128,10 +130,11 @@ fn parse_args() -> Result<Args, String> {
                     .parse()
                     .map_err(|e: std::num::ParseIntError| e.to_string())?
             }
+            "--encrypted" => args.encrypted = true,
             "--bench" => {}
             "--help" | "-h" => {
                 println!(
-                    "write_path_bench --writers 1,8,32,128 --ops 200 --modes embedded,executor-hold,executor-narrow,tcp"
+                    "write_path_bench --writers 1,8,32,128 --ops 200 --modes embedded,executor-hold,executor-narrow,tcp [--encrypted]"
                 );
                 std::process::exit(0);
             }
@@ -142,7 +145,8 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn make_engine(args: &Args, dir: &std::path::Path) -> Arc<StorageEngine> {
-    let engine = StorageOptions::new(dir)
+    #[cfg_attr(not(feature = "crypto"), allow(unused_mut))]
+    let mut options = StorageOptions::new(dir)
         .segment_size(args.segment_mb * 1024 * 1024)
         .recovery_mode(RecoveryMode::Default)
         .max_streams(64)
@@ -151,9 +155,31 @@ fn make_engine(args: &Args, dir: &std::path::Path) -> Arc<StorageEngine> {
         .max_connections(10_000)
         .broadcast_capacity(4_096)
         .commit_drain_window_us(5_000)
-        .commit_max_batch_size(2_048)
-        .open()
-        .expect("engine");
+        .commit_max_batch_size(2_048);
+
+    if args.encrypted {
+        #[cfg(feature = "crypto")]
+        {
+            let key_path = dir
+                .parent()
+                .unwrap_or(dir)
+                .join(format!("liven-bench-master-{}.key", std::process::id()));
+            let cfg = liven::crypto::MasterKeyConfig {
+                path: Some(key_path),
+                ..Default::default()
+            };
+            let cipher = liven::crypto::open(dir, &cfg).expect("open crypto");
+            options = options
+                .encryption_mode(liven::cipher::EncryptionMode::On)
+                .cipher(Arc::new(cipher));
+        }
+        #[cfg(not(feature = "crypto"))]
+        {
+            panic!("--encrypted requires the 'crypto' feature (--all-features)");
+        }
+    }
+
+    let engine = options.open().expect("engine");
     // No background compaction in this benchmark.
     let mut engine = engine;
     engine.compaction_threshold_segments = usize::MAX;
@@ -345,6 +371,7 @@ fn start_server(engine: Arc<StorageEngine>, data_dir: &std::path::Path, port: u1
             mode: "none".to_string(),
             auth_key: None,
             master_key: None,
+            encryption: Default::default(),
             ztna: None,
         },
 

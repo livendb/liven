@@ -153,3 +153,23 @@ copy each frame through decrypt→re-encode→encrypt with a fresh nonce, update
 segment header's `key_id`/`suite_id`, preserve `seq_id`/`timestamp`/`type_tag`
 (flags and `payload_len` may legitimately change on re-encode), and record
 progress so a crash resumes. Not built yet.
+
+## Phase 1, increment 2b — shred purge completeness
+
+`StorageEngine::shred_tenant` currently drops the tenant's index entries and
+compacts, which removes its frames from **inactive** segments. Two gaps:
+
+1. **Active segment.** Frames written since the last rollover stay on disk as
+   ciphertext until the segment is sealed. They are unreadable (the key is gone)
+   but not physically purged. Follow-up: after a shred, force a rollover (seal the
+   active segment and start a new one) and compact, so nothing remains.
+2. **Sidecars and backups.** Torn-tail backups (`*.torn-*.bak`), repair backups,
+   salvage segments, import/export sidecars and Phase 2 backups may still contain
+   the tenant's ciphertext. Follow-up: a shred must register a mandatory purge
+   covering every artifact, and Phase 2 backups must participate.
+
+Also deferred: `encrypt_metadata` (namespace/key cleartext by default), the Vault
+Transit provider, and the optional post-quantum suite — all planned for later
+Phase 1 increments. `repair_with_cipher` exists for offline repair; the CLI
+`--repair` path does not yet load a key, so repairing an encrypted directory from
+the CLI still fails closed.

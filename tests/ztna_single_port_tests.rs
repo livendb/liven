@@ -231,6 +231,7 @@ async fn test_ztna_development_mode() {
             mode: "none".to_string(),
             auth_key: None,
             master_key: None,
+            encryption: Default::default(),
             ztna: None,
         },
 
@@ -317,6 +318,7 @@ async fn test_ztna_production_mode_cleartext_rejected() {
             mode: "none".to_string(),
             auth_key: None,
             master_key: None,
+            encryption: Default::default(),
             ztna: Some(ZtnaConfig {
                 enabled: true,
                 cert_path: Some(test_dir.join("server.crt").to_string_lossy().to_string()),
@@ -446,6 +448,7 @@ async fn test_ztna_production_mode_mtls_success_with_filtering() {
             mode: "none".to_string(),
             auth_key: None,
             master_key: None,
+            encryption: Default::default(),
             ztna: Some(ZtnaConfig {
                 enabled: true,
                 cert_path: Some(test_dir.join("server.crt").to_string_lossy().to_string()),

@@ -172,8 +172,40 @@ fn default_ztna_enabled() -> bool {
 pub struct SecurityConfig {
     pub mode: String,
     pub auth_key: Option<AuthKeyConfig>,
+    /// Auth-key material (not the at-rest encryption master key).
     pub master_key: Option<String>,
+    #[serde(default)]
+    pub encryption: EncryptionConfig,
     pub ztna: Option<ZtnaConfig>,
+}
+
+/// At-rest encryption settings (Phase 1). `off` keeps plaintext writes;
+/// `on` encrypts new writes and reads both; `required` refuses to start without
+/// a key and reports any remaining plaintext frames.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct EncryptionConfig {
+    #[serde(default = "default_encryption_mode")]
+    pub mode: String,
+    /// Explicit master-key file. Server mode requires `LIVEN_MASTER_KEY` or this
+    /// path; there is no implicit default location.
+    pub master_key_path: Option<String>,
+    /// Allow the master key to live inside the data directory (discouraged).
+    #[serde(default)]
+    pub allow_key_in_data_dir: bool,
+}
+
+fn default_encryption_mode() -> String {
+    "off".to_string()
+}
+
+impl Default for EncryptionConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_encryption_mode(),
+            master_key_path: None,
+            allow_key_in_data_dir: false,
+        }
+    }
 }
 
 /// Default security configuration for embedded mode.
@@ -186,6 +218,7 @@ fn embedded_security_default() -> SecurityConfig {
         mode: "none".to_string(),
         auth_key: None,
         master_key: None,
+        encryption: EncryptionConfig::default(),
         ztna: None,
     }
 }
@@ -401,6 +434,9 @@ impl AppConfig {
                 }
             }
         }
+        if let Some(value) = config.security.encryption.master_key_path.as_mut() {
+            *value = resolve_path(&base_dir, value);
+        }
 
         // Key resolution order:
         // 1. LIVEN_SECURITY_MASTER_KEY
@@ -466,6 +502,26 @@ impl AppConfig {
                 "storage.format_version = {}: only 1 and 2 are supported",
                 self.storage.format_version
             ));
+        }
+        let encryption_mode = crate::cipher::EncryptionMode::parse(&self.security.encryption.mode)
+            .ok_or_else(|| {
+                format!(
+                    "security.encryption.mode = '{}': use off, on or required",
+                    self.security.encryption.mode
+                )
+            })?;
+        if encryption_mode.encrypts_writes() {
+            if self.storage.format_version == 1 {
+                return Err(
+                    "security.encryption.mode requires storage.format_version = 2".to_string(),
+                );
+            }
+            if !cfg!(feature = "crypto") {
+                return Err(
+                    "security.encryption.mode requires a build with the 'crypto' feature"
+                        .to_string(),
+                );
+            }
         }
         let allow_insecure = matches!(
             std::env::var("LIVEN_ALLOW_INSECURE").as_deref(),
@@ -554,6 +610,7 @@ impl AppConfig {
                 mode: "none".to_string(),
                 auth_key: None,
                 master_key: None,
+                encryption: EncryptionConfig::default(),
                 ztna: None,
             },
             retention: RetentionConfig::default(),

@@ -93,4 +93,8 @@ pub trait Cipher: Send + Sync {
 
     /// True when the envelope's key has been shredded (recovery skips it).
     fn key_shredded(&self, envelope: &[u8]) -> bool;
+
+    /// Destroy the tenant's key material (crypto-shredding). Callers should
+    /// drop the tenant's index entries and compact to purge its frames.
+    fn shred_tenant(&self, tenant: &str) -> crate::error::Result<()>;
 }

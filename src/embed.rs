@@ -55,6 +55,14 @@ pub struct LivenConfig {
     pub retention_default_secs: u64,
     /// Per-stream retention overrides in seconds.
     pub retention_streams: HashMap<String, u64>,
+    /// At-rest encryption mode. Default: `Off`. `On`/`Required` need the
+    /// `crypto` feature and a master key.
+    pub encryption_mode: crate::cipher::EncryptionMode,
+    /// Explicit master-key file. `None` uses the embedded default location
+    /// (which must not be inside the data directory).
+    pub encryption_master_key_path: Option<std::path::PathBuf>,
+    /// Allow the master key to live inside the data directory (discouraged).
+    pub encryption_allow_key_in_data_dir: bool,
 }
 
 impl Default for LivenConfig {
@@ -86,6 +94,9 @@ impl Default for LivenConfig {
             index_high_water_percent: 90,
             retention_default_secs: 0,
             retention_streams: HashMap::new(),
+            encryption_mode: crate::cipher::EncryptionMode::Off,
+            encryption_master_key_path: None,
+            encryption_allow_key_in_data_dir: false,
         }
     }
 }
@@ -130,7 +141,9 @@ impl Liven {
         // Supplying the limits up front lets recovery honour them, so a database
         // larger than the standalone defaults can be reopened (see
         // StorageEngine::new_with_limits).
-        let mut engine = StorageOptions::new(path)
+        let data_dir = path.as_ref().to_path_buf();
+        #[cfg_attr(not(feature = "crypto"), allow(unused_mut))]
+        let mut options = StorageOptions::new(&data_dir)
             .segment_size(segment_size)
             .recovery_mode(crate::storage::RecoveryMode::Default)
             .max_streams_per_namespace(streams_per_namespace)
@@ -143,8 +156,31 @@ impl Liven {
             .broadcast_capacity(config.broadcast_capacity)
             .commit_drain_window_us(config.commit_drain_window_us)
             .commit_max_batch_size(config.commit_max_batch_size)
-            .format_version(config.format_version)
-            .open()?;
+            .format_version(config.format_version);
+
+        if config.encryption_mode.encrypts_writes() {
+            #[cfg(feature = "crypto")]
+            {
+                let key_cfg = crate::crypto::MasterKeyConfig {
+                    path: config.encryption_master_key_path.clone(),
+                    allow_master_key_in_data_dir: config.encryption_allow_key_in_data_dir,
+                    require_explicit_source: false,
+                };
+                let cipher = crate::crypto::open(&data_dir, &key_cfg)
+                    .map_err(|e| crate::error::LivenError::Encryption(e.to_string()))?;
+                options = options
+                    .encryption_mode(config.encryption_mode)
+                    .cipher(Arc::new(cipher));
+            }
+            #[cfg(not(feature = "crypto"))]
+            {
+                return Err(crate::error::LivenError::Config(
+                    "encryption requires a build with the 'crypto' feature".to_string(),
+                ));
+            }
+        }
+
+        let mut engine = options.open()?;
         engine.set_max_scan_results(config.max_scan_results);
         engine.set_index_high_water_percent(config.index_high_water_percent);
         engine.set_default_retention(config.retention_default_secs.saturating_mul(1000));

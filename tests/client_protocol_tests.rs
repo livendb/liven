@@ -62,6 +62,7 @@ async fn test_client_protocol_prefixes() {
             mode: "none".to_string(),
             auth_key: None,
             master_key: None,
+            encryption: Default::default(),
             ztna: None,
         },
 
@@ -153,6 +154,7 @@ async fn test_client_listen_stream() {
             mode: "none".to_string(),
             auth_key: None,
             master_key: None,
+            encryption: Default::default(),
             ztna: None,
         },
 

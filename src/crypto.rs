@@ -957,6 +957,14 @@ impl Cipher for OpenedCrypto {
             None => true,
         }
     }
+
+    fn shred_tenant(&self, tenant: &str) -> crate::error::Result<()> {
+        self.registry
+            .shred(tenant)
+            .map_err(|e| LivenError::Encryption(e.to_string()))?;
+        self.forget_tenant(tenant);
+        Ok(())
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {

@@ -398,7 +398,8 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             };
             // Pass the configured limits into construction so *recovery* honours
             // them; otherwise a DB with >32 streams or a >16 MB index fails to open.
-            let mut engine = storage::StorageOptions::new(data_directory)
+            #[cfg_attr(not(feature = "crypto"), allow(unused_mut))]
+            let mut options = storage::StorageOptions::new(data_directory)
                 .segment_size(max_segment_size as u64)
                 .recovery_mode(recovery_mode)
                 .max_streams_per_namespace(config.limits.effective_max_streams_per_namespace())
@@ -411,8 +412,45 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 .broadcast_capacity(config.server.broadcast_capacity)
                 .commit_drain_window_us(5_000)
                 .commit_max_batch_size(2_048)
-                .format_version(config.storage.format_version)
-                .open()?;
+                .format_version(config.storage.format_version);
+
+            let encryption_mode =
+                liven::cipher::EncryptionMode::parse(&config.security.encryption.mode)
+                    .unwrap_or(liven::cipher::EncryptionMode::Off);
+            if encryption_mode.encrypts_writes() {
+                #[cfg(feature = "crypto")]
+                {
+                    // Server mode requires an explicit key source: `LIVEN_MASTER_KEY`
+                    // or `security.encryption.master_key_path` (never an implicit default).
+                    let key_cfg = liven::crypto::MasterKeyConfig {
+                        path: config
+                            .security
+                            .encryption
+                            .master_key_path
+                            .as_ref()
+                            .map(PathBuf::from),
+                        allow_master_key_in_data_dir: config
+                            .security
+                            .encryption
+                            .allow_key_in_data_dir,
+                        require_explicit_source: true,
+                    };
+                    let cipher = liven::crypto::open(Path::new(data_directory), &key_cfg)
+                        .map_err(|e| format!("encryption key error: {e}"))?;
+                    options = options
+                        .encryption_mode(encryption_mode)
+                        .cipher(Arc::new(cipher));
+                }
+                #[cfg(not(feature = "crypto"))]
+                {
+                    return Err(
+                        "security.encryption.mode requires a build with the 'crypto' feature"
+                            .into(),
+                    );
+                }
+            }
+
+            let mut engine = options.open()?;
 
             // max_scan_results is a query-time limit, not a recovery limit.
             engine.set_max_scan_results(config.limits.max_scan_results);

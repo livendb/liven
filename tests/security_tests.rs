@@ -132,6 +132,7 @@ async fn test_auth_key_handshake_lifecycle() {
                 allow_local_auto_generation: true,
             }),
             master_key: Some(master_key_str.to_string()),
+            encryption: Default::default(),
             ztna: None,
         },
 
@@ -271,6 +272,7 @@ async fn test_rest_auth_key_challenge_login_lifecycle() {
                 allow_local_auto_generation: true,
             }),
             master_key: Some(master_key_str.to_string()),
+            encryption: Default::default(),
             ztna: None,
         },
 
@@ -689,6 +691,7 @@ async fn test_session_role_downgrade_takes_effect_immediately() {
         security: SecurityConfig {
             mode: "auth_key".to_string(),
             master_key: Some(master_key_str.to_string()),
+            encryption: Default::default(),
             ztna: None,
             auth_key: Some(AuthKeyConfig {
                 system_stream: "auth_keys".to_string(),
