@@ -186,6 +186,31 @@ fn per_namespace_quota_rejects_and_isolates() {
     assert_eq!(value_of(&a.get("s", "k00000").unwrap().unwrap().value), "v");
 }
 
+#[test]
+fn embedded_namespace_handle_isolates_tenants() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = liven::embed::Liven::open(dir.path()).unwrap();
+    let a = db.namespace(&["acme"]);
+    let b = db.namespace(&["globex"]);
+
+    a.upsert("events", "k", serde_json::json!({"v": 1}))
+        .unwrap();
+    b.upsert("events", "k", serde_json::json!({"v": 2}))
+        .unwrap();
+
+    let ga = a.get("events", "k").unwrap();
+    let gb = b.get("events", "k").unwrap();
+    assert_eq!(ga.len(), 1);
+    assert_eq!(gb.len(), 1);
+    assert_ne!(ga[0].value, gb[0].value);
+
+    a.delete("events", "k").unwrap();
+    assert!(a.get("events", "k").unwrap().is_empty());
+    assert_eq!(b.get("events", "k").unwrap().len(), 1);
+
+    assert!(b.index_ram_bytes() > 0, "globex still holds a live key");
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 12, .. ProptestConfig::default() })]
 
@@ -197,10 +222,10 @@ proptest! {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let mut model: std::collections::HashMap<(u8, u8), i64> = std::collections::HashMap::new();
-        let mut engine = Some(engine(dir.path()));
+        let mut db = Some(engine(dir.path()));
 
         for (ns, key, value, action) in ops {
-            let e = engine.as_ref().unwrap();
+            let e = db.as_ref().unwrap();
             let handle = e.namespace(&[match ns { 0 => "org0", 1 => "org1", _ => "org2" }]);
             match action {
                 0 | 1 => {
@@ -213,20 +238,20 @@ proptest! {
                 }
                 _ => {
                     // Reopen (recovery) mid-sequence.
-                    drop(engine.take());
-                    engine = Some(engine(dir.path()));
+                    drop(db.take());
+                    db = Some(engine(dir.path()));
                 }
             }
             // Occasionally compact.
-            if value % 11 == 0 {
-                if let Some(e) = engine.as_ref() {
-                    e.compact().unwrap();
-                }
+            if value % 11 == 0
+                && let Some(e) = db.as_ref()
+            {
+                e.compact().unwrap();
             }
         }
 
         // Verify every live key in every namespace.
-        let e = engine.as_ref().unwrap();
+        let e = db.as_ref().unwrap();
         for ns in 0u8..3 {
             let handle = e.namespace(&[match ns { 0 => "org0", 1 => "org1", _ => "org2" }]);
             for key in 0u8..6 {

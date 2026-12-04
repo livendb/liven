@@ -574,6 +574,14 @@ impl Liven {
         Arc::clone(&self.engine)
     }
 
+    /// A namespace-scoped handle (insert/get/upsert/delete/scan/list_keys).
+    pub fn namespace(&self, namespace: &[&str]) -> LivenNamespace {
+        LivenNamespace {
+            engine: Arc::clone(&self.engine),
+            namespace: namespace.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
     /// Returns current database metrics:
     /// `(ram_usage_bytes, disk_size_bytes, segment_count, stream_count)`
     pub fn metrics(&self) -> crate::error::Result<(u64, u64, u64, usize)> {
@@ -628,5 +636,101 @@ impl Liven {
                 }
             }
         });
+    }
+}
+
+/// A namespace-scoped view over an embedded [`Liven`] database.
+///
+/// Obtained from [`Liven::namespace`]. Values are `serde_json::Value` (as in the
+/// rest of the embedded API); results are `Vec<Record>` for parity with
+/// [`Liven`]'s convenience methods.
+pub struct LivenNamespace {
+    engine: Arc<StorageEngine>,
+    namespace: Vec<String>,
+}
+
+impl LivenNamespace {
+    /// The namespace path this handle operates on.
+    pub fn namespace(&self) -> &[String] {
+        &self.namespace
+    }
+
+    /// Exact index-RAM bytes currently charged to this namespace.
+    pub fn index_ram_bytes(&self) -> u64 {
+        self.engine
+            .namespace_counter(&self.namespace)
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn insert(
+        &self,
+        stream_name: impl Into<String>,
+        key: impl Into<String>,
+        value: serde_json::Value,
+    ) -> crate::error::Result<Vec<Record>> {
+        let rec = self.engine.insert_ns(
+            &self.namespace,
+            &stream_name.into(),
+            &key.into(),
+            crate::executor::json_to_datavalue(value),
+        )?;
+        Ok(vec![rec])
+    }
+
+    pub fn upsert(
+        &self,
+        stream_name: impl Into<String>,
+        key: impl Into<String>,
+        value: serde_json::Value,
+    ) -> crate::error::Result<Vec<Record>> {
+        let rec = self.engine.replace_ns(
+            &self.namespace,
+            &stream_name.into(),
+            &key.into(),
+            crate::executor::json_to_datavalue(value),
+        )?;
+        Ok(vec![rec])
+    }
+
+    pub fn delete(
+        &self,
+        stream_name: impl Into<String>,
+        key: impl Into<String>,
+    ) -> crate::error::Result<Vec<Record>> {
+        let rec = self.engine.append_ns(
+            &self.namespace,
+            &stream_name.into(),
+            &key.into(),
+            crate::types::DataValue::Null,
+            true,
+        )?;
+        Ok(vec![rec])
+    }
+
+    pub fn get(
+        &self,
+        stream_name: impl Into<String>,
+        key: impl Into<String>,
+    ) -> crate::error::Result<Vec<Record>> {
+        Ok(self
+            .engine
+            .get_ns(&self.namespace, &stream_name.into(), &key.into())?
+            .into_iter()
+            .collect())
+    }
+
+    /// Live records of one stream in this namespace.
+    pub fn scan(
+        &self,
+        stream_name: impl Into<String>,
+        max_records: usize,
+    ) -> crate::error::Result<Vec<Record>> {
+        self.engine
+            .scan_live_stream_ns(&self.namespace, &stream_name.into(), max_records)
+    }
+
+    pub fn list_keys(&self, stream_name: impl Into<String>) -> Vec<String> {
+        self.engine
+            .list_keys_ns(&self.namespace, &stream_name.into())
     }
 }

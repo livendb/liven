@@ -228,6 +228,35 @@ impl IndexKey {
         self.0.get(pos..)
     }
 
+    /// The namespace+stream prefix of this full key (everything before the
+    /// caller key). Used to key per-stream derived indexes.
+    pub fn stream_prefix_of(&self) -> IndexKey {
+        let mut pos = 1usize;
+        let count = self.0.first().copied().unwrap_or(0) as usize;
+        for _ in 0..count {
+            if pos + 2 > self.0.len() {
+                return Self(self.0[..1].to_vec());
+            }
+            let len = u16::from_be_bytes([self.0[pos], self.0[pos + 1]]) as usize;
+            pos += 2 + len;
+        }
+        if pos + 2 <= self.0.len() {
+            let len = u16::from_be_bytes([self.0[pos], self.0[pos + 1]]) as usize;
+            pos += 2 + len;
+        }
+        Self(self.0[..pos.min(self.0.len())].to_vec())
+    }
+
+    /// Collision-free, human-printable identity for in-flight reservations.
+    pub fn token(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(self.0.len() * 2);
+        for b in &self.0 {
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
+
     /// Human label for logs and recovery reports.
     pub fn label(&self) -> String {
         match self.decode_stream() {

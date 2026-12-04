@@ -53,6 +53,16 @@ pub enum LivenError {
         current_bytes: u64,
     },
 
+    /// A namespace's configured index-RAM quota was exceeded by a new key.
+    #[error(
+        "Index RAM limit reached for namespace '{namespace}' ({current_bytes} bytes used of {max_bytes} bytes)."
+    )]
+    NamespaceIndexRamLimitExceeded {
+        namespace: String,
+        max_bytes: u64,
+        current_bytes: u64,
+    },
+
     /// A stream with the given name was not found.
     #[error("stream not found: {name}")]
     StreamNotFound { name: String },
@@ -202,6 +212,9 @@ impl WireError {
             LivenError::StreamLimitExceeded { .. } => "stream_limit_exceeded",
             LivenError::IndexRamLimitExceeded { .. } => "index_ram_limit_exceeded",
             LivenError::BatchIndexRamLimitExceeded { .. } => "batch_index_ram_limit_exceeded",
+            LivenError::NamespaceIndexRamLimitExceeded { .. } => {
+                "namespace_index_ram_limit_exceeded"
+            }
             LivenError::StreamNotFound { .. } => "stream_not_found",
             LivenError::KeyAlreadyExists { .. } => "key_already_exists",
             LivenError::KeyTooLong { .. } => "key_too_long",
@@ -251,13 +264,19 @@ impl From<crate::storage::ring_buffer::AckError> for LivenError {
                 max_bytes,
                 current_bytes,
                 key,
-            } => match key {
-                Some(key) => LivenError::BatchIndexRamLimitExceeded {
+                namespace,
+            } => match (namespace, key) {
+                (Some(namespace), _) => LivenError::NamespaceIndexRamLimitExceeded {
+                    namespace,
+                    max_bytes,
+                    current_bytes,
+                },
+                (None, Some(key)) => LivenError::BatchIndexRamLimitExceeded {
                     key,
                     max_bytes,
                     current_bytes,
                 },
-                None => LivenError::IndexRamLimitExceeded {
+                (None, None) => LivenError::IndexRamLimitExceeded {
                     max_bytes,
                     current_bytes,
                 },

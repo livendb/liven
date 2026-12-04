@@ -345,6 +345,9 @@ pub struct StorageEngine {
     /// Optional per-namespace index RAM quota. `None` means only the global
     /// `max_index_ram_bytes` budget applies.
     pub namespace_index_ram_bytes: Option<u64>,
+    /// Flusher-visible copy of the per-namespace quota (0 = unlimited), shared
+    /// so it can be set after the flusher thread starts.
+    ns_quota: Arc<AtomicU64>,
     max_fds: usize,
     max_index_ram_bytes: u64,
     pub index_ram_bytes: Arc<AtomicU64>,
@@ -355,7 +358,7 @@ pub struct StorageEngine {
     flush_fsyncs: Arc<AtomicU64>,
     flush_batches: Arc<AtomicU64>,
     flush_entries: Arc<AtomicU64>,
-    pub streams_set: Arc<Mutex<HashSet<String>>>,
+    pub streams_set: Arc<Mutex<HashSet<IndexKey>>>,
     /// Keys with an in-flight `insert` that has been enqueued but not yet
     /// acknowledged. Used to preserve insert uniqueness after the executor
     /// releases `write_lock` before the ack wait.
@@ -380,7 +383,12 @@ pub struct StorageEngine {
     /// active frame. All writers still serialise on the flusher thread and the
     /// `active_file` mutex, so writes are globally ordered regardless.
     pub write_lock: Arc<Mutex<()>>,
-    pub timestamp_indexes: Arc<Mutex<HashMap<String, Arc<timestamp_index::TimestampIndex>>>>,
+    pub timestamp_indexes: Arc<Mutex<HashMap<IndexKey, Arc<timestamp_index::TimestampIndex>>>>,
+    /// Exact per-namespace index-RAM counters. Looked up once per handle/write so
+    /// accounting is a single atomic add.
+    namespace_ram: Arc<Mutex<HashMap<Vec<String>, Arc<AtomicU64>>>>,
+    /// Namespaces that have already logged a per-namespace high-water warning.
+    ns_high_water: Arc<Mutex<HashSet<Vec<String>>>>,
     /// Handle to the background flusher thread for clean shutdown coordination.
     flusher_handle: Option<std::thread::JoinHandle<()>>,
     /// Maximum number of records to return from a full scan operation.
@@ -635,14 +643,10 @@ impl StorageOptions {
         engine.max_key_bytes = self.max_key_bytes;
         engine.max_namespace_component_bytes = self.max_namespace_component_bytes;
         engine.namespace_index_ram_bytes = self.namespace_index_ram_bytes;
-        if let Some(quota) = self.namespace_index_ram_bytes {
-            tracing::warn!(
-                quota_bytes = quota,
-                "max_namespace_index_ram is configured but per-namespace quotas are \
-                 not enforced yet; only the global index budget applies (coming in \
-                 phase 0, step 2d-2)"
-            );
-        }
+        engine.ns_quota.store(
+            self.namespace_index_ram_bytes.unwrap_or(0),
+            Ordering::SeqCst,
+        );
         Ok(engine)
     }
 }
@@ -795,6 +799,8 @@ impl StorageEngine {
         let compaction_threshold_bytes = 64 * 1024 * 1024;
         let segment_id_counter = Arc::new(AtomicU64::new(1));
         let timestamp_indexes = Arc::new(Mutex::new(HashMap::new()));
+        let namespace_ram = Arc::new(Mutex::new(HashMap::new()));
+        let ns_high_water = Arc::new(Mutex::new(HashSet::new()));
 
         let mut engine = Self {
             data_dir: path,
@@ -815,6 +821,7 @@ impl StorageEngine {
             max_namespace_component_bytes:
                 crate::storage::key::DEFAULT_MAX_NAMESPACE_COMPONENT_BYTES,
             namespace_index_ram_bytes: None,
+            ns_quota: Arc::new(AtomicU64::new(0)),
             max_fds,
             max_index_ram_bytes,
             index_ram_bytes: index_ram_bytes.clone(),
@@ -836,6 +843,8 @@ impl StorageEngine {
             segment_id_counter: segment_id_counter.clone(),
             write_lock: write_lock.clone(),
             timestamp_indexes: timestamp_indexes.clone(),
+            namespace_ram: namespace_ram.clone(),
+            ns_high_water: ns_high_water.clone(),
             flusher_handle: None,
             max_scan_results,
             frames_read: AtomicU64::new(0),
@@ -907,6 +916,7 @@ impl StorageEngine {
         let flusher_max_batch = engine.commit_max_batch_size;
         let flusher_format = engine.format_version;
         let flusher_active_v2 = engine.active_segment_v2.clone();
+        let flusher_ns_quota = engine.ns_quota.clone();
 
         let flusher_handle = std::thread::spawn(move || {
             run_flusher_loop(
@@ -936,17 +946,13 @@ impl StorageEngine {
                 flusher_max_batch,
                 flusher_format,
                 flusher_active_v2,
+                flusher_ns_quota,
             );
         });
 
         engine.flusher_handle = Some(flusher_handle);
 
         Ok(engine)
-    }
-
-    /// Build the primary-index key for the default (empty) namespace.
-    fn index_key(&self, stream_name: &str, key: &str) -> crate::error::Result<IndexKey> {
-        self.index_key_ns(&[], stream_name, key)
     }
 
     /// Build the primary-index key for an explicit namespace, enforcing the
@@ -1001,7 +1007,12 @@ impl StorageEngine {
 
     /// True when `key` is live in `stream_name` (default namespace).
     pub fn contains_key(&self, stream_name: &str, key: &str) -> bool {
-        self.index_key(stream_name, key)
+        self.contains_key_ns(&[], stream_name, key)
+    }
+
+    /// Namespace-aware [`contains_key`](Self::contains_key).
+    pub fn contains_key_ns(&self, namespace: &[String], stream_name: &str, key: &str) -> bool {
+        self.index_key_ns(namespace, stream_name, key)
             .is_ok_and(|k| self.skipmap.contains_key(&k))
     }
 
@@ -1012,7 +1023,17 @@ impl StorageEngine {
 
     /// Pointer for a live key, without exposing the index itself.
     pub fn pointer(&self, stream_name: &str, key: &str) -> Option<LogPointer> {
-        self.index_key(stream_name, key)
+        self.pointer_ns(&[], stream_name, key)
+    }
+
+    /// Namespace-aware [`pointer`](Self::pointer).
+    pub fn pointer_ns(
+        &self,
+        namespace: &[String],
+        stream_name: &str,
+        key: &str,
+    ) -> Option<LogPointer> {
+        self.index_key_ns(namespace, stream_name, key)
             .ok()
             .and_then(|k| self.skipmap.get(&k).map(|e| *e.value()))
     }
@@ -1057,6 +1078,8 @@ impl StorageEngine {
         let streams_set = Arc::new(Mutex::new(HashSet::new()));
         let file_handles = Arc::new(Mutex::new(HashMap::new()));
         let timestamp_indexes = Arc::new(Mutex::new(HashMap::new()));
+        let namespace_ram = Arc::new(Mutex::new(HashMap::new()));
+        let ns_high_water = Arc::new(Mutex::new(HashSet::new()));
         let active_segment_id = Arc::new(AtomicU64::new(1));
 
         let mut engine = Self {
@@ -1081,6 +1104,7 @@ impl StorageEngine {
             max_namespace_component_bytes:
                 crate::storage::key::DEFAULT_MAX_NAMESPACE_COMPONENT_BYTES,
             namespace_index_ram_bytes: None,
+            ns_quota: Arc::new(AtomicU64::new(0)),
             max_fds: 64,
             max_index_ram_bytes: 16 * 1024 * 1024,
             index_ram_bytes: index_ram_bytes.clone(),
@@ -1102,6 +1126,8 @@ impl StorageEngine {
             segment_id_counter: Arc::new(AtomicU64::new(1)),
             write_lock: Arc::new(Mutex::new(())),
             timestamp_indexes,
+            namespace_ram,
+            ns_high_water,
             flusher_handle: None,
             max_scan_results: 100_000,
             frames_read: AtomicU64::new(0),
@@ -1352,8 +1378,10 @@ impl StorageEngine {
                     type_tag,
                     flags & FLAG_PAYLOAD_V2 != 0,
                 ) {
-                    Ok((_namespace, stream_name, key, _value)) => {
-                        let index_key = IndexKey::new(&[], stream_name, key.as_bytes())?;
+                    Ok((namespace, stream_name, key, _value)) => {
+                        let index_key = IndexKey::new(&namespace, stream_name, key.as_bytes())?;
+                        let stream_prefix = IndexKey::stream_prefix(&namespace, stream_name)?;
+                        let ns_ram = self.namespace_counter(&namespace);
                         if seq_id > highest_seq {
                             highest_seq = seq_id;
                         }
@@ -1394,25 +1422,18 @@ impl StorageEngine {
                             if is_newer && self.skipmap.remove(&index_key).is_some() {
                                 self.index_ram_bytes
                                     .fetch_sub(node_overhead, Ordering::SeqCst);
+                                ns_ram.fetch_sub(node_overhead, Ordering::SeqCst);
                                 if let Some(prev) = previous {
-                                    self.timestamp_adapter().on_tombstone(
+                                    self.timestamp_adapter(&stream_prefix).on_tombstone(
                                         &index_key,
-                                        stream_name,
+                                        &stream_prefix,
                                         prev,
                                     );
                                 }
                             }
                         } else if flags & 0x01 != 0 {
-                            // Active — register the stream in streams_set and check limit
-                            {
-                                let mut streams_guard = self.streams_set.lock().unwrap();
-                                streams_guard.insert(stream_name.to_string());
-                                if streams_guard.len() > self.max_streams_per_namespace {
-                                    return Err(LivenError::StreamLimitExceeded {
-                                        max: self.max_streams_per_namespace,
-                                    });
-                                }
-                            }
+                            // Active — register the stream in its namespace and check the cap
+                            self.register_stream(&namespace, stream_name)?;
                             if is_newer {
                                 // The configured charge includes the timestamp node;
                                 // `on_recover` removes the superseded entry without
@@ -1426,6 +1447,7 @@ impl StorageEngine {
                                 let current_ram =
                                     self.index_ram_bytes.fetch_add(charge, Ordering::SeqCst)
                                         + charge;
+                                ns_ram.fetch_add(charge, Ordering::SeqCst);
                                 if current_ram > self.max_index_ram_bytes {
                                     if self.recovery_mode == RecoveryMode::Strict {
                                         return Err(create_index_ram_limit_error(
@@ -1451,9 +1473,9 @@ impl StorageEngine {
 
                                 // Populate the derived timestamp index through the
                                 // shared hook (removes any superseded entry).
-                                self.timestamp_adapter().on_recover(
+                                self.timestamp_adapter(&stream_prefix).on_recover(
                                     &index_key,
-                                    stream_name,
+                                    &stream_prefix,
                                     previous,
                                     pointer,
                                 );
@@ -1946,12 +1968,20 @@ impl StorageEngine {
     ) {
         if let Some(entry) = self.skipmap.remove(index_key) {
             let pointer = *entry.value();
-            if let Some((_namespace, stream)) = index_key.decode_stream() {
-                self.timestamp_adapter()
-                    .on_retention_remove(index_key, &stream, pointer);
-            }
-            self.index_ram_bytes
-                .fetch_sub(primary_charge(index_key), Ordering::SeqCst);
+            let stream_prefix = index_key.stream_prefix_of();
+            self.timestamp_adapter(&stream_prefix).on_retention_remove(
+                index_key,
+                &stream_prefix,
+                pointer,
+            );
+            let charge = primary_charge(index_key);
+            self.index_ram_bytes.fetch_sub(charge, Ordering::SeqCst);
+            let ns = index_key
+                .decode_stream()
+                .map(|(ns, _)| ns)
+                .unwrap_or_default();
+            self.namespace_counter(&ns)
+                .fetch_sub(charge, Ordering::SeqCst);
         }
         report
             .dropped_keys
@@ -2205,20 +2235,23 @@ impl StorageEngine {
         is_tombstone: bool,
     ) -> crate::error::Result<std::sync::mpsc::Receiver<Result<Record, ring_buffer::AckError>>>
     {
-        self.ensure_writable()?;
-        let index_key = self.index_key(stream_name, key)?;
+        self.append_async_ns(&[], stream_name, key, value, is_tombstone)
+    }
 
-        {
-            let mut streams_guard = self.streams_set.lock().unwrap();
-            if !streams_guard.contains(stream_name) {
-                if streams_guard.len() >= self.max_streams_per_namespace {
-                    return Err(LivenError::StreamLimitExceeded {
-                        max: self.max_streams_per_namespace,
-                    });
-                }
-                streams_guard.insert(stream_name.to_string());
-            }
-        }
+    /// Namespace-aware [`append_async`](Self::append_async).
+    pub(crate) fn append_async_ns(
+        &self,
+        namespace: &[String],
+        stream_name: &str,
+        key: &str,
+        value: DataValue,
+        is_tombstone: bool,
+    ) -> crate::error::Result<std::sync::mpsc::Receiver<Result<Record, ring_buffer::AckError>>>
+    {
+        self.ensure_writable()?;
+        let index_key = self.index_key_ns(namespace, stream_name, key)?;
+        self.register_stream(namespace, stream_name)?;
+        let ns_ram = self.namespace_counter(namespace);
 
         if !is_tombstone && !self.skipmap.contains_key(&index_key) {
             let size = primary_charge(&index_key) + TIMESTAMP_INDEX_NODE_BYTES;
@@ -2230,12 +2263,16 @@ impl StorageEngine {
                     projected,
                 ));
             }
+            self.check_namespace_quota(namespace, &ns_ram, size)?;
+            self.note_ns_high_water(namespace, ns_ram.load(Ordering::SeqCst) + size);
             self.note_high_water(projected);
         }
 
         let stream_key = crate::storage::key::StreamKey::from_str(key)?;
         let (response_tx, rx) = std::sync::mpsc::sync_channel(1);
         self.ring_buffer.tx_send(ring_buffer::LogEntry::Single {
+            namespace: namespace.to_vec(),
+            ns_ram,
             stream_name: stream_name.to_string(),
             key: stream_key,
             value,
@@ -2243,6 +2280,44 @@ impl StorageEngine {
             response_tx,
         })?;
         Ok(rx)
+    }
+
+    /// Enforce the optional per-namespace quota against a prospective charge.
+    fn check_namespace_quota(
+        &self,
+        namespace: &[String],
+        ns_ram: &Arc<AtomicU64>,
+        size: u64,
+    ) -> crate::error::Result<()> {
+        if let Some(quota) = self.namespace_index_ram_bytes {
+            let projected = ns_ram.load(Ordering::SeqCst) + size;
+            if projected > quota {
+                return Err(LivenError::NamespaceIndexRamLimitExceeded {
+                    namespace: namespace_label(namespace),
+                    max_bytes: quota,
+                    current_bytes: projected,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Warn once per namespace when its index usage crosses ~90% of the quota.
+    fn note_ns_high_water(&self, namespace: &[String], projected: u64) {
+        let Some(quota) = self.namespace_index_ram_bytes else {
+            return;
+        };
+        if projected.saturating_mul(10) >= quota.saturating_mul(9) {
+            let mut warned = self.ns_high_water.lock().unwrap();
+            if warned.insert(namespace.to_vec()) {
+                warn!(
+                    "namespace '{}' index RAM high-water reached: {} of {} bytes",
+                    namespace_label(namespace),
+                    projected,
+                    quota
+                );
+            }
+        }
     }
 
     /// Atomically replaces a key with a single active frame.
@@ -2256,20 +2331,21 @@ impl StorageEngine {
         key: &str,
         value: DataValue,
     ) -> crate::error::Result<Record> {
-        self.ensure_writable()?;
-        let index_key = self.index_key(stream_name, key)?;
+        self.replace_ns(&[], stream_name, key, value)
+    }
 
-        {
-            let mut streams_guard = self.streams_set.lock().unwrap();
-            if !streams_guard.contains(stream_name) {
-                if streams_guard.len() >= self.max_streams_per_namespace {
-                    return Err(LivenError::StreamLimitExceeded {
-                        max: self.max_streams_per_namespace,
-                    });
-                }
-                streams_guard.insert(stream_name.to_string());
-            }
-        }
+    /// Namespace-aware [`replace`](Self::replace).
+    pub fn replace_ns(
+        &self,
+        namespace: &[String],
+        stream_name: &str,
+        key: &str,
+        value: DataValue,
+    ) -> crate::error::Result<Record> {
+        self.ensure_writable()?;
+        let index_key = self.index_key_ns(namespace, stream_name, key)?;
+        self.register_stream(namespace, stream_name)?;
+        let ns_ram = self.namespace_counter(namespace);
 
         if !self.skipmap.contains_key(&index_key) {
             let size = primary_charge(&index_key) + TIMESTAMP_INDEX_NODE_BYTES;
@@ -2281,12 +2357,16 @@ impl StorageEngine {
                     projected,
                 ));
             }
+            self.check_namespace_quota(namespace, &ns_ram, size)?;
+            self.note_ns_high_water(namespace, ns_ram.load(Ordering::SeqCst) + size);
             self.note_high_water(projected);
         }
 
         let stream_key = crate::storage::key::StreamKey::from_str(key)?;
         let (response_tx, rx) = std::sync::mpsc::sync_channel(1);
         self.ring_buffer.tx_send(ring_buffer::LogEntry::Replace {
+            namespace: namespace.to_vec(),
+            ns_ram,
             stream_name: stream_name.to_string(),
             key: stream_key,
             value,
@@ -2310,6 +2390,56 @@ impl StorageEngine {
             .map_err(Into::into)
     }
 
+    /// Namespace-aware [`append`](Self::append).
+    pub fn append_ns(
+        &self,
+        namespace: &[String],
+        stream_name: &str,
+        key: &str,
+        value: DataValue,
+        is_tombstone: bool,
+    ) -> crate::error::Result<Record> {
+        let rx = self.append_async_ns(namespace, stream_name, key, value, is_tombstone)?;
+        rx.recv()
+            .map_err(|e| LivenError::Internal(format!("LogRingBuffer coordination error: {}", e)))?
+            .map_err(Into::into)
+    }
+
+    /// Unique insert into a namespace: fails if the key is already live or an
+    /// insert for the same key is in flight.
+    pub fn insert_ns(
+        &self,
+        namespace: &[String],
+        stream_name: &str,
+        key: &str,
+        value: DataValue,
+    ) -> crate::error::Result<Record> {
+        let index_key = self.index_key_ns(namespace, stream_name, key)?;
+        let token = index_key.token();
+        let rx = {
+            let _guard = self.write_lock.lock().unwrap();
+            if self.skipmap.contains_key(&index_key) || !self.mark_insert_pending(&token) {
+                return Err(LivenError::KeyAlreadyExists {
+                    key: key.to_string(),
+                    stream: stream_name.to_string(),
+                });
+            }
+            match self.append_async_ns(namespace, stream_name, key, value, false) {
+                Ok(rx) => rx,
+                Err(e) => {
+                    self.clear_insert_pending(&token);
+                    return Err(e);
+                }
+            }
+        };
+        let received = rx.recv();
+        self.clear_insert_pending(&token);
+        let result = received.map_err(|e| {
+            LivenError::Internal(format!("LogRingBuffer coordination error: {}", e))
+        })?;
+        result.map_err(Into::into)
+    }
+
     /// Appends a batch of records to the storage engine with high performance.
     pub fn append_batch(
         &self,
@@ -2328,34 +2458,22 @@ impl StorageEngine {
         batch: Vec<(String, String, DataValue)>,
     ) -> crate::error::Result<std::sync::mpsc::Receiver<Result<Vec<Record>, ring_buffer::AckError>>>
     {
+        self.append_batch_async_ns(&[], batch)
+    }
+
+    /// Namespace-aware [`append_batch_async`](Self::append_batch_async).
+    pub(crate) fn append_batch_async_ns(
+        &self,
+        namespace: &[String],
+        batch: Vec<(String, String, DataValue)>,
+    ) -> crate::error::Result<std::sync::mpsc::Receiver<Result<Vec<Record>, ring_buffer::AckError>>>
+    {
         self.ensure_writable()?;
-        // Validate the stream budget up front. Index-RAM decisions are made by
-        // the flusher, which validates the whole batch atomically before writing
-        // any frame: one over-budget new key rejects the entire batch.
-        let mut new_streams = HashSet::new();
-
-        {
-            let streams_guard = self.streams_set.lock().unwrap();
-            for (stream_name, _, _) in &batch {
-                if !streams_guard.contains(stream_name) && !new_streams.contains(stream_name) {
-                    new_streams.insert(stream_name.clone());
-                }
-            }
-
-            if streams_guard.len() + new_streams.len() > self.max_streams_per_namespace {
-                return Err(LivenError::StreamLimitExceeded {
-                    max: self.max_streams_per_namespace,
-                });
-            }
+        // Register every target stream (per-namespace cap); cheap and idempotent.
+        for (stream_name, _, _) in &batch {
+            self.register_stream(namespace, stream_name)?;
         }
-
-        // Apply stream registration
-        if !new_streams.is_empty() {
-            let mut streams_guard = self.streams_set.lock().unwrap();
-            for stream in new_streams {
-                streams_guard.insert(stream);
-            }
-        }
+        let ns_ram = self.namespace_counter(namespace);
 
         let mut records = Vec::with_capacity(batch.len());
         for (stream_name, key, value) in batch {
@@ -2366,6 +2484,8 @@ impl StorageEngine {
 
         let (response_tx, rx) = std::sync::mpsc::sync_channel(1);
         self.ring_buffer.tx_send(ring_buffer::LogEntry::Batch {
+            namespace: namespace.to_vec(),
+            ns_ram,
             records,
             response_tx,
         })?;
@@ -2378,19 +2498,19 @@ impl StorageEngine {
         stream_name: &str,
         keys: &[String],
     ) -> crate::error::Result<Vec<Record>> {
+        self.append_tombstone_batch_ns(&[], stream_name, keys)
+    }
+
+    /// Namespace-aware [`append_tombstone_batch`](Self::append_tombstone_batch).
+    pub fn append_tombstone_batch_ns(
+        &self,
+        namespace: &[String],
+        stream_name: &str,
+        keys: &[String],
+    ) -> crate::error::Result<Vec<Record>> {
         self.ensure_writable()?;
-        // Stream Limit Check
-        {
-            let mut streams_guard = self.streams_set.lock().unwrap();
-            if !streams_guard.contains(stream_name) {
-                if streams_guard.len() >= self.max_streams_per_namespace {
-                    return Err(LivenError::StreamLimitExceeded {
-                        max: self.max_streams_per_namespace,
-                    });
-                }
-                streams_guard.insert(stream_name.to_string());
-            }
-        }
+        self.register_stream(namespace, stream_name)?;
+        let ns_ram = self.namespace_counter(namespace);
 
         let mut stream_keys = Vec::with_capacity(keys.len());
         for key in keys {
@@ -2399,6 +2519,8 @@ impl StorageEngine {
         }
         let (response_tx, rx) = std::sync::mpsc::sync_channel(1);
         let entry = ring_buffer::LogEntry::TombstoneBatch {
+            namespace: namespace.to_vec(),
+            ns_ram,
             stream_name: stream_name.to_string(),
             keys: stream_keys,
             response_tx,
@@ -2411,8 +2533,35 @@ impl StorageEngine {
     }
 
     /// Cheap adapter over the timestamp index for the [`DerivedIndex`] hooks.
-    fn timestamp_adapter(&self) -> TimestampIndexAdapter {
-        TimestampIndexAdapter::new(self.timestamp_indexes.clone(), self.index_ram_bytes.clone())
+    /// Looks up the namespace's exact RAM counter from the stream prefix.
+    fn timestamp_adapter(&self, stream: &IndexKey) -> TimestampIndexAdapter {
+        let ns = stream.decode_stream().map(|(n, _)| n).unwrap_or_default();
+        TimestampIndexAdapter::new(
+            self.timestamp_indexes.clone(),
+            self.index_ram_bytes.clone(),
+            Some(self.namespace_counter(&ns)),
+        )
+    }
+
+    /// Exact per-namespace index-RAM counter, created on first use.
+    pub(crate) fn namespace_counter(&self, namespace: &[String]) -> Arc<AtomicU64> {
+        let mut map = self.namespace_ram.lock().unwrap();
+        map.entry(namespace.to_vec())
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone()
+    }
+
+    /// A namespace-scoped handle (insert/get/upsert/delete/scan/list_keys).
+    /// The handle holds the namespace's exact RAM counter so writes are a
+    /// single atomic add.
+    pub fn namespace(&self, namespace: &[&str]) -> NamespaceHandle<'_> {
+        let namespace: Vec<String> = namespace.iter().map(|s| (*s).to_string()).collect();
+        let ram = self.namespace_counter(&namespace);
+        NamespaceHandle {
+            engine: self,
+            namespace,
+            ram,
+        }
     }
 
     /// Reads a record from disk via its LogPointer using safe positional reads.
@@ -2531,7 +2680,17 @@ impl StorageEngine {
 
     /// Performs complete point-in-time lookup for a stream key with zero stack/heap string allocations
     pub fn get(&self, stream_name: &str, key: &str) -> crate::error::Result<Option<Record>> {
-        let index_key = self.index_key(stream_name, key)?;
+        self.get_ns(&[], stream_name, key)
+    }
+
+    /// Namespace-aware [`get`](Self::get).
+    pub fn get_ns(
+        &self,
+        namespace: &[String],
+        stream_name: &str,
+        key: &str,
+    ) -> crate::error::Result<Option<Record>> {
+        let index_key = self.index_key_ns(namespace, stream_name, key)?;
         if let Some(entry) = self.skipmap.get(&index_key) {
             Ok(Some(self.read_record(*entry.value())?))
         } else {
@@ -2539,15 +2698,67 @@ impl StorageEngine {
         }
     }
 
-    /// Lists all streams currently indexed in the skipmap
+    /// Lists all streams in the default (empty) namespace.
     pub fn list_streams(&self) -> Vec<String> {
-        let guard = self.streams_set.lock().unwrap();
-        guard.iter().cloned().collect()
+        self.list_streams_ns(&[])
+    }
+
+    /// Lists all streams in `namespace`, decoding them from the stream-prefix set.
+    pub fn list_streams_ns(&self, namespace: &[String]) -> Vec<String> {
+        let Ok(ns_prefix) = IndexKey::namespace_prefix(namespace) else {
+            return Vec::new();
+        };
+        let set = self.streams_set.lock().unwrap();
+        set.iter()
+            .filter_map(|k| {
+                if !ns_prefix.is_prefix_of(k) {
+                    return None;
+                }
+                let (ns, stream) = k.decode_stream()?;
+                (ns == namespace).then_some(stream)
+            })
+            .collect()
+    }
+
+    /// Remove a stream from the default namespace's registry.
+    pub(crate) fn remove_stream(&self, stream: &str) {
+        self.remove_stream_ns(&[], stream);
+    }
+
+    /// Remove a stream from a namespace's registry.
+    pub(crate) fn remove_stream_ns(&self, namespace: &[String], stream: &str) {
+        if let Ok(prefix) = IndexKey::stream_prefix(namespace, stream) {
+            self.streams_set.lock().unwrap().remove(&prefix);
+        }
+    }
+
+    /// Register `(namespace, stream)`, enforcing the per-namespace stream cap.
+    /// Idempotent for an already-registered stream.
+    fn register_stream(&self, namespace: &[String], stream: &str) -> crate::error::Result<()> {
+        let prefix = IndexKey::stream_prefix(namespace, stream)?;
+        let mut set = self.streams_set.lock().unwrap();
+        if set.contains(&prefix) {
+            return Ok(());
+        }
+        let ns_prefix = IndexKey::namespace_prefix(namespace)?;
+        let count = set.iter().filter(|k| ns_prefix.is_prefix_of(k)).count();
+        if count >= self.max_streams_per_namespace {
+            return Err(LivenError::StreamLimitExceeded {
+                max: self.max_streams_per_namespace,
+            });
+        }
+        set.insert(prefix);
+        Ok(())
     }
 
     /// Lists all keys under a given stream
     pub fn list_keys(&self, stream_name: &str) -> Vec<String> {
-        let Ok(prefix) = self.stream_index_prefix(stream_name) else {
+        self.list_keys_ns(&[], stream_name)
+    }
+
+    /// Namespace-aware [`list_keys`](Self::list_keys).
+    pub fn list_keys_ns(&self, namespace: &[String], stream_name: &str) -> Vec<String> {
+        let Ok(prefix) = IndexKey::stream_prefix(namespace, stream_name) else {
             return Vec::new();
         };
         let mut keys = Vec::new();
@@ -2622,9 +2833,19 @@ impl StorageEngine {
         stream_name: &str,
         max_records: usize,
     ) -> crate::error::Result<Vec<Record>> {
+        self.scan_live_stream_ns(&[], stream_name, max_records)
+    }
+
+    /// Namespace-aware [`scan_live_stream`](Self::scan_live_stream).
+    pub fn scan_live_stream_ns(
+        &self,
+        namespace: &[String],
+        stream_name: &str,
+        max_records: usize,
+    ) -> crate::error::Result<Vec<Record>> {
         use std::ops::Bound;
         let effective_limit = std::cmp::min(max_records, self.max_scan_results);
-        let Ok(prefix) = self.stream_index_prefix(stream_name) else {
+        let Ok(prefix) = IndexKey::stream_prefix(namespace, stream_name) else {
             return Ok(Vec::new());
         };
 
@@ -2959,10 +3180,6 @@ impl StorageEngine {
         let mut new_pointers: HashMap<IndexKey, (LogPointer, LogPointer)> = HashMap::new();
         // If any live record cannot be read, abort instead of deleting segments.
         let mut read_failed = false;
-        // (stream, timestamp, sequence_id) per rewritten key, used to re-point the
-        // per-stream timestamp index at the compacted frame (the timestamp index
-        // stores pointers, which go stale when a segment is rewritten and deleted).
-        let mut rewritten_meta: HashMap<IndexKey, (String, i64, u64)> = HashMap::new();
 
         for (compound_key, pointer) in active_pointers_to_rewrite {
             let record = match self.read_record(pointer) {
@@ -2984,14 +3201,6 @@ impl StorageEngine {
                 seq_id: record.sequence_id,
                 timestamp: record.timestamp,
             };
-            rewritten_meta.insert(
-                compound_key.clone(),
-                (
-                    record.stream_name.clone(),
-                    record.timestamp,
-                    record.sequence_id,
-                ),
-            );
 
             SERIALIZATION_BUFFER.with(|buf_cell| {
                 let mut local_buf = buf_cell.borrow_mut();
@@ -3083,14 +3292,13 @@ impl StorageEngine {
                     // Re-point the timestamp index at the compacted frame before the old
                     // segment is deleted; otherwise time-range scans would follow stale
                     // pointers into a removed file and silently drop the record.
-                    if let Some((stream_name, _ts, _seq)) = rewritten_meta.get(&compound_key) {
-                        self.timestamp_adapter().on_compaction_move(
-                            &compound_key,
-                            stream_name,
-                            old_ptr,
-                            new_ptr,
-                        );
-                    }
+                    let stream_prefix = compound_key.stream_prefix_of();
+                    self.timestamp_adapter(&stream_prefix).on_compaction_move(
+                        &compound_key,
+                        &stream_prefix,
+                        old_ptr,
+                        new_ptr,
+                    );
                     self.skipmap.insert(compound_key, new_ptr);
                 }
             }
@@ -3658,6 +3866,36 @@ fn primary_charge(index_key: &IndexKey) -> u64 {
     index_key.len() as u64 + PRIMARY_INDEX_NODE_BYTES
 }
 
+/// Human label for a namespace (`org/user/agent`, or `""` for default).
+fn namespace_label(namespace: &[String]) -> String {
+    namespace.join("/")
+}
+
+/// Check the optional per-namespace quota against a prospective charge within a
+/// batch. Records the projected bytes per counter so several keys in the same
+/// group commit are accounted together. Returns `(max, projected, label)` on
+/// rejection.
+fn check_ns_quota(
+    ns_quota: &Arc<AtomicU64>,
+    ns_ram: &Arc<AtomicU64>,
+    namespace: &[String],
+    projected_ns_bytes: &mut HashMap<usize, u64>,
+    size: u64,
+) -> Result<(), (u64, u64, String)> {
+    let quota = ns_quota.load(Ordering::SeqCst);
+    if quota == 0 {
+        return Ok(());
+    }
+    let key = Arc::as_ptr(ns_ram) as usize;
+    let existing = projected_ns_bytes.get(&key).copied().unwrap_or(0);
+    let projected = ns_ram.load(Ordering::SeqCst) + existing + size;
+    if projected > quota {
+        return Err((quota, projected, namespace_label(namespace)));
+    }
+    projected_ns_bytes.insert(key, existing + size);
+    Ok(())
+}
+
 fn create_index_ram_limit_error(max_bytes: u64, current_bytes: u64) -> LivenError {
     LivenError::IndexRamLimitExceeded {
         max_bytes,
@@ -3768,8 +4006,20 @@ impl StorageEngine {
         start_ms: i64,
         end_ms: i64,
     ) -> crate::error::Result<Vec<Record>> {
+        self.scan_by_time_range_ns(&[], stream_name, start_ms, end_ms)
+    }
+
+    /// Namespace-aware [`scan_by_time_range`](Self::scan_by_time_range).
+    pub fn scan_by_time_range_ns(
+        &self,
+        namespace: &[String],
+        stream_name: &str,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> crate::error::Result<Vec<Record>> {
+        let stream_prefix = IndexKey::stream_prefix(namespace, stream_name)?;
         let ts_idx_guard = self.timestamp_indexes.lock().unwrap();
-        let pointers = match ts_idx_guard.get(stream_name) {
+        let pointers = match ts_idx_guard.get(&stream_prefix) {
             Some(idx) => idx.range(start_ms, end_ms),
             None => return Ok(vec![]),
         };
@@ -3781,7 +4031,8 @@ impl StorageEngine {
         for ptr in pointers {
             match self.read_record(ptr) {
                 Ok(rec) => {
-                    if rec.stream_name == stream_name
+                    if rec.namespace == namespace
+                        && rec.stream_name == stream_name
                         && rec.timestamp >= start_ms
                         && rec.timestamp <= end_ms
                         && rec.flags & 0x02 == 0
@@ -3791,7 +4042,8 @@ impl StorageEngine {
                         // points at. This rejects stale index entries left by a
                         // supersede/delete (belt-and-braces with the index
                         // maintenance in append/compact).
-                        let Ok(compound) = IndexKey::new(&[], &rec.stream_name, rec.key.as_bytes())
+                        let Ok(compound) =
+                            IndexKey::new(&rec.namespace, &rec.stream_name, rec.key.as_bytes())
                         else {
                             continue;
                         };
@@ -3840,11 +4092,12 @@ fn run_flusher_loop(
     flush_fsyncs: Arc<AtomicU64>,
     flush_batches: Arc<AtomicU64>,
     flush_entries: Arc<AtomicU64>,
-    timestamp_indexes: Arc<Mutex<HashMap<String, Arc<timestamp_index::TimestampIndex>>>>,
+    timestamp_indexes: Arc<Mutex<HashMap<IndexKey, Arc<timestamp_index::TimestampIndex>>>>,
     drain_window_us: u64,
     max_batch: usize,
     format_version: u8,
     active_segment_v2: Arc<AtomicBool>,
+    ns_quota: Arc<AtomicU64>,
 ) {
     // Solo-caller fast path: if the channel is empty after a short check,
     // flush immediately instead of waiting out the full drain window.
@@ -3920,6 +4173,7 @@ fn run_flusher_loop(
             &timestamp_indexes,
             format_version,
             &active_segment_v2,
+            &ns_quota,
         ) {
             // Notify all waiting entries of the failure
             for entry in batch.drain(..) {
@@ -3973,9 +4227,10 @@ fn execute_batch_append(
     high_water_bytes: u64,
     high_water_reached: &Arc<AtomicBool>,
     flush_fsyncs: &Arc<AtomicU64>,
-    timestamp_indexes: &Arc<Mutex<HashMap<String, Arc<timestamp_index::TimestampIndex>>>>,
+    timestamp_indexes: &Arc<Mutex<HashMap<IndexKey, Arc<timestamp_index::TimestampIndex>>>>,
     format_version: u8,
     active_segment_v2: &Arc<AtomicBool>,
+    ns_quota: &Arc<AtomicU64>,
 ) -> crate::error::Result<()> {
     let mut active_file_guard = active_file.lock().unwrap();
     let mut active_size_guard = active_size.lock().unwrap();
@@ -4065,12 +4320,16 @@ fn execute_batch_append(
     let mut projected_new_bytes = 0u64;
     let mut batch_new_keys: HashSet<IndexKey> = HashSet::new();
     let mut high_water_logged = false;
+    // Per-namespace projected new bytes within this batch, keyed by counter ptr.
+    let mut projected_ns_bytes: HashMap<usize, u64> = HashMap::new();
 
     SERIALIZATION_BUFFER.with(|buf_cell| {
         let mut local_buf = buf_cell.borrow_mut();
         'entries: for entry in batch.iter() {
             match entry {
                 ring_buffer::LogEntry::Single {
+                    namespace,
+                    ns_ram,
                     stream_name,
                     key,
                     value,
@@ -4078,7 +4337,7 @@ fn execute_batch_append(
                     response_tx,
                 } => {
                     if !*is_tombstone {
-                        let index_key = IndexKey::new(&[], stream_name, key.as_bytes())?;
+                        let index_key = IndexKey::new(namespace, stream_name, key.as_bytes())?;
                         let is_new = !skipmap.contains_key(&index_key)
                             && !batch_new_keys.contains(&index_key);
                         if is_new {
@@ -4090,6 +4349,22 @@ fn execute_batch_append(
                                     max_bytes: max_index_ram_bytes,
                                     current_bytes: projected,
                                     key: None,
+                                    namespace: None,
+                                }));
+                                continue;
+                            }
+                            if let Err((max_bytes, current_bytes, ns_label)) = check_ns_quota(
+                                ns_quota,
+                                ns_ram,
+                                namespace,
+                                &mut projected_ns_bytes,
+                                size,
+                            ) {
+                                let _ = response_tx.send(Err(ring_buffer::AckError::IndexRam {
+                                    max_bytes,
+                                    current_bytes,
+                                    key: None,
+                                    namespace: Some(ns_label),
                                 }));
                                 continue;
                             }
@@ -4126,7 +4401,7 @@ fn execute_batch_append(
                     if payload_v2 {
                         flags |= FLAG_PAYLOAD_V2;
                         serialize_payload_v2_into(
-                            &[],
+                            namespace,
                             stream_name,
                             key.as_str(),
                             value,
@@ -4156,24 +4431,32 @@ fn execute_batch_append(
                         timestamp,
                         type_tag,
                         flags: flags & LOGICAL_FLAGS_MASK,
-                        namespace: Vec::new(),
+                        namespace: namespace.clone(),
                         stream_name: stream_name.clone(),
                         key: key.clone(),
                         value: value.clone(),
                     };
 
-                    batch_records_to_add.push((record, frame_len, *is_tombstone, false));
+                    batch_records_to_add.push((
+                        record,
+                        frame_len,
+                        *is_tombstone,
+                        false,
+                        ns_ram.clone(),
+                    ));
                     pending_completes.push(PendingComplete::Single {
                         response_tx: response_tx.clone(),
                     });
                 }
                 ring_buffer::LogEntry::Replace {
+                    namespace,
+                    ns_ram,
                     stream_name,
                     key,
                     value,
                     response_tx,
                 } => {
-                    let index_key = IndexKey::new(&[], stream_name, key.as_bytes())?;
+                    let index_key = IndexKey::new(namespace, stream_name, key.as_bytes())?;
                     let is_new =
                         !skipmap.contains_key(&index_key) && !batch_new_keys.contains(&index_key);
                     if is_new {
@@ -4185,6 +4468,22 @@ fn execute_batch_append(
                                 max_bytes: max_index_ram_bytes,
                                 current_bytes: projected,
                                 key: None,
+                                namespace: None,
+                            }));
+                            continue;
+                        }
+                        if let Err((max_bytes, current_bytes, ns_label)) = check_ns_quota(
+                            ns_quota,
+                            ns_ram,
+                            namespace,
+                            &mut projected_ns_bytes,
+                            size,
+                        ) {
+                            let _ = response_tx.send(Err(ring_buffer::AckError::IndexRam {
+                                max_bytes,
+                                current_bytes,
+                                key: None,
+                                namespace: Some(ns_label),
                             }));
                             continue;
                         }
@@ -4216,7 +4515,7 @@ fn execute_batch_append(
                     if payload_v2 {
                         flags |= FLAG_PAYLOAD_V2;
                         serialize_payload_v2_into(
-                            &[],
+                            namespace,
                             stream_name,
                             key.as_str(),
                             value,
@@ -4244,17 +4543,19 @@ fn execute_batch_append(
                         timestamp,
                         type_tag,
                         flags: 0x01,
-                        namespace: Vec::new(),
+                        namespace: namespace.clone(),
                         stream_name: stream_name.clone(),
                         key: key.clone(),
                         value: value.clone(),
                     };
-                    batch_records_to_add.push((record, frame_len, false, true));
+                    batch_records_to_add.push((record, frame_len, false, true, ns_ram.clone()));
                     pending_completes.push(PendingComplete::Replace {
                         response_tx: response_tx.clone(),
                     });
                 }
                 ring_buffer::LogEntry::TombstoneBatch {
+                    namespace,
+                    ns_ram,
                     stream_name,
                     keys,
                     response_tx,
@@ -4275,7 +4576,7 @@ fn execute_batch_append(
                         if payload_v2 {
                             flags |= FLAG_PAYLOAD_V2;
                             serialize_payload_v2_into(
-                                &[],
+                                namespace,
                                 stream_name,
                                 key.as_str(),
                                 &DataValue::Null,
@@ -4310,13 +4611,13 @@ fn execute_batch_append(
                             timestamp,
                             type_tag,
                             flags: flags & LOGICAL_FLAGS_MASK,
-                            namespace: Vec::new(),
+                            namespace: namespace.clone(),
                             stream_name: stream_name.clone(),
                             key: key.clone(),
                             value: DataValue::Null,
                         };
 
-                        batch_records_to_add.push((record, frame_len, true, false));
+                        batch_records_to_add.push((record, frame_len, true, false, ns_ram.clone()));
                         count += 1;
                     }
                     pending_completes.push(PendingComplete::Batch {
@@ -4325,6 +4626,8 @@ fn execute_batch_append(
                     });
                 }
                 ring_buffer::LogEntry::Batch {
+                    namespace,
+                    ns_ram,
                     records,
                     response_tx,
                 } => {
@@ -4332,10 +4635,14 @@ fn execute_batch_append(
                     // new key does not fit, reject all of it atomically.
                     let mut projected =
                         index_ram_bytes.load(Ordering::SeqCst) + projected_new_bytes;
+                    let ns_key = Arc::as_ptr(ns_ram) as usize;
+                    let mut ns_projected = ns_ram.load(Ordering::SeqCst)
+                        + projected_ns_bytes.get(&ns_key).copied().unwrap_or(0);
+                    let ns_quota_val = ns_quota.load(Ordering::SeqCst);
                     let mut local_new: HashSet<IndexKey> = HashSet::new();
-                    let mut offending: Option<(String, u64)> = None;
+                    let mut offending: Option<(String, u64, bool)> = None;
                     for (stream_name, key, _) in records.iter() {
-                        let index_key = IndexKey::new(&[], stream_name, key.as_bytes())?;
+                        let index_key = IndexKey::new(namespace, stream_name, key.as_bytes())?;
                         if skipmap.contains_key(&index_key)
                             || batch_new_keys.contains(&index_key)
                             || local_new.contains(&index_key)
@@ -4343,23 +4650,34 @@ fn execute_batch_append(
                             continue;
                         }
                         let size = primary_charge(&index_key) + TIMESTAMP_INDEX_NODE_BYTES;
+                        if ns_quota_val != 0 && ns_projected + size > ns_quota_val {
+                            offending = Some((index_key.label(), ns_projected + size, true));
+                            break;
+                        }
                         if projected + size > max_index_ram_bytes {
-                            offending = Some((index_key.label(), projected + size));
+                            offending = Some((index_key.label(), projected + size, false));
                             break;
                         }
                         projected += size;
+                        ns_projected += size;
                         local_new.insert(index_key);
                     }
-                    if let Some((key, current_bytes)) = offending {
+                    if let Some((key, current_bytes, ns_over)) = offending {
                         let _ = response_tx.send(Err(ring_buffer::AckError::IndexRam {
-                            max_bytes: max_index_ram_bytes,
+                            max_bytes: if ns_over {
+                                ns_quota_val
+                            } else {
+                                max_index_ram_bytes
+                            },
                             current_bytes,
                             key: Some(key),
+                            namespace: ns_over.then(|| namespace_label(namespace)),
                         }));
                         continue 'entries;
                     }
                     projected_new_bytes =
                         projected.saturating_sub(index_ram_bytes.load(Ordering::SeqCst));
+                    projected_ns_bytes.insert(ns_key, ns_projected);
                     batch_new_keys.extend(local_new);
 
                     let mut count = 0;
@@ -4375,7 +4693,7 @@ fn execute_batch_append(
                         if payload_v2 {
                             flags |= FLAG_PAYLOAD_V2;
                             serialize_payload_v2_into(
-                                &[],
+                                namespace,
                                 stream_name,
                                 key.as_str(),
                                 value,
@@ -4406,12 +4724,18 @@ fn execute_batch_append(
                             timestamp,
                             type_tag,
                             flags: 0x01,
-                            namespace: Vec::new(),
+                            namespace: namespace.clone(),
                             stream_name: stream_name.clone(),
                             key: key.clone(),
                             value: value.clone(),
                         };
-                        batch_records_to_add.push((record, frame_len, false, false));
+                        batch_records_to_add.push((
+                            record,
+                            frame_len,
+                            false,
+                            false,
+                            ns_ram.clone(),
+                        ));
                         count += 1;
                     }
                     pending_completes.push(PendingComplete::Batch {
@@ -4548,23 +4872,31 @@ fn execute_batch_append(
 
     let mut offset_acc = current_offset;
     let mut records_iter = batch_records_to_add.into_iter();
-    // One derived-index adapter for the whole completion pass.
-    let derived = TimestampIndexAdapter::new(timestamp_indexes.clone(), index_ram_bytes.clone());
 
     for comp in pending_completes {
         match comp {
             PendingComplete::Single { response_tx } => {
-                if let Some((record, frame_len, is_tombstone, _)) = records_iter.next() {
-                    let index_key = IndexKey::new(&[], &record.stream_name, record.key.as_bytes())?;
-
+                if let Some((record, frame_len, is_tombstone, _, ns_ram)) = records_iter.next() {
+                    let index_key = IndexKey::new(
+                        &record.namespace,
+                        &record.stream_name,
+                        record.key.as_bytes(),
+                    )?;
+                    let stream_prefix = index_key.stream_prefix_of();
+                    let derived = TimestampIndexAdapter::new(
+                        timestamp_indexes.clone(),
+                        index_ram_bytes.clone(),
+                        Some(ns_ram.clone()),
+                    );
                     let node_overhead = primary_charge(&index_key);
                     let previous = skipmap.get(&index_key).map(|e| *e.value());
                     if is_tombstone {
                         if skipmap.remove(&index_key).is_some() {
                             index_ram_bytes.fetch_sub(node_overhead, Ordering::SeqCst);
+                            ns_ram.fetch_sub(node_overhead, Ordering::SeqCst);
                         }
                         if let Some(prev) = previous {
-                            derived.on_tombstone(&index_key, &record.stream_name, prev);
+                            derived.on_tombstone(&index_key, &stream_prefix, prev);
                         }
                     } else {
                         let pointer = LogPointer {
@@ -4576,24 +4908,31 @@ fn execute_batch_append(
                         skipmap.insert(index_key.clone(), pointer);
                         if previous.is_none() {
                             index_ram_bytes.fetch_add(node_overhead, Ordering::SeqCst);
+                            ns_ram.fetch_add(node_overhead, Ordering::SeqCst);
                         }
-                        derived.on_append(&index_key, &record.stream_name, previous, pointer);
+                        derived.on_append(&index_key, &stream_prefix, previous, pointer);
                     }
 
                     let _ = broadcast_tx.send(record.clone());
                     let _ = response_tx.send(Ok(record));
-
                     offset_acc += frame_len;
                 }
             }
             PendingComplete::Replace { response_tx } => {
-                if let Some((record, frame_len, _, _)) = records_iter.next() {
-                    let index_key = IndexKey::new(&[], &record.stream_name, record.key.as_bytes())?;
+                if let Some((record, frame_len, _, _, ns_ram)) = records_iter.next() {
+                    let index_key = IndexKey::new(
+                        &record.namespace,
+                        &record.stream_name,
+                        record.key.as_bytes(),
+                    )?;
+                    let stream_prefix = index_key.stream_prefix_of();
+                    let derived = TimestampIndexAdapter::new(
+                        timestamp_indexes.clone(),
+                        index_ram_bytes.clone(),
+                        Some(ns_ram.clone()),
+                    );
                     let node_overhead = primary_charge(&index_key);
 
-                    // Supersede in place: `on_append` drops the old timestamp
-                    // entry before inserting the replacement's. This is a single
-                    // frame, so a torn tail keeps the old value live.
                     let previous = skipmap.get(&index_key).map(|e| *e.value());
                     let pointer = LogPointer {
                         segment_id,
@@ -4604,8 +4943,9 @@ fn execute_batch_append(
                     skipmap.insert(index_key.clone(), pointer);
                     if previous.is_none() {
                         index_ram_bytes.fetch_add(node_overhead, Ordering::SeqCst);
+                        ns_ram.fetch_add(node_overhead, Ordering::SeqCst);
                     }
-                    derived.on_append(&index_key, &record.stream_name, previous, pointer);
+                    derived.on_append(&index_key, &stream_prefix, previous, pointer);
 
                     let _ = broadcast_tx.send(record.clone());
                     let _ = response_tx.send(Ok(record));
@@ -4615,18 +4955,28 @@ fn execute_batch_append(
             PendingComplete::Batch { response_tx, count } => {
                 let mut added_records = Vec::with_capacity(count);
                 for _ in 0..count {
-                    if let Some((record, frame_len, is_tombstone, _)) = records_iter.next() {
-                        let index_key =
-                            IndexKey::new(&[], &record.stream_name, record.key.as_bytes())?;
-
+                    if let Some((record, frame_len, is_tombstone, _, ns_ram)) = records_iter.next()
+                    {
+                        let index_key = IndexKey::new(
+                            &record.namespace,
+                            &record.stream_name,
+                            record.key.as_bytes(),
+                        )?;
+                        let stream_prefix = index_key.stream_prefix_of();
+                        let derived = TimestampIndexAdapter::new(
+                            timestamp_indexes.clone(),
+                            index_ram_bytes.clone(),
+                            Some(ns_ram.clone()),
+                        );
                         let node_overhead = primary_charge(&index_key);
                         let previous = skipmap.get(&index_key).map(|e| *e.value());
                         if is_tombstone {
                             if skipmap.remove(&index_key).is_some() {
                                 index_ram_bytes.fetch_sub(node_overhead, Ordering::SeqCst);
+                                ns_ram.fetch_sub(node_overhead, Ordering::SeqCst);
                             }
                             if let Some(prev) = previous {
-                                derived.on_tombstone(&index_key, &record.stream_name, prev);
+                                derived.on_tombstone(&index_key, &stream_prefix, prev);
                             }
                         } else {
                             let pointer = LogPointer {
@@ -4638,13 +4988,13 @@ fn execute_batch_append(
                             skipmap.insert(index_key.clone(), pointer);
                             if previous.is_none() {
                                 index_ram_bytes.fetch_add(node_overhead, Ordering::SeqCst);
+                                ns_ram.fetch_add(node_overhead, Ordering::SeqCst);
                             }
-                            derived.on_append(&index_key, &record.stream_name, previous, pointer);
+                            derived.on_append(&index_key, &stream_prefix, previous, pointer);
                         }
 
                         let _ = broadcast_tx.send(record.clone());
                         added_records.push(record);
-
                         offset_acc += frame_len;
                     }
                 }
@@ -4924,6 +5274,7 @@ impl StorageEngine {
     /// limit (the global `max_index_ram_bytes` budget still applies).
     pub fn set_namespace_index_ram_bytes(&mut self, val: Option<u64>) {
         self.namespace_index_ram_bytes = val;
+        self.ns_quota.store(val.unwrap_or(0), Ordering::SeqCst);
     }
     pub fn set_max_index_ram_bytes(&mut self, val: u64) {
         self.max_index_ram_bytes = val;
@@ -5009,17 +5360,24 @@ impl StorageEngine {
                 .filter(|entry| entry.value().segment_id == segment_id)
                 .map(|entry| entry.key().clone())
                 .collect();
-            let derived = self.timestamp_adapter();
             for key in keys {
                 let Some(pointer) = self.skipmap.get(&key).map(|entry| *entry.value()) else {
                     continue;
                 };
-                if let Ok(record) = self.read_record(pointer) {
-                    derived.on_retention_remove(&key, &record.stream_name, pointer);
+                let stream_prefix = key.stream_prefix_of();
+                if self.read_record(pointer).is_ok() {
+                    self.timestamp_adapter(&stream_prefix).on_retention_remove(
+                        &key,
+                        &stream_prefix,
+                        pointer,
+                    );
                 }
                 if self.skipmap.remove(&key).is_some() {
-                    self.index_ram_bytes
-                        .fetch_sub(primary_charge(&key), Ordering::SeqCst);
+                    let charge = primary_charge(&key);
+                    self.index_ram_bytes.fetch_sub(charge, Ordering::SeqCst);
+                    let ns = key.decode_stream().map(|(ns, _)| ns).unwrap_or_default();
+                    self.namespace_counter(&ns)
+                        .fetch_sub(charge, Ordering::SeqCst);
                     report.deleted_keys += 1;
                 }
             }
@@ -5124,6 +5482,79 @@ fn segment_is_fully_expired(
     Ok(saw_live_frame || offset == 0)
 }
 
+/// A namespace-scoped view over a [`StorageEngine`].
+///
+/// Created by [`StorageEngine::namespace`]. It holds the namespace path and that
+/// namespace's exact index-RAM counter, so the hot write path is a single atomic
+/// add with no map lookup.
+pub struct NamespaceHandle<'a> {
+    engine: &'a StorageEngine,
+    namespace: Vec<String>,
+    ram: Arc<AtomicU64>,
+}
+
+impl NamespaceHandle<'_> {
+    /// The namespace path this handle operates on.
+    pub fn namespace(&self) -> &[String] {
+        &self.namespace
+    }
+
+    /// Exact index-RAM bytes currently charged to this namespace.
+    pub fn index_ram_bytes(&self) -> u64 {
+        self.ram.load(Ordering::SeqCst)
+    }
+
+    /// Insert a record (fails if the key already exists in this namespace).
+    pub fn insert(
+        &self,
+        stream_name: &str,
+        key: &str,
+        value: DataValue,
+    ) -> crate::error::Result<Record> {
+        self.engine
+            .insert_ns(&self.namespace, stream_name, key, value)
+    }
+
+    /// Insert or replace a record (last-writer-wins).
+    pub fn upsert(
+        &self,
+        stream_name: &str,
+        key: &str,
+        value: DataValue,
+    ) -> crate::error::Result<Record> {
+        self.engine
+            .replace_ns(&self.namespace, stream_name, key, value)
+    }
+
+    /// Delete a record (writes a tombstone).
+    pub fn delete(&self, stream_name: &str, key: &str) -> crate::error::Result<Record> {
+        self.engine
+            .append_ns(&self.namespace, stream_name, key, DataValue::Null, true)
+    }
+
+    /// Point lookup.
+    pub fn get(&self, stream_name: &str, key: &str) -> crate::error::Result<Option<Record>> {
+        self.engine.get_ns(&self.namespace, stream_name, key)
+    }
+
+    /// Live scan of a stream in this namespace.
+    pub fn scan(&self, stream_name: &str, max_records: usize) -> crate::error::Result<Vec<Record>> {
+        self.engine
+            .scan_live_stream_ns(&self.namespace, stream_name, max_records)
+    }
+
+    /// Live keys of a stream in this namespace.
+    pub fn list_keys(&self, stream_name: &str) -> Vec<String> {
+        self.engine.list_keys_ns(&self.namespace, stream_name)
+    }
+
+    /// True when the key is live in this namespace.
+    pub fn contains_key(&self, stream_name: &str, key: &str) -> bool {
+        self.engine
+            .contains_key_ns(&self.namespace, stream_name, key)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod ack_tests {
@@ -5141,6 +5572,8 @@ mod ack_tests {
 
         let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
         let mut batch = vec![ring_buffer::LogEntry::Single {
+            namespace: Vec::new(),
+            ns_ram: Arc::new(AtomicU64::new(0)),
             stream_name: "s".to_string(),
             key: crate::storage::key::StreamKey::from_str("k").unwrap(),
             value: DataValue::String("v".to_string()),
@@ -5185,6 +5618,7 @@ mod ack_tests {
             &timestamp_indexes,
             2,
             &active_v2,
+            &Arc::new(AtomicU64::new(0)),
         )
         .unwrap();
 

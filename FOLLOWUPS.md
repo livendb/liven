@@ -92,11 +92,14 @@ envelope) instead of overloading `flags`, so the frame flag space and the
 record's logical state cannot be confused. This is a public-struct change and
 should ride a minor release with the other wire-visible `Record` changes.
 
-## Phase 0, step 2d-2 — namespace plumbing (NOT started)
+## Phase 0, step 2d-2 — namespace plumbing (DONE in 0.2.0)
 
-Step 4 is merged (`DerivedIndex` + `IndexKey`-keyed maps). 2d-2 is the next
-increment and should be its own focused, green-merged change; it is
-recovery/compaction-sensitive. Plan:
+The plan below was implemented and merged to `main`. `StorageEngine::namespace`
+and `Liven::namespace` return scoped handles; the write path, flusher, recovery,
+compaction, `streams_set` and the timestamp indexes are namespace-aware; and
+per-namespace index-RAM accounting is exact and lock-free with an optional hard
+quota (`NamespaceIndexRamLimitExceeded`) and a one-time high-water warning.
+Kept for historical context.
 
 1. **Write path** — add `namespace: Vec<String>` to every
    `storage::ring_buffer::LogEntry` variant (`Single`, `Replace`, `Batch`,

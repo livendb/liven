@@ -27,6 +27,25 @@ directories keep opening; new segments use the versioned v2 format.
   payload-v2 frames and will be exposed with a wire protocol-version bump.
 - `StorageEngine::new_with_tuning*` are deprecated in favour of
   `StorageOptions`; they still work for one release.
+- **Namespaces.** `StorageEngine::namespace(&[&str])` and `Liven::namespace(&[&str])`
+  return a scoped handle (insert/upsert/delete/get/scan/list_keys). The same
+  stream/key in different namespaces never collide. Supporting changes:
+  `StorageEngine::streams_set` is now keyed by `IndexKey` (was `String`),
+  `StorageEngine::timestamp_indexes` is keyed by the namespace+stream prefix
+  `IndexKey` (was `String` stream name), and `ring_buffer::LogEntry` write
+  variants gained `namespace`/`ns_ram` fields. Code that matched or constructed
+  those types directly must update.
+- New error `LivenError::NamespaceIndexRamLimitExceeded { namespace, .. }` when a
+  tenant exceeds `max_namespace_index_ram_mb`. Wire code:
+  `namespace_index_ram_limit_exceeded`.
+
+### Added
+
+- Namespaces: per-tenant isolation across write, upsert, delete, compaction,
+  crash recovery and retention. Per-namespace timestamp indexes.
+- Exact, lock-free per-namespace index-RAM accounting; the handle holds an
+  `Arc<AtomicU64>` counter. Optional `max_namespace_index_ram_mb` quota (hard
+  reject naming the namespace) with a one-time high-water warning at ~90%.
 
 ## [0.1.4] — unreleased
 

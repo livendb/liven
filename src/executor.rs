@@ -1659,12 +1659,9 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             if !keys.is_empty() {
                 let _ = engine.append_tombstone_batch(stream_name, &keys)?;
             }
-            // Remove the stream from streams_set so it no longer appears in listings
-            // and no longer counts against max_concurrent_streams.
-            {
-                let mut streams_guard = engine.streams_set.lock().unwrap();
-                streams_guard.remove(stream_name);
-            }
+            // Remove the stream from the registry so it no longer appears in
+            // listings and no longer counts against the per-namespace cap.
+            engine.remove_stream(stream_name);
             let timestamp = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap()
