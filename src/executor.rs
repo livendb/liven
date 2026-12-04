@@ -1021,6 +1021,7 @@ pub fn execute_explain(engine: &StorageEngine, query: &Query) -> Vec<Record> {
         timestamp,
         type_tag: 5,
         flags: 0,
+        namespace: Vec::new(),
         stream_name: "explain".to_string(),
         key: StreamKey::from_str_truncated("plan"),
         value: DataValue::String(plan_json.to_string()),
@@ -1565,6 +1566,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                 timestamp,
                 type_tag: 5,
                 flags: 1,
+                namespace: Vec::new(),
                 stream_name: stream_name.clone(),
                 key: crate::storage::key::StreamKey::from_str_truncated("status"),
                 value: DataValue::String(format!(
@@ -1603,6 +1605,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                 timestamp,
                 type_tag: 5,
                 flags: 1,
+                namespace: Vec::new(),
                 stream_name: stream_name.clone(),
                 key: crate::storage::key::StreamKey::from_str_truncated("status"),
                 value: DataValue::String(format!(
@@ -1633,6 +1636,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                 timestamp,
                 type_tag: 5,
                 flags: 1,
+                namespace: Vec::new(),
                 stream_name: stream_name.clone(),
                 key: crate::storage::key::StreamKey::from_str_truncated("status"),
                 value: DataValue::String(format!(
@@ -1669,6 +1673,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                 timestamp,
                 type_tag: 5,
                 flags: 1,
+                namespace: Vec::new(),
                 stream_name: stream_name.clone(),
                 key: crate::storage::key::StreamKey::from_str_truncated("status"),
                 value: DataValue::String(format!(
@@ -1728,6 +1733,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                 timestamp,
                 type_tag: 5,
                 flags: 1,
+                namespace: Vec::new(),
                 stream_name,
                 key: crate::storage::key::StreamKey::from_str_truncated("status"),
                 value: DataValue::String(format!(
@@ -1794,6 +1800,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                 timestamp,
                 type_tag: 5,
                 flags: 1,
+                namespace: Vec::new(),
                 stream_name,
                 key: crate::storage::key::StreamKey::from_str_truncated("status"),
                 value: DataValue::String(format!(
@@ -1815,6 +1822,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                     timestamp,
                     type_tag: 5,
                     flags: 0,
+                    namespace: Vec::new(),
                     stream_name: "streams".to_string(),
                     key: crate::storage::key::StreamKey::from_str_truncated(&stream),
                     value: DataValue::String(stream),
@@ -1850,6 +1858,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                 timestamp,
                 type_tag: 5,
                 flags: 0,
+                namespace: Vec::new(),
                 stream_name: "status".to_string(),
                 key: crate::storage::key::StreamKey::from_str_truncated("metrics"),
                 value: DataValue::String(value_str),
@@ -2060,6 +2069,7 @@ pub fn try_apply_pipeline_stages_to_vec(
                     timestamp,
                     type_tag: 3, // UInt
                     flags: 0x01,
+                    namespace: Vec::new(),
                     stream_name,
                     key: crate::storage::key::StreamKey::from_str_truncated("count"),
                     value: DataValue::UInt(count),
@@ -2218,6 +2228,7 @@ pub fn try_apply_pipeline_stages_to_vec(
                         timestamp,
                         type_tag: 5, // String
                         flags: 0x01,
+                        namespace: Vec::new(),
                         stream_name: stream_name.clone(),
                         key: crate::storage::key::StreamKey::from_str_truncated(&group_key),
                         value: DataValue::String(serde_json::Value::Object(obj).to_string()),
@@ -2332,6 +2343,7 @@ pub fn try_apply_pipeline_stages_to_vec(
                         timestamp: win_start,
                         type_tag: val.type_tag(),
                         flags: 0x01,
+                        namespace: Vec::new(),
                         stream_name,
                         key: crate::storage::key::StreamKey::from_str_truncated(&format!(
                             "window_{}",

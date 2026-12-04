@@ -540,6 +540,14 @@ pub struct Record {
     pub timestamp: i64,
     pub type_tag: u8,
     pub flags: u8,
+    /// Namespace path (`org → user → agent → session`).
+    ///
+    /// Deliberately **not** serialized on any wire surface yet: the native
+    /// MessagePack encoding is a positional array, so adding a field would
+    /// shift every following element and break existing clients. The field is
+    /// populated from payload v2 and exposed when the wire protocol is bumped.
+    #[serde(skip)]
+    pub namespace: Vec<String>,
     pub stream_name: String,
     pub key: crate::storage::key::StreamKey,
     pub value: DataValue,

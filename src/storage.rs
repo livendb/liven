@@ -14,6 +14,25 @@ use tracing::{error, info, warn};
 
 use self::key::IndexKey;
 
+/// Frame flag: the record is live (not a tombstone).
+pub const FLAG_ACTIVE: u8 = 0x01;
+/// Frame flag: the frame is a tombstone.
+pub const FLAG_TOMBSTONE: u8 = 0x02;
+/// In-memory only: `PipelineStage::Trash` marker. Never written to disk.
+pub const FLAG_TRASH_MARKER: u8 = 0x04;
+/// Frame flag: payload is AEAD-encrypted (reserved for Phase 1; not written).
+pub const FLAG_ENCRYPTED_PAYLOAD: u8 = 0x08;
+/// Frame flag: payload uses the v2 layout (namespace after stream/key).
+/// Bit 0x04 is intentionally skipped: the executor uses it as a transient
+/// `Trash` marker and this bit must never appear on disk.
+pub const FLAG_PAYLOAD_V2: u8 = 0x10;
+
+/// Bits that describe a record's logical state and are surfaced to clients.
+/// Storage-internal bits (payload layout, future encryption) must never leak
+/// into `Record.flags`: clients compare `flags` directly, so the wire value
+/// stays `0x01` (active) or `0x02` (tombstone) exactly as before.
+const LOGICAL_FLAGS_MASK: u8 = FLAG_ACTIVE | FLAG_TOMBSTONE;
+
 /// Controls how `recover()` handles corrupted or truncated segment files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryMode {
@@ -373,6 +392,10 @@ pub struct StorageEngine {
     /// On-disk format for newly created segments (1 headerless, 2 versioned).
     /// Existing files are detected independently and both are always readable.
     pub format_version: u8,
+    /// True when the active segment uses the v2 payload layout. Payload v2 is
+    /// only written into v2-format segments so a v1 directory stays readable by
+    /// 0.1.x binaries until it rolls over.
+    active_segment_v2: Arc<AtomicBool>,
     /// Timeout in seconds for advisory file locks during recovery.
     /// Default: 5. Set to 0 to disable (block indefinitely).
     pub lock_timeout_secs: u64,
@@ -438,14 +461,16 @@ fn decode_frame_payload(
         return Err(LivenError::CrcMismatch { segment_id, offset });
     }
 
-    let (stream_name, key, value) = deserialize_payload_borrowed(payload, type_tag)?;
+    let (namespace, stream_name, key, value) =
+        deserialize_payload_borrowed(payload, type_tag, flags & FLAG_PAYLOAD_V2 != 0)?;
     let stream_key = crate::storage::key::StreamKey::from_str(key)?;
 
     Ok(Record {
         sequence_id: seq_id,
         timestamp,
         type_tag,
-        flags,
+        flags: flags & LOGICAL_FLAGS_MASK,
+        namespace,
         stream_name: stream_name.to_string(),
         key: stream_key,
         value,
@@ -759,6 +784,7 @@ impl StorageEngine {
             commit_max_batch_size,
             recovery_mode,
             format_version,
+            active_segment_v2: Arc::new(AtomicBool::new(false)),
             lock_timeout_secs: 5,
             recovery_report: None,
             max_normal_segment_id: 0,
@@ -821,6 +847,7 @@ impl StorageEngine {
         let flusher_drain_window_us = engine.commit_drain_window_us;
         let flusher_max_batch = engine.commit_max_batch_size;
         let flusher_format = engine.format_version;
+        let flusher_active_v2 = engine.active_segment_v2.clone();
 
         let flusher_handle = std::thread::spawn(move || {
             run_flusher_loop(
@@ -849,6 +876,7 @@ impl StorageEngine {
                 flusher_drain_window_us,
                 flusher_max_batch,
                 flusher_format,
+                flusher_active_v2,
             );
         });
 
@@ -978,6 +1006,7 @@ impl StorageEngine {
             commit_max_batch_size: 2048,
             recovery_mode: mode,
             format_version: 2,
+            active_segment_v2: Arc::new(AtomicBool::new(false)),
             lock_timeout_secs: 5,
             recovery_report: None,
             max_normal_segment_id: 0,
@@ -1215,8 +1244,12 @@ impl StorageEngine {
                 }
 
                 // Decode payload to extract stream name and key
-                match deserialize_payload_borrowed(&payload_buf, type_tag) {
-                    Ok((stream_name, key, _value)) => {
+                match deserialize_payload_borrowed(
+                    &payload_buf,
+                    type_tag,
+                    flags & FLAG_PAYLOAD_V2 != 0,
+                ) {
+                    Ok((_namespace, stream_name, key, _value)) => {
                         let compound_key = format!("{}:{}", stream_name, key);
                         let index_key = IndexKey::new(&[], stream_name, key.as_bytes())?;
                         if seq_id > highest_seq {
@@ -1414,6 +1447,12 @@ impl StorageEngine {
             pl_write(&active_path, 0, SEGMENT_HEADER_LEN);
             active_len = SEGMENT_HEADER_LEN;
         }
+
+        // Track the active segment's payload layout. A v1 active file keeps
+        // receiving v1 payloads until it rolls over into a v2 segment.
+        let (active_format, _) = detect_segment_format(&file, active_id)?;
+        self.active_segment_v2
+            .store(active_format == SegmentFormat::V2, Ordering::SeqCst);
 
         let mut active_file_guard = self.active_file.lock().unwrap();
         let mut active_size_guard = self.active_size.lock().unwrap();
@@ -2705,8 +2744,12 @@ impl StorageEngine {
 
                     let actual_crc = crc32fast::hash(target_slice);
                     if actual_crc == crc32
-                        && let Ok((stream_name, key, value)) =
-                            deserialize_payload_borrowed(target_slice, type_tag)
+                        && let Ok((namespace, stream_name, key, value)) =
+                            deserialize_payload_borrowed(
+                                target_slice,
+                                type_tag,
+                                flags & FLAG_PAYLOAD_V2 != 0,
+                            )
                         && let Ok(stream_key) = crate::storage::key::StreamKey::from_str(key)
                     {
                         // For stream names longer than the peek window, decide now.
@@ -2719,7 +2762,8 @@ impl StorageEngine {
                             sequence_id: seq_id,
                             timestamp,
                             type_tag,
-                            flags,
+                            flags: flags & LOGICAL_FLAGS_MASK,
+                            namespace,
                             stream_name: stream_name.to_string(),
                             key: stream_key,
                             value,
@@ -2873,12 +2917,30 @@ impl StorageEngine {
 
             SERIALIZATION_BUFFER.with(|buf_cell| {
                 let mut local_buf = buf_cell.borrow_mut();
-                serialize_payload_into(
-                    &record.stream_name,
-                    record.key.as_str(),
-                    &record.value,
-                    &mut local_buf,
-                );
+                let mut frame_flags = record.flags;
+                if self.format_version == 2 {
+                    serialize_payload_v2_into(
+                        &record.namespace,
+                        &record.stream_name,
+                        record.key.as_str(),
+                        &record.value,
+                        &mut local_buf,
+                    );
+                    frame_flags |= FLAG_PAYLOAD_V2;
+                } else {
+                    if !record.namespace.is_empty() {
+                        return Err(LivenError::Internal(
+                            "cannot compact a namespaced record into a v1 segment".to_string(),
+                        ));
+                    }
+                    serialize_payload_into(
+                        &record.stream_name,
+                        record.key.as_str(),
+                        &record.value,
+                        &mut local_buf,
+                    );
+                    frame_flags &= !FLAG_PAYLOAD_V2;
+                }
                 let payload_len = local_buf.len() as u32;
                 let crc32 = crc32fast::hash(&local_buf);
 
@@ -2886,7 +2948,7 @@ impl StorageEngine {
                 frame_buf.extend_from_slice(&record.sequence_id.to_be_bytes());
                 frame_buf.extend_from_slice(&record.timestamp.to_be_bytes());
                 frame_buf.push(record.type_tag);
-                frame_buf.push(record.flags);
+                frame_buf.push(frame_flags);
                 frame_buf.extend_from_slice(&payload_len.to_be_bytes());
                 frame_buf.extend_from_slice(&crc32.to_be_bytes());
                 frame_buf.extend_from_slice(&local_buf);
@@ -3173,10 +3235,17 @@ fn is_plausible_timestamp(ts: i64, now_ms: i64) -> bool {
 fn header_shape_plausible(header: &[u8; 26], now_ms: i64) -> Option<(u64, i64, u8, u8, u64, u32)> {
     let (seq_id, timestamp, type_tag, flags, payload_len, crc32) = decode_frame_header(header);
     let payload_len = payload_len as u64;
+    // Flags that may legitimately appear on disk. 0x04 (FLAG_TRASH_MARKER) is
+    // an executor-only in-memory bit and is deliberately excluded so a resync
+    // never mistakes garbage for a frame.
+    const WRITTEN_FLAGS: u8 =
+        FLAG_ACTIVE | FLAG_TOMBSTONE | FLAG_ENCRYPTED_PAYLOAD | FLAG_PAYLOAD_V2;
+    let has_state = flags & (FLAG_ACTIVE | FLAG_TOMBSTONE);
     if seq_id == 0
         || !is_plausible_timestamp(timestamp, now_ms)
         || type_tag > 9
-        || (flags != 0x01 && flags != 0x02)
+        || flags & !WRITTEN_FLAGS != 0
+        || has_state != FLAG_ACTIVE && has_state != FLAG_TOMBSTONE
         || !(4..=MAX_SALVAGE_PAYLOAD).contains(&payload_len)
     {
         return None;
@@ -3718,6 +3787,7 @@ fn run_flusher_loop(
     drain_window_us: u64,
     max_batch: usize,
     format_version: u8,
+    active_segment_v2: Arc<AtomicBool>,
 ) {
     // Solo-caller fast path: if the channel is empty after a short check,
     // flush immediately instead of waiting out the full drain window.
@@ -3792,6 +3862,7 @@ fn run_flusher_loop(
             &flush_fsyncs,
             &timestamp_indexes,
             format_version,
+            &active_segment_v2,
         ) {
             // Notify all waiting entries of the failure
             for entry in batch.drain(..) {
@@ -3847,11 +3918,63 @@ fn execute_batch_append(
     flush_fsyncs: &Arc<AtomicU64>,
     timestamp_indexes: &Arc<Mutex<HashMap<String, Arc<timestamp_index::TimestampIndex>>>>,
     format_version: u8,
+    active_segment_v2: &Arc<AtomicBool>,
 ) -> crate::error::Result<()> {
     let mut active_file_guard = active_file.lock().unwrap();
     let mut active_size_guard = active_size.lock().unwrap();
 
     let mut current_seq = current_sequence_id.load(Ordering::SeqCst);
+
+    // A batch must not write v1 payloads into a freshly rolled v2 segment.
+    // If the active segment is still v1 and the configured format is v2, seal
+    // it and roll to a v2 segment before serializing anything.
+    if format_version == 2 && !active_segment_v2.load(Ordering::Relaxed) && !batch.is_empty() {
+        let old_segment_id = active_segment_id.load(Ordering::SeqCst);
+        let old_path = data_dir.join(format!("{:020}.liven", old_segment_id));
+        let old_size = *active_size_guard;
+        if let Some(old_file) = active_file_guard.take() {
+            old_file.sync_all().map_err(|e| {
+                failed.store(true, Ordering::SeqCst);
+                LivenError::Io(e)
+            })?;
+        }
+        pl_sync(&old_path, old_size);
+
+        let new_active_id = segment_id_counter.fetch_add(1, Ordering::SeqCst);
+        if new_active_id >= COMPACTION_ID_BASE {
+            return Err(LivenError::Internal(
+                "normal segment ID space exhausted".to_string(),
+            ));
+        }
+        active_segment_id.store(new_active_id, Ordering::SeqCst);
+        let new_path = data_dir.join(format!("{:020}.liven", new_active_id));
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&new_path)
+            .map_err(|e| {
+                failed.store(true, Ordering::SeqCst);
+                LivenError::Io(e)
+            })?;
+        pl_create(&new_path);
+        let header = SegmentHeaderV2::new(new_active_id).encode();
+        let mut writer = &file;
+        writer.write_all(&header).map_err(|e| {
+            failed.store(true, Ordering::SeqCst);
+            LivenError::Io(e)
+        })?;
+        pl_write(&new_path, 0, SEGMENT_HEADER_LEN);
+        sync_data_dir(data_dir).map_err(|e| {
+            failed.store(true, Ordering::SeqCst);
+            LivenError::Io(e)
+        })?;
+
+        *active_file_guard = Some(file);
+        *active_size_guard = SEGMENT_HEADER_LEN;
+        active_segment_v2.store(true, Ordering::SeqCst);
+    }
+    let payload_v2 = active_segment_v2.load(Ordering::Relaxed);
 
     enum PendingComplete {
         Single {
@@ -3937,10 +4060,24 @@ fn execute_batch_append(
                         .map_err(|e| LivenError::Internal(e.to_string()))?
                         .as_millis() as i64;
 
-                    let flags = if *is_tombstone { 0x02 } else { 0x01 };
                     let type_tag = value.type_tag();
-
-                    serialize_payload_into(stream_name, key.as_str(), value, &mut local_buf);
+                    let mut flags = if *is_tombstone {
+                        FLAG_TOMBSTONE
+                    } else {
+                        FLAG_ACTIVE
+                    };
+                    if payload_v2 {
+                        flags |= FLAG_PAYLOAD_V2;
+                        serialize_payload_v2_into(
+                            &[],
+                            stream_name,
+                            key.as_str(),
+                            value,
+                            &mut local_buf,
+                        );
+                    } else {
+                        serialize_payload_into(stream_name, key.as_str(), value, &mut local_buf);
+                    }
                     let payload_len = local_buf.len() as u32;
                     let crc32 = crc32fast::hash(&local_buf);
 
@@ -3961,7 +4098,8 @@ fn execute_batch_append(
                         sequence_id: seq_id,
                         timestamp,
                         type_tag,
-                        flags,
+                        flags: flags & LOGICAL_FLAGS_MASK,
+                        namespace: Vec::new(),
                         stream_name: stream_name.clone(),
                         key: key.clone(),
                         value: value.clone(),
@@ -4017,7 +4155,19 @@ fn execute_batch_append(
                         .as_millis() as i64;
 
                     let type_tag = value.type_tag();
-                    serialize_payload_into(stream_name, key.as_str(), value, &mut local_buf);
+                    let mut flags = FLAG_ACTIVE;
+                    if payload_v2 {
+                        flags |= FLAG_PAYLOAD_V2;
+                        serialize_payload_v2_into(
+                            &[],
+                            stream_name,
+                            key.as_str(),
+                            value,
+                            &mut local_buf,
+                        );
+                    } else {
+                        serialize_payload_into(stream_name, key.as_str(), value, &mut local_buf);
+                    }
                     let payload_len = local_buf.len() as u32;
                     let crc32 = crc32fast::hash(&local_buf);
 
@@ -4025,7 +4175,7 @@ fn execute_batch_append(
                     frame_buf.extend_from_slice(&seq_id.to_be_bytes());
                     frame_buf.extend_from_slice(&timestamp.to_be_bytes());
                     frame_buf.push(type_tag);
-                    frame_buf.push(0x01);
+                    frame_buf.push(flags);
                     frame_buf.extend_from_slice(&payload_len.to_be_bytes());
                     frame_buf.extend_from_slice(&crc32.to_be_bytes());
                     frame_buf.extend_from_slice(&local_buf);
@@ -4037,6 +4187,7 @@ fn execute_batch_append(
                         timestamp,
                         type_tag,
                         flags: 0x01,
+                        namespace: Vec::new(),
                         stream_name: stream_name.clone(),
                         key: key.clone(),
                         value: value.clone(),
@@ -4061,15 +4212,26 @@ fn execute_batch_append(
                             .map_err(|e| LivenError::Internal(e.to_string()))?
                             .as_millis() as i64;
 
-                        let flags = 0x02; // Tombstone
+                        let mut flags = FLAG_TOMBSTONE;
                         let type_tag = DataValue::Null.type_tag();
 
-                        serialize_payload_into(
-                            stream_name,
-                            key.as_str(),
-                            &DataValue::Null,
-                            &mut local_buf,
-                        );
+                        if payload_v2 {
+                            flags |= FLAG_PAYLOAD_V2;
+                            serialize_payload_v2_into(
+                                &[],
+                                stream_name,
+                                key.as_str(),
+                                &DataValue::Null,
+                                &mut local_buf,
+                            );
+                        } else {
+                            serialize_payload_into(
+                                stream_name,
+                                key.as_str(),
+                                &DataValue::Null,
+                                &mut local_buf,
+                            );
+                        }
                         let payload_len = local_buf.len() as u32;
                         let crc32 = crc32fast::hash(&local_buf);
 
@@ -4090,7 +4252,8 @@ fn execute_batch_append(
                             sequence_id: seq_id,
                             timestamp,
                             type_tag,
-                            flags,
+                            flags: flags & LOGICAL_FLAGS_MASK,
+                            namespace: Vec::new(),
                             stream_name: stream_name.clone(),
                             key: key.clone(),
                             value: DataValue::Null,
@@ -4151,14 +4314,31 @@ fn execute_batch_append(
                             .map_err(|e| LivenError::Internal(e.to_string()))?
                             .as_millis() as i64;
                         let type_tag = value.type_tag();
-                        serialize_payload_into(stream_name, key.as_str(), value, &mut local_buf);
+                        let mut flags = FLAG_ACTIVE;
+                        if payload_v2 {
+                            flags |= FLAG_PAYLOAD_V2;
+                            serialize_payload_v2_into(
+                                &[],
+                                stream_name,
+                                key.as_str(),
+                                value,
+                                &mut local_buf,
+                            );
+                        } else {
+                            serialize_payload_into(
+                                stream_name,
+                                key.as_str(),
+                                value,
+                                &mut local_buf,
+                            );
+                        }
                         let payload_len = local_buf.len() as u32;
                         let crc32 = crc32fast::hash(&local_buf);
                         let start_idx = frame_buf.len() as u64;
                         frame_buf.extend_from_slice(&seq_id.to_be_bytes());
                         frame_buf.extend_from_slice(&timestamp.to_be_bytes());
                         frame_buf.push(type_tag);
-                        frame_buf.push(0x01);
+                        frame_buf.push(flags);
                         frame_buf.extend_from_slice(&payload_len.to_be_bytes());
                         frame_buf.extend_from_slice(&crc32.to_be_bytes());
                         frame_buf.extend_from_slice(&local_buf);
@@ -4169,6 +4349,7 @@ fn execute_batch_append(
                             timestamp,
                             type_tag,
                             flags: 0x01,
+                            namespace: Vec::new(),
                             stream_name: stream_name.clone(),
                             key: key.clone(),
                             value: value.clone(),
@@ -4243,6 +4424,7 @@ fn execute_batch_append(
         test_crash_point("rollover_after_dir_sync");
 
         *active_file_guard = Some(file);
+        active_segment_v2.store(format_version == 2, Ordering::SeqCst);
         *active_size_guard = if format_version == 2 {
             SEGMENT_HEADER_LEN
         } else {
@@ -4465,16 +4647,7 @@ fn execute_batch_append(
     Ok(())
 }
 
-pub fn serialize_payload_into(stream_name: &str, key: &str, value: &DataValue, buf: &mut Vec<u8>) {
-    buf.clear();
-    let stream_bytes = stream_name.as_bytes();
-    let key_bytes = key.as_bytes();
-
-    buf.extend_from_slice(&(stream_bytes.len() as u16).to_be_bytes());
-    buf.extend_from_slice(stream_bytes);
-    buf.extend_from_slice(&(key_bytes.len() as u16).to_be_bytes());
-    buf.extend_from_slice(key_bytes);
-
+fn encode_value_into(value: &DataValue, buf: &mut Vec<u8>) {
     match value {
         DataValue::Vector(vec) => {
             let ptr = vec.as_ptr() as *const u8;
@@ -4494,10 +4667,53 @@ pub fn serialize_payload_into(stream_name: &str, key: &str, value: &DataValue, b
     }
 }
 
+pub fn serialize_payload_into(stream_name: &str, key: &str, value: &DataValue, buf: &mut Vec<u8>) {
+    buf.clear();
+    let stream_bytes = stream_name.as_bytes();
+    let key_bytes = key.as_bytes();
+
+    buf.extend_from_slice(&(stream_bytes.len() as u16).to_be_bytes());
+    buf.extend_from_slice(stream_bytes);
+    buf.extend_from_slice(&(key_bytes.len() as u16).to_be_bytes());
+    buf.extend_from_slice(key_bytes);
+    encode_value_into(value, buf);
+}
+
+/// v2 payload: `u16 stream | stream | u16 key | key | u8 ns_count |
+/// (u16 len | component)* | value`.
+///
+/// The stream/key prefix is deliberately identical to v1 so recovery and
+/// salvage structural scanners keep working unchanged; the namespace is placed
+/// after the key, immediately before the value. `key_len` is `u16`, matching
+/// `stream_len` and the 65535-byte hard key limit.
+pub fn serialize_payload_v2_into(
+    namespace: &[String],
+    stream_name: &str,
+    key: &str,
+    value: &DataValue,
+    buf: &mut Vec<u8>,
+) {
+    buf.clear();
+    let stream_bytes = stream_name.as_bytes();
+    let key_bytes = key.as_bytes();
+
+    buf.extend_from_slice(&(stream_bytes.len() as u16).to_be_bytes());
+    buf.extend_from_slice(stream_bytes);
+    buf.extend_from_slice(&(key_bytes.len() as u16).to_be_bytes());
+    buf.extend_from_slice(key_bytes);
+    buf.push(namespace.len() as u8);
+    for component in namespace {
+        buf.extend_from_slice(&(component.len() as u16).to_be_bytes());
+        buf.extend_from_slice(component.as_bytes());
+    }
+    encode_value_into(value, buf);
+}
+
 fn deserialize_payload_borrowed(
     payload: &[u8],
     type_tag: u8,
-) -> crate::error::Result<(&str, &str, DataValue)> {
+    payload_v2: bool,
+) -> crate::error::Result<(Vec<String>, &str, &str, DataValue)> {
     if payload.len() < 4 {
         return Err(LivenError::PayloadTooShort { kind: "payload" });
     }
@@ -4520,7 +4736,43 @@ fn deserialize_payload_borrowed(
     let key = std::str::from_utf8(&payload[key_offset..key_offset + key_len])
         .map_err(|e| LivenError::Serialization(e.to_string()))?;
 
-    let val_offset = key_offset + key_len;
+    let mut val_offset = key_offset + key_len;
+    let namespace = if payload_v2 {
+        let count = *payload.get(val_offset).ok_or(LivenError::PayloadTooShort {
+            kind: "namespace count",
+        })? as usize;
+        if count > self::key::MAX_NAMESPACE_DEPTH {
+            return Err(LivenError::Serialization(format!(
+                "namespace depth {count} exceeds the maximum"
+            )));
+        }
+        val_offset += 1;
+        let mut namespace = Vec::with_capacity(count);
+        for _ in 0..count {
+            if payload.len() < val_offset + 2 {
+                return Err(LivenError::PayloadTooShort {
+                    kind: "namespace component length",
+                });
+            }
+            let len = u16::from_be_bytes([payload[val_offset], payload[val_offset + 1]]) as usize;
+            val_offset += 2;
+            if payload.len() < val_offset + len {
+                return Err(LivenError::PayloadTooShort {
+                    kind: "namespace component",
+                });
+            }
+            namespace.push(
+                std::str::from_utf8(&payload[val_offset..val_offset + len])
+                    .map_err(|e| LivenError::Serialization(e.to_string()))?
+                    .to_string(),
+            );
+            val_offset += len;
+        }
+        namespace
+    } else {
+        Vec::new()
+    };
+
     let value = if type_tag == 8 {
         let raw_bytes = &payload[val_offset..];
         let ptr = raw_bytes.as_ptr() as *const i8;
@@ -4539,18 +4791,18 @@ fn deserialize_payload_borrowed(
             .map_err(|e| LivenError::Serialization(e.to_string()))?
     };
 
-    Ok((stream_name, key, value))
+    Ok((namespace, stream_name, key, value))
 }
 
 pub fn deserialize_payload(payload: &[u8]) -> crate::error::Result<(String, String, DataValue)> {
     // Try MsgPack first (type_tag 0x02). If that fails, try raw Vector
     // (type_tag 8). This handles fuzz tests where serialize_payload_into may
     // write a Vector as raw bytes but the caller has no header type_tag.
-    if let Ok(result) = deserialize_payload_borrowed(payload, 0x02) {
-        return Ok((result.0.to_string(), result.1.to_string(), result.2));
+    if let Ok(result) = deserialize_payload_borrowed(payload, 0x02, false) {
+        return Ok((result.1.to_string(), result.2.to_string(), result.3));
     }
-    let (_stream_name, _key, value) = deserialize_payload_borrowed(payload, 8)?;
-    Ok((_stream_name.to_string(), _key.to_string(), value))
+    let result = deserialize_payload_borrowed(payload, 8, false)?;
+    Ok((result.1.to_string(), result.2.to_string(), result.3))
 }
 
 pub struct FrameReader<'a> {
@@ -4592,7 +4844,24 @@ impl<'a> FrameReader<'a> {
         let key_len =
             u16::from_be_bytes([payload[key_len_offset], payload[key_len_offset + 1]]) as usize;
 
-        let val_offset = key_len_offset + 2 + key_len;
+        let flags = self.data[17];
+        let mut val_offset = key_len_offset + 2 + key_len;
+        if flags & FLAG_PAYLOAD_V2 != 0 {
+            let count = *payload.get(val_offset)? as usize;
+            if count > self::key::MAX_NAMESPACE_DEPTH {
+                return None;
+            }
+            val_offset += 1;
+            for _ in 0..count {
+                let len =
+                    u16::from_be_bytes([*payload.get(val_offset)?, *payload.get(val_offset + 1)?])
+                        as usize;
+                val_offset += 2 + len;
+                if val_offset > payload.len() {
+                    return None;
+                }
+            }
+        }
         if payload.len() < val_offset {
             return None;
         }
@@ -4861,6 +5130,7 @@ mod ack_tests {
         let high_water = Arc::new(AtomicBool::new(false));
         let fsyncs = Arc::new(AtomicU64::new(0));
         let timestamp_indexes = Arc::new(Mutex::new(HashMap::new()));
+        let active_v2 = Arc::new(AtomicBool::new(false));
 
         execute_batch_append(
             &mut batch,
@@ -4883,6 +5153,7 @@ mod ack_tests {
             &fsyncs,
             &timestamp_indexes,
             2,
+            &active_v2,
         )
         .unwrap();
 

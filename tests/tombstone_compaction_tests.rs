@@ -71,8 +71,11 @@ fn test_tombstone_compaction_lifecycle() {
         1,
         "scan_historical (legacy raw scan) excludes tombstone frames — only the active record appears"
     );
+    // The active-state bits must be `FLAG_ACTIVE`; the payload-v2 bit (0x10) may
+    // also be set because this record was written into a v2-format segment.
     assert_eq!(
-        k1_records[0].flags, 0x01,
+        k1_records[0].flags & 0x03,
+        0x01,
         "Remaining record must have active flag"
     );
 
