@@ -1291,7 +1291,7 @@ async fn handle_socket(
                 _ = stats_interval.tick() => {
                     let metrics = engine_metrics.metrics().unwrap_or((0, 0, 0, 0));
                     let next_seq = engine_metrics.next_sequence_id();
-                    let keys = engine_metrics.skipmap.len();
+                    let keys = engine_metrics.live_key_count();
 
                     let resp = WsResponse::Metrics {
                         ram_usage: metrics.0,

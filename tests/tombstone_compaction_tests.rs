@@ -41,7 +41,7 @@ fn test_tombstone_compaction_lifecycle() {
         .unwrap()
         .expect("Key k1 should exist initially");
     assert_eq!(r_init.value, DataValue::String("v1".to_string()));
-    assert!(engine.skipmap.contains_key(&"test_stream:k1".to_string()));
+    assert!(engine.contains_key("test_stream", "k1"));
 
     // 4. Append a tombstone for "k1" (marking it as deleted)
     engine
@@ -50,7 +50,7 @@ fn test_tombstone_compaction_lifecycle() {
 
     // 5. Verify get("test_stream", "k1") immediately returns None (index-purged)
     assert!(engine.get("test_stream", "k1").unwrap().is_none());
-    assert!(!engine.skipmap.contains_key(&"test_stream:k1".to_string()));
+    assert!(!engine.contains_key("test_stream", "k1"));
 
     // 6. scan_historical is the legacy raw-log scan (kept for history()/fallback),
     // so it still surfaces the pre-delete k1 frame. The *query* path, however, now

@@ -743,11 +743,11 @@ pub fn execute_explain(engine: &StorageEngine, query: &Query) -> Vec<Record> {
             });
 
             let stream_keys = stream_name.map(|sn| {
-                let prefix = format!("{}:", sn);
+                let prefix = engine.stream_key_prefix(sn).ok();
                 engine
                     .skipmap
                     .iter()
-                    .filter(|e| e.key().starts_with(&prefix))
+                    .filter(|e| prefix.as_ref().is_some_and(|p| p.is_prefix_of(e.key())))
                     .count()
             });
 
@@ -920,11 +920,11 @@ pub fn execute_explain(engine: &StorageEngine, query: &Query) -> Vec<Record> {
         }
 
         Query::Empty { stream_name } | Query::Drop { stream_name } => {
-            let prefix = format!("{}:", stream_name);
+            let prefix = engine.stream_key_prefix(stream_name).ok();
             let key_count = engine
                 .skipmap
                 .iter()
-                .filter(|e| e.key().starts_with(&prefix))
+                .filter(|e| prefix.as_ref().is_some_and(|p| p.is_prefix_of(e.key())))
                 .count();
             steps.push(make_step(
                 0,
@@ -1039,11 +1039,11 @@ fn make_step(step: usize, stage: &str, cost: &str, note: &str) -> serde_json::Va
 fn describe_stage(stage: &PipelineStage, engine: &StorageEngine) -> (String, String, String) {
     match stage {
         PipelineStage::From { stream_name } => {
-            let prefix = format!("{}:", stream_name);
+            let prefix = engine.stream_key_prefix(stream_name).ok();
             let count = engine
                 .skipmap
                 .iter()
-                .filter(|e| e.key().starts_with(&prefix))
+                .filter(|e| prefix.as_ref().is_some_and(|p| p.is_prefix_of(e.key())))
                 .count();
             (
                 "from".to_string(),
@@ -1583,7 +1583,6 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                     stream_name
                 )));
             }
-            let compound_key = format!("{}:{}", stream_name, key);
             let mut affected_rows = 0;
 
             // Hold write_lock to prevent concurrent Insert/Upsert from racing with this delete.
@@ -1591,7 +1590,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             // Upsert (writers are globally serialised).
             let _guard = engine.write_lock.lock().unwrap();
 
-            if engine.skipmap.contains_key(&compound_key) {
+            if engine.contains_key(stream_name, key) {
                 let _ = engine.append_tombstone_batch(stream_name, &[key.clone()])?;
                 affected_rows = 1;
             }

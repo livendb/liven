@@ -304,7 +304,7 @@ pub struct StorageEngine {
     // We protect the active file handle and its size using a Mutex to serialize append operations
     active_file: Arc<Mutex<Option<File>>>,
     active_size: Arc<Mutex<u64>>,
-    pub skipmap: Arc<SkipMap<IndexKey, LogPointer>>,
+    pub(crate) skipmap: Arc<SkipMap<IndexKey, LogPointer>>,
     broadcast_tx: broadcast::Sender<Record>,
     file_handles: Arc<Mutex<HashMap<u64, Arc<File>>>>,
     ring_buffer: ring_buffer::LogRingBuffer,
@@ -857,6 +857,39 @@ impl StorageEngine {
         Ok(engine)
     }
 
+    /// Build the primary-index key for the default (empty) namespace.
+    fn index_key(&self, stream_name: &str, key: &str) -> crate::error::Result<IndexKey> {
+        IndexKey::new(&[], stream_name, key.as_bytes())
+    }
+
+    /// Prefix covering every key in `stream_name` (default namespace).
+    fn stream_index_prefix(&self, stream_name: &str) -> crate::error::Result<IndexKey> {
+        IndexKey::stream_prefix(&[], stream_name)
+    }
+
+    /// Public stream prefix for callers that iterate the index.
+    pub fn stream_key_prefix(&self, stream_name: &str) -> crate::error::Result<IndexKey> {
+        self.stream_index_prefix(stream_name)
+    }
+
+    /// True when `key` is live in `stream_name` (default namespace).
+    pub fn contains_key(&self, stream_name: &str, key: &str) -> bool {
+        self.index_key(stream_name, key)
+            .is_ok_and(|k| self.skipmap.contains_key(&k))
+    }
+
+    /// Number of live keys across all streams.
+    pub fn live_key_count(&self) -> usize {
+        self.skipmap.len()
+    }
+
+    /// Pointer for a live key, without exposing the index itself.
+    pub fn pointer(&self, stream_name: &str, key: &str) -> Option<LogPointer> {
+        self.index_key(stream_name, key)
+            .ok()
+            .and_then(|k| self.skipmap.get(&k).map(|e| *e.value()))
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<Record> {
         self.broadcast_tx.subscribe()
     }
@@ -1185,6 +1218,7 @@ impl StorageEngine {
                 match deserialize_payload_borrowed(&payload_buf, type_tag) {
                     Ok((stream_name, key, _value)) => {
                         let compound_key = format!("{}:{}", stream_name, key);
+                        let index_key = IndexKey::new(&[], stream_name, key.as_bytes())?;
                         if seq_id > highest_seq {
                             highest_seq = seq_id;
                         }
@@ -1200,7 +1234,7 @@ impl StorageEngine {
                             header_buf[15],
                         ]);
 
-                        let node_overhead = primary_charge(&compound_key);
+                        let node_overhead = primary_charge(&index_key);
 
                         // Segments are replayed in ascending segment-id order, but a
                         // compacted segment carries an id in the reserved high range
@@ -1210,7 +1244,7 @@ impl StorageEngine {
                         let current_seq = seq_watermarks
                             .get(&compound_key)
                             .copied()
-                            .or_else(|| self.skipmap.get(&compound_key).map(|e| e.value().seq_id));
+                            .or_else(|| self.skipmap.get(&index_key).map(|e| e.value().seq_id));
                         let is_newer = current_seq.is_none_or(|cur| seq_id > cur);
                         if is_newer {
                             seq_watermarks.insert(compound_key.clone(), seq_id);
@@ -1221,7 +1255,7 @@ impl StorageEngine {
                             // from skipmap only; do not add stream to streams_set
                             if is_newer {
                                 self.prune_timestamp_index(stream_name, key);
-                                if self.skipmap.remove(&compound_key).is_some() {
+                                if self.skipmap.remove(&index_key).is_some() {
                                     self.index_ram_bytes
                                         .fetch_sub(node_overhead, Ordering::SeqCst);
                                 }
@@ -1242,7 +1276,7 @@ impl StorageEngine {
                                 // for the replacement timestamp entry. A new key also
                                 // pays for its primary-index node.
                                 self.prune_timestamp_index(stream_name, key);
-                                let existed = self.skipmap.contains_key(&compound_key);
+                                let existed = self.skipmap.contains_key(&index_key);
                                 let charge = if existed {
                                     TIMESTAMP_INDEX_NODE_BYTES
                                 } else {
@@ -1272,7 +1306,7 @@ impl StorageEngine {
                                     seq_id,
                                     timestamp: _timestamp,
                                 };
-                                self.skipmap.insert(compound_key, pointer);
+                                self.skipmap.insert(index_key, pointer);
 
                                 // Populate timestamp index
                                 let mut ts_idx = self.timestamp_indexes.lock().unwrap();
@@ -1494,9 +1528,16 @@ impl StorageEngine {
                     // was never acknowledged, so an older value stays live.
                     if !is_active
                         && tear.kind != TearKind::Trailing
-                        && let Some(label) = extract_key_at(&file, tear.file_len, tear.offset)
+                        && let Some((index_key, label)) =
+                            extract_key_at(&file, tear.file_len, tear.offset)
                     {
-                        self.drop_truncated_key(&label, tear.segment_id, tear.offset, report);
+                        self.drop_truncated_key(
+                            &index_key,
+                            &label,
+                            tear.segment_id,
+                            tear.offset,
+                            report,
+                        );
                     }
                     match tear.kind {
                         TearKind::Header => warn!(
@@ -1640,12 +1681,12 @@ impl StorageEngine {
                 // stranded frame so an operator knows what is at risk.
                 let mut keys = Vec::new();
                 if kind != TearKind::Trailing
-                    && let Some(key) = extract_key_at(file, file_len, tear_offset)
+                    && let Some((_, key)) = extract_key_at(file, file_len, tear_offset)
                 {
                     keys.push(key);
                 }
                 if stranded_end < file_len
-                    && let Some(key) = extract_key_at(file, file_len, stranded_end)
+                    && let Some((_, key)) = extract_key_at(file, file_len, stranded_end)
                 {
                     keys.push(key);
                 }
@@ -1717,7 +1758,9 @@ impl StorageEngine {
             && matches!(kind, TearKind::Crc | TearKind::Parse)
             && self.recovery_mode != RecoveryMode::Repair
         {
-            let keys = extract_key_at(file, file_len, tear_offset).unwrap_or_default();
+            let keys = extract_key_at(file, file_len, tear_offset)
+                .map(|(_, label)| label)
+                .unwrap_or_default();
             return Err(LivenError::RecoveryRequired {
                 segment_id,
                 offset: tear_offset,
@@ -1759,12 +1802,13 @@ impl StorageEngine {
     /// earlier value would be resurrected, and a deleted key could reappear.
     fn drop_truncated_key(
         &mut self,
+        index_key: &IndexKey,
         label: &str,
         segment_id: u64,
         offset: u64,
         report: &mut RecoveryReport,
     ) {
-        if let Some(entry) = self.skipmap.remove(label) {
+        if let Some(entry) = self.skipmap.remove(index_key) {
             let pointer = *entry.value();
             {
                 let guard = self.timestamp_indexes.lock().unwrap();
@@ -1777,7 +1821,7 @@ impl StorageEngine {
                 }
             }
             self.index_ram_bytes
-                .fetch_sub(primary_charge(label), Ordering::SeqCst);
+                .fetch_sub(primary_charge(index_key), Ordering::SeqCst);
         }
         report
             .dropped_keys
@@ -2032,7 +2076,7 @@ impl StorageEngine {
     ) -> crate::error::Result<std::sync::mpsc::Receiver<Result<Record, ring_buffer::AckError>>>
     {
         self.ensure_writable()?;
-        let compound_key = format!("{}:{}", stream_name, key);
+        let index_key = self.index_key(stream_name, key)?;
 
         {
             let mut streams_guard = self.streams_set.lock().unwrap();
@@ -2046,8 +2090,8 @@ impl StorageEngine {
             }
         }
 
-        if !is_tombstone && !self.skipmap.contains_key(&compound_key) {
-            let size = primary_charge(&compound_key) + TIMESTAMP_INDEX_NODE_BYTES;
+        if !is_tombstone && !self.skipmap.contains_key(&index_key) {
+            let size = primary_charge(&index_key) + TIMESTAMP_INDEX_NODE_BYTES;
             let current_ram = self.index_ram_bytes.load(Ordering::SeqCst);
             let projected = current_ram + size;
             if projected > self.max_index_ram_bytes {
@@ -2083,7 +2127,7 @@ impl StorageEngine {
         value: DataValue,
     ) -> crate::error::Result<Record> {
         self.ensure_writable()?;
-        let compound_key = format!("{}:{}", stream_name, key);
+        let index_key = self.index_key(stream_name, key)?;
 
         {
             let mut streams_guard = self.streams_set.lock().unwrap();
@@ -2097,8 +2141,8 @@ impl StorageEngine {
             }
         }
 
-        if !self.skipmap.contains_key(&compound_key) {
-            let size = primary_charge(&compound_key) + TIMESTAMP_INDEX_NODE_BYTES;
+        if !self.skipmap.contains_key(&index_key) {
+            let size = primary_charge(&index_key) + TIMESTAMP_INDEX_NODE_BYTES;
             let current_ram = self.index_ram_bytes.load(Ordering::SeqCst);
             let projected = current_ram + size;
             if projected > self.max_index_ram_bytes {
@@ -2239,8 +2283,10 @@ impl StorageEngine {
     /// tombstone half of an upsert/update) so a time-range scan cannot resurrect
     /// the deleted or superseded record from a stale index entry.
     fn prune_timestamp_index(&self, stream_name: &str, key: &str) {
-        let compound_key = format!("{}:{}", stream_name, key);
-        let Some(ptr) = self.skipmap.get(&compound_key).map(|e| *e.value()) else {
+        let Ok(index_key) = self.index_key(stream_name, key) else {
+            return;
+        };
+        let Some(ptr) = self.skipmap.get(&index_key).map(|e| *e.value()) else {
             return;
         };
         let guard = self.timestamp_indexes.lock().unwrap();
@@ -2368,21 +2414,9 @@ impl StorageEngine {
 
     /// Performs complete point-in-time lookup for a stream key with zero stack/heap string allocations
     pub fn get(&self, stream_name: &str, key: &str) -> crate::error::Result<Option<Record>> {
-        let mut key_buf = [0u8; 512];
-        let combined_len = stream_name.len() + 1 + key.len();
-        let lookup_key = if combined_len <= 512 {
-            let mut cursor = std::io::Cursor::new(&mut key_buf[..]);
-            use std::io::Write;
-            let _ = write!(cursor, "{}:{}", stream_name, key);
-            let pos = cursor.position() as usize;
-            std::str::from_utf8(&key_buf[..pos]).unwrap_or("")
-        } else {
-            &format!("{}:{}", stream_name, key)
-        };
-
-        if let Some(entry) = self.skipmap.get(lookup_key) {
-            let record = self.read_record(*entry.value())?;
-            Ok(Some(record))
+        let index_key = self.index_key(stream_name, key)?;
+        if let Some(entry) = self.skipmap.get(&index_key) {
+            Ok(Some(self.read_record(*entry.value())?))
         } else {
             Ok(None)
         }
@@ -2396,11 +2430,16 @@ impl StorageEngine {
 
     /// Lists all keys under a given stream
     pub fn list_keys(&self, stream_name: &str) -> Vec<String> {
-        let prefix = format!("{}:", stream_name);
+        let Ok(prefix) = self.stream_index_prefix(stream_name) else {
+            return Vec::new();
+        };
         let mut keys = Vec::new();
         for entry in self.skipmap.iter() {
-            if entry.key().starts_with(&prefix) {
-                keys.push(entry.key()[prefix.len()..].to_string());
+            if !prefix.is_prefix_of(entry.key()) {
+                continue;
+            }
+            if let Some(bytes) = entry.key().key_bytes() {
+                keys.push(String::from_utf8_lossy(bytes).into_owned());
             }
         }
         keys
@@ -2468,14 +2507,16 @@ impl StorageEngine {
     ) -> crate::error::Result<Vec<Record>> {
         use std::ops::Bound;
         let effective_limit = std::cmp::min(max_records, self.max_scan_results);
-        let prefix = format!("{}:", stream_name);
+        let Ok(prefix) = self.stream_index_prefix(stream_name) else {
+            return Ok(Vec::new());
+        };
 
         let mut records: Vec<Record> = Vec::new();
         for entry in self
             .skipmap
-            .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+            .range::<IndexKey, _>((Bound::Included(&prefix), Bound::Unbounded))
         {
-            if !entry.key().starts_with(prefix.as_str()) {
+            if !prefix.is_prefix_of(entry.key()) {
                 break; // past this stream's key range
             }
             if records.len() >= effective_limit {
@@ -2499,12 +2540,10 @@ impl StorageEngine {
                 }
             };
             if let Some(rec) = record {
-                // The "stream:" prefix could in principle also match a stream whose
-                // name contains ':' (e.g. "stream:x"), so verify the frame's own
-                // stream name before accepting it.
-                if rec.stream_name == stream_name {
-                    records.push(rec);
-                }
+                // Structured keys make the stream part of the index prefix, so
+                // no post-hoc stream-name check is needed (and a stream name
+                // containing ':' cannot collide).
+                records.push(rec);
             }
         }
 
@@ -2795,13 +2834,13 @@ impl StorageEngine {
 
         // Group rewritten pointers to batch updates: (old, new) so the swap can
         // verify the entry still points at the frame we read.
-        let mut new_pointers: HashMap<String, (LogPointer, LogPointer)> = HashMap::new();
+        let mut new_pointers: HashMap<IndexKey, (LogPointer, LogPointer)> = HashMap::new();
         // If any live record cannot be read, abort instead of deleting segments.
         let mut read_failed = false;
         // (stream, timestamp, sequence_id) per rewritten key, used to re-point the
         // per-stream timestamp index at the compacted frame (the timestamp index
         // stores pointers, which go stale when a segment is rewritten and deleted).
-        let mut rewritten_meta: HashMap<String, (String, i64, u64)> = HashMap::new();
+        let mut rewritten_meta: HashMap<IndexKey, (String, i64, u64)> = HashMap::new();
 
         for (compound_key, pointer) in active_pointers_to_rewrite {
             let record = match self.read_record(pointer) {
@@ -2809,7 +2848,8 @@ impl StorageEngine {
                 Err(e) => {
                     warn!(
                         "Compaction cannot read record for key {}: {} — aborting to avoid data loss",
-                        compound_key, e
+                        compound_key.label(),
+                        e
                     );
                     read_failed = true;
                     continue;
@@ -3350,7 +3390,7 @@ fn collect_stranded(
 
 /// Extract a `"stream:key"` label from a frame at `offset` even if the payload
 /// is torn or its CRC is bad. Used only to make `RecoveryRequired` actionable.
-fn extract_key_at(file: &File, file_len: u64, offset: u64) -> Option<String> {
+fn extract_key_at(file: &File, file_len: u64, offset: u64) -> Option<(IndexKey, String)> {
     if offset.saturating_add(30) > file_len {
         return None;
     }
@@ -3382,7 +3422,8 @@ fn extract_key_at(file: &File, file_len: u64, offset: u64) -> Option<String> {
         .ok()?;
     let key = std::str::from_utf8(&key).ok()?;
     crate::storage::key::StreamKey::from_str(key).ok()?;
-    Some(format!("{}:{}", stream, key))
+    let index_key = IndexKey::new(&[], stream, key.as_bytes()).ok()?;
+    Some((index_key, format!("{}:{}", stream, key)))
 }
 
 /// Copy `tear_offset..EOF` to `<segment>.torn-<offset>.bak` and fsync both the
@@ -3465,21 +3506,21 @@ fn write_salvage_marker(path: &Path, target_id: u64, total_len: u64) -> crate::e
 }
 
 /// Helper function to create IndexRamLimitExceeded errors
-fn primary_charge(compound_key: &str) -> u64 {
-    compound_key.len() as u64 + PRIMARY_INDEX_NODE_BYTES
+fn primary_charge(index_key: &IndexKey) -> u64 {
+    index_key.len() as u64 + PRIMARY_INDEX_NODE_BYTES
 }
 
 /// Removes the timestamp-index entry for a key's current pointer (if any) and
 /// releases its charge. Used by the flusher so a failed write never mutates the
 /// index before the frame is durable.
 fn prune_timestamp_entry(
-    skipmap: &Arc<SkipMap<String, LogPointer>>,
+    skipmap: &Arc<SkipMap<IndexKey, LogPointer>>,
     timestamp_indexes: &Arc<Mutex<HashMap<String, Arc<timestamp_index::TimestampIndex>>>>,
     stream_name: &str,
-    compound_key: &str,
+    index_key: &IndexKey,
     index_ram_bytes: &Arc<AtomicU64>,
 ) {
-    let Some(pointer) = skipmap.get(compound_key).map(|entry| *entry.value()) else {
+    let Some(pointer) = skipmap.get(index_key).map(|entry| *entry.value()) else {
         return;
     };
     let guard = timestamp_indexes.lock().unwrap();
@@ -3623,7 +3664,10 @@ impl StorageEngine {
                         // points at. This rejects stale index entries left by a
                         // supersede/delete (belt-and-braces with the index
                         // maintenance in append/compact).
-                        let compound = format!("{}:{}", rec.stream_name, rec.key.as_str());
+                        let Ok(compound) = IndexKey::new(&[], &rec.stream_name, rec.key.as_bytes())
+                        else {
+                            continue;
+                        };
                         if self.skipmap.get(&compound).map(|e| *e.value()) != Some(ptr) {
                             continue;
                         }
@@ -3657,7 +3701,7 @@ fn run_flusher_loop(
     segment_id_counter: Arc<AtomicU64>,
     active_file: Arc<Mutex<Option<File>>>,
     active_size: Arc<Mutex<u64>>,
-    skipmap: Arc<SkipMap<String, LogPointer>>,
+    skipmap: Arc<SkipMap<IndexKey, LogPointer>>,
     broadcast_tx: broadcast::Sender<Record>,
     file_handles: Arc<Mutex<HashMap<u64, Arc<File>>>>,
     sync_mode: String,
@@ -3791,7 +3835,7 @@ fn execute_batch_append(
     segment_id_counter: &Arc<AtomicU64>,
     active_file: &Arc<Mutex<Option<File>>>,
     active_size: &Arc<Mutex<u64>>,
-    skipmap: &Arc<SkipMap<String, LogPointer>>,
+    skipmap: &Arc<SkipMap<IndexKey, LogPointer>>,
     broadcast_tx: &broadcast::Sender<Record>,
     file_handles: &Arc<Mutex<HashMap<u64, Arc<File>>>>,
     sync_mode: &str,
@@ -3839,7 +3883,7 @@ fn execute_batch_append(
     // path; this runs on the single flusher thread, so concurrent writers cannot
     // overshoot by racing a stale `index_ram_bytes` read.
     let mut projected_new_bytes = 0u64;
-    let mut batch_new_keys: HashSet<String> = HashSet::new();
+    let mut batch_new_keys: HashSet<IndexKey> = HashSet::new();
     let mut high_water_logged = false;
 
     SERIALIZATION_BUFFER.with(|buf_cell| {
@@ -3854,11 +3898,11 @@ fn execute_batch_append(
                     response_tx,
                 } => {
                     if !*is_tombstone {
-                        let compound_key = format!("{}:{}", stream_name, key.as_str());
-                        let is_new = !skipmap.contains_key(&compound_key)
-                            && !batch_new_keys.contains(&compound_key);
+                        let index_key = IndexKey::new(&[], stream_name, key.as_bytes())?;
+                        let is_new = !skipmap.contains_key(&index_key)
+                            && !batch_new_keys.contains(&index_key);
                         if is_new {
-                            let size = primary_charge(&compound_key) + TIMESTAMP_INDEX_NODE_BYTES;
+                            let size = primary_charge(&index_key) + TIMESTAMP_INDEX_NODE_BYTES;
                             let projected =
                                 index_ram_bytes.load(Ordering::SeqCst) + projected_new_bytes + size;
                             if projected > max_index_ram_bytes {
@@ -3881,7 +3925,7 @@ fn execute_batch_append(
                                 }
                             }
                             projected_new_bytes += size;
-                            batch_new_keys.insert(compound_key);
+                            batch_new_keys.insert(index_key);
                         }
                     }
 
@@ -3934,11 +3978,11 @@ fn execute_batch_append(
                     value,
                     response_tx,
                 } => {
-                    let compound_key = format!("{}:{}", stream_name, key.as_str());
-                    let is_new = !skipmap.contains_key(&compound_key)
-                        && !batch_new_keys.contains(&compound_key);
+                    let index_key = IndexKey::new(&[], stream_name, key.as_bytes())?;
+                    let is_new =
+                        !skipmap.contains_key(&index_key) && !batch_new_keys.contains(&index_key);
                     if is_new {
-                        let size = primary_charge(&compound_key) + TIMESTAMP_INDEX_NODE_BYTES;
+                        let size = primary_charge(&index_key) + TIMESTAMP_INDEX_NODE_BYTES;
                         let projected =
                             index_ram_bytes.load(Ordering::SeqCst) + projected_new_bytes + size;
                         if projected > max_index_ram_bytes {
@@ -3961,7 +4005,7 @@ fn execute_batch_append(
                             }
                         }
                         projected_new_bytes += size;
-                        batch_new_keys.insert(compound_key);
+                        batch_new_keys.insert(index_key);
                     }
 
                     let seq_id = current_seq;
@@ -4068,23 +4112,23 @@ fn execute_batch_append(
                     // new key does not fit, reject all of it atomically.
                     let mut projected =
                         index_ram_bytes.load(Ordering::SeqCst) + projected_new_bytes;
-                    let mut local_new: HashSet<String> = HashSet::new();
+                    let mut local_new: HashSet<IndexKey> = HashSet::new();
                     let mut offending: Option<(String, u64)> = None;
                     for (stream_name, key, _) in records.iter() {
-                        let compound_key = format!("{}:{}", stream_name, key.as_str());
-                        if skipmap.contains_key(&compound_key)
-                            || batch_new_keys.contains(&compound_key)
-                            || local_new.contains(&compound_key)
+                        let index_key = IndexKey::new(&[], stream_name, key.as_bytes())?;
+                        if skipmap.contains_key(&index_key)
+                            || batch_new_keys.contains(&index_key)
+                            || local_new.contains(&index_key)
                         {
                             continue;
                         }
-                        let size = primary_charge(&compound_key) + TIMESTAMP_INDEX_NODE_BYTES;
+                        let size = primary_charge(&index_key) + TIMESTAMP_INDEX_NODE_BYTES;
                         if projected + size > max_index_ram_bytes {
-                            offending = Some((compound_key, projected + size));
+                            offending = Some((index_key.label(), projected + size));
                             break;
                         }
                         projected += size;
-                        local_new.insert(compound_key);
+                        local_new.insert(index_key);
                     }
                     if let Some((key, current_bytes)) = offending {
                         let _ = response_tx.send(Err(ring_buffer::AckError::IndexRam {
@@ -4270,29 +4314,29 @@ fn execute_batch_append(
         match comp {
             PendingComplete::Single { response_tx } => {
                 if let Some((record, frame_len, is_tombstone, _)) = records_iter.next() {
-                    let compound_key = format!("{}:{}", record.stream_name, record.key.as_str());
+                    let index_key = IndexKey::new(&[], &record.stream_name, record.key.as_bytes())?;
 
-                    let node_overhead = primary_charge(&compound_key);
+                    let node_overhead = primary_charge(&index_key);
                     prune_timestamp_entry(
                         skipmap,
                         timestamp_indexes,
                         &record.stream_name,
-                        &compound_key,
+                        &index_key,
                         index_ram_bytes,
                     );
                     if is_tombstone {
-                        if skipmap.remove(&compound_key).is_some() {
+                        if skipmap.remove(&index_key).is_some() {
                             index_ram_bytes.fetch_sub(node_overhead, Ordering::SeqCst);
                         }
                     } else {
-                        let existed = skipmap.contains_key(&compound_key);
+                        let existed = skipmap.contains_key(&index_key);
                         let pointer = LogPointer {
                             segment_id,
                             file_offset: offset_acc,
                             seq_id: record.sequence_id,
                             timestamp: record.timestamp,
                         };
-                        skipmap.insert(compound_key, pointer);
+                        skipmap.insert(index_key, pointer);
                         if !existed {
                             index_ram_bytes.fetch_add(node_overhead, Ordering::SeqCst);
                         }
@@ -4314,8 +4358,8 @@ fn execute_batch_append(
             }
             PendingComplete::Replace { response_tx } => {
                 if let Some((record, frame_len, _, _)) = records_iter.next() {
-                    let compound_key = format!("{}:{}", record.stream_name, record.key.as_str());
-                    let node_overhead = primary_charge(&compound_key);
+                    let index_key = IndexKey::new(&[], &record.stream_name, record.key.as_bytes())?;
+                    let node_overhead = primary_charge(&index_key);
 
                     // Supersede in place: drop the old timestamp-index entry
                     // before inserting the replacement's entry. This is a
@@ -4324,18 +4368,18 @@ fn execute_batch_append(
                         skipmap,
                         timestamp_indexes,
                         &record.stream_name,
-                        &compound_key,
+                        &index_key,
                         index_ram_bytes,
                     );
 
-                    let existed = skipmap.contains_key(&compound_key);
+                    let existed = skipmap.contains_key(&index_key);
                     let pointer = LogPointer {
                         segment_id,
                         file_offset: offset_acc,
                         seq_id: record.sequence_id,
                         timestamp: record.timestamp,
                     };
-                    skipmap.insert(compound_key, pointer);
+                    skipmap.insert(index_key, pointer);
                     if !existed {
                         index_ram_bytes.fetch_add(node_overhead, Ordering::SeqCst);
                     }
@@ -4356,30 +4400,30 @@ fn execute_batch_append(
                 let mut added_records = Vec::with_capacity(count);
                 for _ in 0..count {
                     if let Some((record, frame_len, is_tombstone, _)) = records_iter.next() {
-                        let compound_key =
-                            format!("{}:{}", record.stream_name, record.key.as_str());
+                        let index_key =
+                            IndexKey::new(&[], &record.stream_name, record.key.as_bytes())?;
 
-                        let node_overhead = primary_charge(&compound_key);
+                        let node_overhead = primary_charge(&index_key);
                         prune_timestamp_entry(
                             skipmap,
                             timestamp_indexes,
                             &record.stream_name,
-                            &compound_key,
+                            &index_key,
                             index_ram_bytes,
                         );
                         if is_tombstone {
-                            if skipmap.remove(&compound_key).is_some() {
+                            if skipmap.remove(&index_key).is_some() {
                                 index_ram_bytes.fetch_sub(node_overhead, Ordering::SeqCst);
                             }
                         } else {
-                            let existed = skipmap.contains_key(&compound_key);
+                            let existed = skipmap.contains_key(&index_key);
                             let pointer = LogPointer {
                                 segment_id,
                                 file_offset: offset_acc,
                                 seq_id: record.sequence_id,
                                 timestamp: record.timestamp,
                             };
-                            skipmap.insert(compound_key, pointer);
+                            skipmap.insert(index_key, pointer);
                             if !existed {
                                 index_ram_bytes.fetch_add(node_overhead, Ordering::SeqCst);
                             }
@@ -4654,7 +4698,7 @@ impl StorageEngine {
             }
 
             let freed_bytes = path.metadata().map(|m| m.len()).unwrap_or(0);
-            let keys: Vec<String> = self
+            let keys: Vec<IndexKey> = self
                 .skipmap
                 .iter()
                 .filter(|entry| entry.value().segment_id == segment_id)

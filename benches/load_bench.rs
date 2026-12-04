@@ -625,7 +625,7 @@ fn run_insert(
         disk_bytes,
         rss_bytes: rss_bytes(),
         index_ram_bytes: engine.index_ram_bytes.load(Ordering::Relaxed),
-        skipmap_len: engine.skipmap.len(),
+        skipmap_len: engine.live_key_count(),
     }
 }
 
@@ -646,7 +646,7 @@ fn run_recover(
         rss_after_bytes: rss_bytes(),
         disk_segments,
         disk_bytes,
-        skipmap_len: engine.skipmap.len(),
+        skipmap_len: engine.live_key_count(),
     };
     Ok((engine, result))
 }

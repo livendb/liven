@@ -46,7 +46,7 @@ fn test_storage_engine_lifecycle() {
         .append("test_stream", "k2", DataValue::Int(100), false)
         .unwrap();
 
-    assert_eq!(engine.skipmap.len(), 2);
+    assert_eq!(engine.live_key_count(), 2);
 
     // 3. Point lookup
     let get_r1 = engine.get("test_stream", "k1").unwrap().unwrap();
@@ -69,13 +69,13 @@ fn test_storage_engine_lifecycle() {
         ),
     ];
     engine.append_batch(batch).unwrap();
-    assert_eq!(engine.skipmap.len(), 4);
+    assert_eq!(engine.live_key_count(), 4);
 
     // 5. Restart engine to verify recovery
     drop(engine);
 
     let engine_recovered = StorageEngine::new(&path, 1024 * 1024).unwrap();
-    assert_eq!(engine_recovered.skipmap.len(), 4);
+    assert_eq!(engine_recovered.live_key_count(), 4);
 
     let recovered_r1 = engine_recovered.get("test_stream", "k1").unwrap().unwrap();
     assert_eq!(recovered_r1.value, DataValue::String("v1".to_string()));
@@ -87,7 +87,7 @@ fn test_storage_engine_lifecycle() {
     engine_recovered
         .append("test_stream", "k1", DataValue::Null, true)
         .unwrap();
-    assert_eq!(engine_recovered.skipmap.len(), 3);
+    assert_eq!(engine_recovered.live_key_count(), 3);
     assert!(engine_recovered.get("test_stream", "k1").unwrap().is_none());
 
     // 7. Verify list_streams and list_keys
@@ -271,16 +271,8 @@ fn test_file_descriptor_limits() {
         .unwrap(); // segment 3
 
     // Let's force load a file handle
-    let ptr1 = engine
-        .skipmap
-        .get(&"s1:k1".to_string())
-        .map(|e| *e.value())
-        .unwrap();
-    let ptr2 = engine
-        .skipmap
-        .get(&"s1:k2".to_string())
-        .map(|e| *e.value())
-        .unwrap();
+    let ptr1 = engine.pointer("s1", "k1").unwrap();
+    let ptr2 = engine.pointer("s1", "k2").unwrap();
 
     // Accessing ptr1 will load segment into cache
     let _ = engine.read_record(ptr1).unwrap();

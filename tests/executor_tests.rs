@@ -1068,7 +1068,7 @@ fn test_delete_key_write_lock_serialization() {
     // The key may or may not exist depending on last operation
     let final_state = engine.get("test", "k1").unwrap();
     // Just verify no panic and the result is coherent
-    let in_skipmap = engine.skipmap.contains_key("test:k1");
+    let in_skipmap = engine.contains_key("test", "k1");
     match final_state {
         Some(_) => assert!(in_skipmap, "If get() returns Some, key must be in SkipMap"),
         None => assert!(

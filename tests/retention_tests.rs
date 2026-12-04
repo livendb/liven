@@ -20,12 +20,13 @@ fn timestamp_index_is_included_in_the_index_charge() {
     engine
         .append("s", "k0", DataValue::String("v0".to_string()), false)
         .unwrap();
-    // "s:k0" = 4 bytes; primary node = 64; timestamp node = 64.
+    // IndexKey = 1 (ns count) + 2 (stream len) + 1 ("s") + 2 ("k0") = 6
+    // bytes; primary node = 64; timestamp node = 64.
     assert_eq!(
         engine
             .index_ram_bytes
             .load(std::sync::atomic::Ordering::SeqCst),
-        132
+        134
     );
 }
 
@@ -101,7 +102,9 @@ fn retention_deletes_fully_expired_inactive_segments() {
         // The active segment is never deleted, so the newest keys remain.
         assert!(engine.get("s", "k0").unwrap().is_none());
         assert!(engine.get("s", "k5").unwrap().is_some());
-        // The charge must match the live keys that remain (4 + 64 + 64 each).
+        // The charge must match the live keys that remain: each IndexKey is
+        // 1 (ns count) + 2 (stream len) + 1 ("s") + 2 ("k0") = 6 bytes, plus
+        // 64 for the primary node and 64 for the timestamp node.
         let remaining = (0..6)
             .filter(|i| engine.get("s", &format!("k{i}")).unwrap().is_some())
             .count();
@@ -110,7 +113,7 @@ fn retention_deletes_fully_expired_inactive_segments() {
             engine
                 .index_ram_bytes
                 .load(std::sync::atomic::Ordering::SeqCst),
-            remaining as u64 * 132
+            remaining as u64 * 134
         );
     }
 
