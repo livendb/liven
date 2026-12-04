@@ -1,7 +1,9 @@
 //! Phase 0, step 1: v2 segment header, v1 read path, escape hatch, and
 //! fail-closed detection.
 
-use liven::storage::{SEGMENT_HEADER_LEN, SEGMENT_MAGIC, SEGMENT_VERSION, StorageEngine};
+use liven::storage::{
+    SEGMENT_HEADER_LEN, SEGMENT_MAGIC, SEGMENT_VERSION, StorageEngine, StorageOptions,
+};
 use liven::types::DataValue;
 use std::fs;
 use std::path::Path;
@@ -104,20 +106,19 @@ fn headerless_v1_segments_are_still_readable() {
 fn format_version_1_is_the_escape_hatch() {
     let dir = tempfile::tempdir().unwrap();
     {
-        let engine = StorageEngine::new_with_tuning_and_format(
-            dir.path(),
-            SEG,
-            liven::storage::RecoveryMode::Default,
-            32,
-            16 * 1024 * 1024,
-            64,
-            100,
-            4096,
-            5000,
-            2048,
-            1,
-        )
-        .unwrap();
+        let engine = StorageOptions::new(dir.path())
+            .segment_size(SEG)
+            .recovery_mode(liven::storage::RecoveryMode::Default)
+            .max_streams(32)
+            .max_index_ram_bytes(16 * 1024 * 1024)
+            .max_fds(64)
+            .max_connections(100)
+            .broadcast_capacity(4096)
+            .commit_drain_window_us(5000)
+            .commit_max_batch_size(2048)
+            .format_version(1)
+            .open()
+            .unwrap();
         engine
             .append("s", "k", DataValue::String("v".to_string()), false)
             .unwrap();

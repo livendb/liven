@@ -6,7 +6,7 @@ use tokio::sync::broadcast;
 
 use crate::executor::execute_query;
 use crate::parser::parse_query;
-use crate::storage::StorageEngine;
+use crate::storage::{StorageEngine, StorageOptions};
 use crate::types::Record;
 
 /// Configuration for an embedded LIVEN instance.
@@ -109,19 +109,18 @@ impl Liven {
         // Supplying the limits up front lets recovery honour them, so a database
         // larger than the standalone defaults can be reopened (see
         // StorageEngine::new_with_limits).
-        let mut engine = StorageEngine::new_with_tuning_and_format(
-            path,
-            segment_size,
-            crate::storage::RecoveryMode::Default,
-            config.max_streams,
-            config.max_index_ram_mb as u64 * 1024 * 1024,
-            config.max_open_fds,
-            10_000,
-            config.broadcast_capacity,
-            config.commit_drain_window_us,
-            config.commit_max_batch_size,
-            config.format_version,
-        )?;
+        let mut engine = StorageOptions::new(path)
+            .segment_size(segment_size)
+            .recovery_mode(crate::storage::RecoveryMode::Default)
+            .max_streams(config.max_streams)
+            .max_index_ram_bytes(config.max_index_ram_mb as u64 * 1024 * 1024)
+            .max_fds(config.max_open_fds)
+            .max_connections(10_000)
+            .broadcast_capacity(config.broadcast_capacity)
+            .commit_drain_window_us(config.commit_drain_window_us)
+            .commit_max_batch_size(config.commit_max_batch_size)
+            .format_version(config.format_version)
+            .open()?;
         engine.set_max_scan_results(config.max_scan_results);
         engine.set_index_high_water_percent(config.index_high_water_percent);
         engine.set_default_retention(config.retention_default_secs.saturating_mul(1000));

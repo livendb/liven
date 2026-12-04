@@ -12,7 +12,7 @@
 
 use hdrhistogram::Histogram;
 use liven::executor::execute_query;
-use liven::storage::{RecoveryMode, StorageEngine};
+use liven::storage::{RecoveryMode, StorageEngine, StorageOptions};
 use liven::types::{DataValue, Query};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
@@ -142,19 +142,18 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn make_engine(args: &Args, dir: &std::path::Path) -> Arc<StorageEngine> {
-    let engine = StorageEngine::new_with_tuning(
-        dir,
-        args.segment_mb * 1024 * 1024,
-        RecoveryMode::Default,
-        64,
-        args.max_index_ram_mb as u64 * 1024 * 1024,
-        args.max_fds,
-        10_000,
-        4_096,
-        5_000,
-        2_048,
-    )
-    .expect("engine");
+    let engine = StorageOptions::new(dir)
+        .segment_size(args.segment_mb * 1024 * 1024)
+        .recovery_mode(RecoveryMode::Default)
+        .max_streams(64)
+        .max_index_ram_bytes(args.max_index_ram_mb as u64 * 1024 * 1024)
+        .max_fds(args.max_fds)
+        .max_connections(10_000)
+        .broadcast_capacity(4_096)
+        .commit_drain_window_us(5_000)
+        .commit_max_batch_size(2_048)
+        .open()
+        .expect("engine");
     // No background compaction in this benchmark.
     let mut engine = engine;
     engine.compaction_threshold_segments = usize::MAX;

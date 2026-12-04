@@ -451,6 +451,120 @@ fn decode_frame_payload(
 }
 
 /// Reads only the 26-byte frame headers of a segment and returns the highest
+/// Builder for opening a [`StorageEngine`].
+///
+/// All fields have defaults, so `StorageOptions::new(path).open()` is the
+/// minimal form. The older `new_with_*` constructors remain as compatibility
+/// wrappers for one release.
+#[derive(Debug, Clone)]
+pub struct StorageOptions {
+    data_dir: PathBuf,
+    max_segment_size: u64,
+    recovery_mode: RecoveryMode,
+    max_streams: usize,
+    max_index_ram_bytes: u64,
+    max_fds: usize,
+    max_connections: usize,
+    broadcast_capacity: usize,
+    commit_drain_window_us: u64,
+    commit_max_batch_size: usize,
+    format_version: u8,
+}
+
+impl StorageOptions {
+    pub fn new<P: AsRef<Path>>(data_dir: P) -> Self {
+        Self {
+            data_dir: data_dir.as_ref().to_path_buf(),
+            max_segment_size: 16 * 1024 * 1024,
+            recovery_mode: RecoveryMode::Default,
+            max_streams: 32,
+            max_index_ram_bytes: 16 * 1024 * 1024,
+            max_fds: 64,
+            max_connections: 10_000,
+            broadcast_capacity: 4_096,
+            commit_drain_window_us: 5_000,
+            commit_max_batch_size: 2_048,
+            format_version: 2,
+        }
+    }
+
+    pub fn segment_size(mut self, bytes: u64) -> Self {
+        self.max_segment_size = bytes;
+        self
+    }
+
+    pub fn segment_size_mb(self, mb: u64) -> Self {
+        self.segment_size(mb * 1024 * 1024)
+    }
+
+    pub fn recovery_mode(mut self, mode: RecoveryMode) -> Self {
+        self.recovery_mode = mode;
+        self
+    }
+
+    pub fn max_streams(mut self, n: usize) -> Self {
+        self.max_streams = n;
+        self
+    }
+
+    pub fn max_index_ram_bytes(mut self, bytes: u64) -> Self {
+        self.max_index_ram_bytes = bytes;
+        self
+    }
+
+    pub fn max_index_ram_mb(self, mb: u64) -> Self {
+        self.max_index_ram_bytes(mb * 1024 * 1024)
+    }
+
+    pub fn max_fds(mut self, n: usize) -> Self {
+        self.max_fds = n;
+        self
+    }
+
+    pub fn max_connections(mut self, n: usize) -> Self {
+        self.max_connections = n;
+        self
+    }
+
+    pub fn broadcast_capacity(mut self, n: usize) -> Self {
+        self.broadcast_capacity = n;
+        self
+    }
+
+    pub fn commit_drain_window_us(mut self, us: u64) -> Self {
+        self.commit_drain_window_us = us;
+        self
+    }
+
+    pub fn commit_max_batch_size(mut self, n: usize) -> Self {
+        self.commit_max_batch_size = n;
+        self
+    }
+
+    /// On-disk format for newly created segments: `2` (default) or `1`.
+    pub fn format_version(mut self, version: u8) -> Self {
+        self.format_version = version;
+        self
+    }
+
+    #[allow(deprecated)]
+    pub fn open(self) -> crate::error::Result<StorageEngine> {
+        StorageEngine::new_with_tuning_and_format(
+            self.data_dir,
+            self.max_segment_size,
+            self.recovery_mode,
+            self.max_streams,
+            self.max_index_ram_bytes,
+            self.max_fds,
+            self.max_connections,
+            self.broadcast_capacity,
+            self.commit_drain_window_us,
+            self.commit_max_batch_size,
+            self.format_version,
+        )
+    }
+}
+
 impl StorageEngine {
     pub fn new<P: AsRef<Path>>(data_dir: P, max_segment_size: u64) -> crate::error::Result<Self> {
         Self::new_with_recovery_mode(data_dir, max_segment_size, RecoveryMode::Default)
@@ -482,6 +596,7 @@ impl StorageEngine {
     /// **before** recovery runs. Passing them here (instead of calling
     /// `set_max_streams` / `set_max_index_ram_bytes` afterwards) is what lets a
     /// database that is larger than the standalone defaults reopen successfully.
+    #[allow(deprecated)]
     pub fn new_with_limits<P: AsRef<Path>>(
         data_dir: P,
         max_segment_size: u64,
@@ -507,6 +622,8 @@ impl StorageEngine {
     /// Full constructor used by the server and embedded API. The extra tuning
     /// values must be supplied before the flusher thread starts; setting the
     /// public fields afterwards has no effect on that thread.
+    #[deprecated(note = "use StorageOptions instead")]
+    #[allow(deprecated)]
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_tuning<P: AsRef<Path>>(
         data_dir: P,
@@ -538,6 +655,7 @@ impl StorageEngine {
     /// Like [`StorageEngine::new_with_tuning`], but chooses the on-disk format
     /// for newly created segments (`1` headerless, `2` versioned header).
     /// Existing segments are always detected per file.
+    #[deprecated(note = "use StorageOptions instead")]
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_tuning_and_format<P: AsRef<Path>>(
         data_dir: P,

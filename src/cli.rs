@@ -369,19 +369,18 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             };
             // Pass the configured limits into construction so *recovery* honours
             // them; otherwise a DB with >32 streams or a >16 MB index fails to open.
-            let mut engine = storage::StorageEngine::new_with_tuning_and_format(
-                data_directory,
-                max_segment_size as u64,
-                recovery_mode,
-                config.limits.max_concurrent_streams,
-                config.limits.max_index_ram_mb as u64 * 1024 * 1024,
-                config.limits.max_open_file_descriptors,
-                config.server.max_connections,
-                config.server.broadcast_capacity,
-                5_000,
-                2_048,
-                config.storage.format_version,
-            )?;
+            let mut engine = storage::StorageOptions::new(data_directory)
+                .segment_size(max_segment_size as u64)
+                .recovery_mode(recovery_mode)
+                .max_streams(config.limits.max_concurrent_streams)
+                .max_index_ram_bytes(config.limits.max_index_ram_mb as u64 * 1024 * 1024)
+                .max_fds(config.limits.max_open_file_descriptors)
+                .max_connections(config.server.max_connections)
+                .broadcast_capacity(config.server.broadcast_capacity)
+                .commit_drain_window_us(5_000)
+                .commit_max_batch_size(2_048)
+                .format_version(config.storage.format_version)
+                .open()?;
 
             // max_scan_results is a query-time limit, not a recovery limit.
             engine.set_max_scan_results(config.limits.max_scan_results);

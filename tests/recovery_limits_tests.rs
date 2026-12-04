@@ -6,7 +6,7 @@
 //! opt-in to the old refuse-to-open behavior.
 use liven::Liven;
 use liven::error::LivenError;
-use liven::storage::{RecoveryMode, StorageEngine};
+use liven::storage::{RecoveryMode, StorageEngine, StorageOptions};
 use liven::types::DataValue;
 use tempfile::tempdir;
 
@@ -26,18 +26,17 @@ fn open_tuning(
     mode: RecoveryMode,
     index_mb: u64,
 ) -> liven::error::Result<StorageEngine> {
-    StorageEngine::new_with_tuning(
-        dir,
-        SEG,
-        mode,
-        1024,
-        index_mb * MB,
-        512,
-        10_000,
-        4_096,
-        5_000,
-        2_048,
-    )
+    StorageOptions::new(dir)
+        .segment_size(SEG)
+        .recovery_mode(mode)
+        .max_streams(1024)
+        .max_index_ram_bytes(index_mb * MB)
+        .max_fds(512)
+        .max_connections(10_000)
+        .broadcast_capacity(4_096)
+        .commit_drain_window_us(5_000)
+        .commit_max_batch_size(2_048)
+        .open()
 }
 
 #[test]
