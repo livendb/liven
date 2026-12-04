@@ -22,6 +22,12 @@ data_directory = "./data"
 # This key is read from [storage]; the duplicate under [limits] is ignored.
 max_segment_size_mb = 1024
 
+# On-disk segment format for files this process creates:
+#   2 (default) writes a versioned 64-byte header
+#   1           keeps writing headerless 0.1.x segments (one-release escape hatch)
+# Both formats are always readable. Uncomment to opt out of v2:
+# format_version = 1
+
 [limits]
 # Maximum concurrent streams. Each stream has its own timestamp index.
 max_concurrent_streams = 32

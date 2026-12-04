@@ -526,9 +526,26 @@ fn test_recovery_torn_write_truncation() {
     if let Some(last_seg) = segment_files.last() {
         let seg_path = last_seg.path();
         let original_len = std::fs::metadata(&seg_path).unwrap().len();
-        assert!(original_len > 100, "Need enough data; got {}", original_len);
-        // Truncate to 50 bytes - guaranteed mid-frame with 3 records
-        let trunc_len = 50u64;
+        let bytes = std::fs::read(&seg_path).unwrap();
+        let start = if bytes.len() >= 64 && &bytes[..8] == b"LIVENv2\0" {
+            64usize
+        } else {
+            0
+        };
+        // Cut a few bytes into the *second* frame so the first frame survives.
+        let first_len = 26
+            + u32::from_be_bytes([
+                bytes[start + 18],
+                bytes[start + 19],
+                bytes[start + 20],
+                bytes[start + 21],
+            ]) as usize;
+        let trunc_len = (start + first_len + 5) as u64;
+        assert!(
+            trunc_len < original_len,
+            "Need at least two frames; got {} bytes",
+            original_len
+        );
         let file = std::fs::OpenOptions::new()
             .write(true)
             .open(&seg_path)
@@ -570,7 +587,7 @@ fn test_recovery_mid_file_corruption_skips_segment() {
 
     // Create multiple segments with small segment size
     {
-        let engine = StorageEngine::new(&path, 120).unwrap();
+        let engine = StorageEngine::new(&path, 200).unwrap();
         engine
             .append("stream_a", "a1", DataValue::Int(1), false)
             .unwrap();
@@ -596,10 +613,15 @@ fn test_recovery_mid_file_corruption_skips_segment() {
     if segment_files.len() >= 2 {
         let first_path = segment_files.first().unwrap().path();
         let mut data = std::fs::read(&first_path).unwrap();
-        if data.len() > 30 {
-            // Corrupt CRC bytes of first frame
-            data[22] ^= 0xFF;
-            data[23] ^= 0xFF;
+        let start = if data.len() >= 64 && &data[..8] == b"LIVENv2\0" {
+            64usize
+        } else {
+            0
+        };
+        if data.len() > start + 30 {
+            // Corrupt CRC bytes of the first frame
+            data[start + 22] ^= 0xFF;
+            data[start + 23] ^= 0xFF;
             std::fs::write(&first_path, &data).unwrap();
         }
     }

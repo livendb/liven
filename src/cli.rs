@@ -297,6 +297,12 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                             seg_id, offset, keys
                         );
                     }
+                    for (key, seg_id, offset) in &report.dropped_keys {
+                        println!(
+                            "  Key '{}' dropped (newest frame at segment {} offset {})",
+                            key, seg_id, offset
+                        );
+                    }
                     for backup in &report.repair_backups {
                         println!("  Backup written: {}", backup.display());
                     }
@@ -363,7 +369,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             };
             // Pass the configured limits into construction so *recovery* honours
             // them; otherwise a DB with >32 streams or a >16 MB index fails to open.
-            let mut engine = storage::StorageEngine::new_with_tuning(
+            let mut engine = storage::StorageEngine::new_with_tuning_and_format(
                 data_directory,
                 max_segment_size as u64,
                 recovery_mode,
@@ -374,6 +380,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 config.server.broadcast_capacity,
                 5_000,
                 2_048,
+                config.storage.format_version,
             )?;
 
             // max_scan_results is a query-time limit, not a recovery limit.

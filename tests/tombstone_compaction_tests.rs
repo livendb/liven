@@ -23,7 +23,7 @@ fn test_tombstone_compaction_lifecycle() {
 
     // Initialize StorageEngine with a tight segment limit (150 bytes)
     // Wrapped in a block or scope if you need to test structural dropping later
-    let engine = StorageEngine::new(&path, 150).unwrap();
+    let engine = StorageEngine::new(&path, 256).unwrap();
 
     // 2. Append key "k1" and value "v1"
     engine

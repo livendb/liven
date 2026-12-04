@@ -62,6 +62,15 @@ pub struct StorageConfig {
     pub max_segment_size_mb: usize,
     #[serde(default = "default_sync_mode")]
     pub sync_mode: String,
+    /// On-disk segment format for files this process creates.
+    /// `2` (default) writes a versioned header; `1` is a one-release escape
+    /// hatch that keeps writing headerless segments. Both are always readable.
+    #[serde(default = "default_format_version")]
+    pub format_version: u8,
+}
+
+fn default_format_version() -> u8 {
+    2
 }
 
 fn default_sync_mode() -> String {
@@ -211,6 +220,7 @@ impl AppConfig {
             .set_default("storage.data_directory", "./data")?
             .set_default("storage.max_segment_size_mb", 10)?
             .set_default("storage.sync_mode", "always")?
+            .set_default("storage.format_version", 2)?
             .set_default("limits.max_concurrent_streams", 32)?
             .set_default("limits.max_open_file_descriptors", 64)?
             .set_default("limits.max_index_ram_mb", 16)?
@@ -408,6 +418,12 @@ impl AppConfig {
                 self.storage.sync_mode
             ));
         }
+        if !matches!(self.storage.format_version, 1 | 2) {
+            return Err(format!(
+                "storage.format_version = {}: only 1 and 2 are supported",
+                self.storage.format_version
+            ));
+        }
         let allow_insecure = matches!(
             std::env::var("LIVEN_ALLOW_INSECURE").as_deref(),
             Ok("1") | Ok("true")
@@ -477,6 +493,7 @@ impl AppConfig {
                 data_directory: data_directory.to_string(),
                 max_segment_size_mb: max_segment_mb,
                 sync_mode: "always".to_string(),
+                format_version: 2,
             },
             limits: LimitsConfig {
                 max_concurrent_streams: max_streams,

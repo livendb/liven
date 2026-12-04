@@ -47,9 +47,18 @@ fn segment_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// v2 segments start with the 64-byte magic header; v1 is headerless.
+fn frame_start(bytes: &[u8]) -> usize {
+    if bytes.len() >= 64 && &bytes[..8] == b"LIVENv2\0" {
+        64
+    } else {
+        0
+    }
+}
+
 fn last_frame_geometry(path: &Path) -> (u64, u64) {
     let bytes = fs::read(path).unwrap();
-    let mut offset = 0usize;
+    let mut offset = frame_start(&bytes);
     let mut last = (0u64, 0u64);
     while offset + 26 <= bytes.len() {
         let payload_len = u32::from_be_bytes([
@@ -566,7 +575,7 @@ fn real_v013_stranded_directory_is_salvaged() {
 fn repair_mid_file_crc_keeps_later_frames_and_backs_up() {
     let dir = tempfile::tempdir().unwrap();
     {
-        let engine = StorageEngine::new(dir.path(), 120).unwrap();
+        let engine = StorageEngine::new(dir.path(), 200).unwrap();
         for i in 0..8 {
             engine
                 .append(
@@ -584,28 +593,29 @@ fn repair_mid_file_crc_keeps_later_frames_and_backs_up() {
 
     // Corrupt the first frame's CRC but leave later frames in the file intact.
     let mut data = fs::read(&seg).unwrap();
-    data[22] ^= 0xFF;
+    let first_frame = frame_start(&data);
+    data[first_frame + 22] ^= 0xFF;
     fs::write(&seg, &data).unwrap();
     let corrupted = fs::read(&seg).unwrap();
 
-    let err = StorageEngine::new(dir.path(), 120)
+    let err = StorageEngine::new(dir.path(), 200)
         .err()
         .expect("valid frames after a mid-file CRC error must require repair");
     assert!(err.to_string().contains("stranded"), "got: {err}");
 
-    let report = StorageEngine::repair(dir.path(), 120, RecoveryMode::Repair).unwrap();
+    let report = StorageEngine::repair(dir.path(), 200, RecoveryMode::Repair).unwrap();
     assert!(report.salvaged_frames > 0);
     assert!(!report.torn_backups.is_empty());
     assert!(!report.repair_backups.is_empty());
 
-    // The sidecar is the whole corrupted region (the tear is at offset 0).
+    // The sidecar is the whole corrupted region (the tear is the first frame).
     let sidecar = fs::read(&report.torn_backups[0]).unwrap();
-    assert_eq!(sidecar, corrupted);
+    assert_eq!(sidecar, corrupted[frame_start(&corrupted)..]);
     let full_backup = fs::read(&report.repair_backups[0]).unwrap();
     assert_eq!(full_backup, corrupted);
 
     // Later valid frames were kept; only the corrupted frame's key is gone.
-    let engine = StorageEngine::new(dir.path(), 120).unwrap();
+    let engine = StorageEngine::new(dir.path(), 200).unwrap();
     for i in 1..8 {
         assert!(
             engine.get(STREAM, &format!("k{i}")).unwrap().is_some(),

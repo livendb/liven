@@ -40,7 +40,14 @@ fn last_frame_geometry(path: &Path) -> (u64, u64) {
     let mut file = fs::File::open(path).unwrap();
     let len = file.metadata().unwrap().len();
     let mut offset = 0u64;
-    let mut last_start = 0u64;
+    if len >= 64 {
+        let mut magic = [0u8; 8];
+        file.seek(SeekFrom::Start(0)).unwrap();
+        if file.read_exact(&mut magic).is_ok() && &magic == b"LIVENv2\0" {
+            offset = 64;
+        }
+    }
+    let mut last_start = offset;
     let mut header = [0u8; 26];
     loop {
         if offset + 26 > len {
@@ -63,6 +70,19 @@ fn last_frame_geometry(path: &Path) -> (u64, u64) {
 fn truncate_to(path: &Path, len: u64) {
     let file = fs::OpenOptions::new().write(true).open(path).unwrap();
     file.set_len(len).unwrap();
+}
+
+/// When a test hand-copies a segment to model compaction output, make the v2
+/// header's embedded id match the new filename (real `compact()` writes a
+/// fresh header). Headerless files need no change.
+fn retarget_segment_id(path: &Path, new_id: u64) {
+    let mut bytes = fs::read(path).unwrap();
+    if bytes.len() >= 64 && &bytes[..8] == b"LIVENv2\0" {
+        bytes[16..24].copy_from_slice(&new_id.to_be_bytes());
+        let crc = crc32fast::hash(&bytes[..52]);
+        bytes[52..56].copy_from_slice(&crc.to_be_bytes());
+        fs::write(path, &bytes).unwrap();
+    }
 }
 
 /// Every acknowledged append must survive a restart, even when the previous
@@ -233,6 +253,7 @@ fn recovery_prefers_higher_sequence_id_over_segment_id_order() {
     let first = segments.first().expect("first segment");
     let compacted = dir.path().join(format!("{:020}.liven", u64::MAX / 2));
     fs::copy(first, &compacted).unwrap();
+    retarget_segment_id(&compacted, u64::MAX / 2);
 
     let engine = StorageEngine::new(dir.path(), 120).unwrap();
     let record = engine.get("s", "a").unwrap().expect("key a must exist");

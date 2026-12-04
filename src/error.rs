@@ -138,6 +138,24 @@ pub enum LivenError {
         stranded: usize,
         keys: String,
     },
+
+    // ── On-disk format ────────────────────────────────────────────
+    /// A segment uses an on-disk format this build cannot read. Recovery must
+    /// never treat it as a torn v1 tail, or it could truncate valid data.
+    #[error(
+        "segment {segment_id} uses an unsupported on-disk format ({detail}); refusing to open it"
+    )]
+    UnsupportedFormatVersion { segment_id: u64, detail: String },
+
+    /// A v2 segment header failed CRC or field validation.
+    #[error("segment {segment_id} has a corrupt v2 header; refusing to open it")]
+    CorruptSegmentHeader { segment_id: u64 },
+
+    /// A v2 segment's embedded id disagrees with its filename.
+    #[error(
+        "segment file for id {segment_id} declares id {declared_id} in its header; refusing to open it"
+    )]
+    SegmentIdMismatch { segment_id: u64, declared_id: u64 },
 }
 
 pub type Result<T> = std::result::Result<T, LivenError>;
@@ -200,6 +218,9 @@ impl WireError {
             LivenError::SegmentLockTimeout { .. } => "segment_lock_timeout",
             LivenError::StrictCrcMismatch { .. } => "strict_crc_mismatch",
             LivenError::RecoveryRequired { .. } => "recovery_required",
+            LivenError::UnsupportedFormatVersion { .. } => "unsupported_format_version",
+            LivenError::CorruptSegmentHeader { .. } => "corrupt_segment_header",
+            LivenError::SegmentIdMismatch { .. } => "segment_id_mismatch",
         }
     }
 

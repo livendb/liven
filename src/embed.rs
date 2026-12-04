@@ -19,6 +19,9 @@ pub struct LivenConfig {
     pub max_index_ram_mb: usize,
     /// Maximum segment file size in megabytes. Default: 16.
     pub max_segment_mb: usize,
+    /// On-disk segment format for newly created files. Default: 2.
+    /// `1` keeps writing headerless segments for one release.
+    pub format_version: u8,
     /// Maximum number of cached file descriptors. Default: 64.
     pub max_open_fds: usize,
     /// Broadcast channel capacity for real-time subscriptions. Default: 4096.
@@ -56,6 +59,7 @@ impl Default for LivenConfig {
             max_streams: 32,
             max_index_ram_mb,
             max_segment_mb: 16,
+            format_version: 2,
             max_open_fds: 64,
             broadcast_capacity: 4096,
             compaction_threshold_segments: 4,
@@ -105,7 +109,7 @@ impl Liven {
         // Supplying the limits up front lets recovery honour them, so a database
         // larger than the standalone defaults can be reopened (see
         // StorageEngine::new_with_limits).
-        let mut engine = StorageEngine::new_with_tuning(
+        let mut engine = StorageEngine::new_with_tuning_and_format(
             path,
             segment_size,
             crate::storage::RecoveryMode::Default,
@@ -116,6 +120,7 @@ impl Liven {
             config.broadcast_capacity,
             config.commit_drain_window_us,
             config.commit_max_batch_size,
+            config.format_version,
         )?;
         engine.set_max_scan_results(config.max_scan_results);
         engine.set_index_high_water_percent(config.index_high_water_percent);

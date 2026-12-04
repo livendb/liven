@@ -50,6 +50,11 @@ pub struct RecoveryReport {
     pub salvaged_frames: usize,
     /// New normal-range segments written to hold salvaged frames.
     pub salvage_segments: Vec<(u64, PathBuf)>,
+    /// Keys whose newest frame was discarded with a truncated tail. Each entry
+    /// is `(label, segment_id, offset)`. An older version of the key (if any)
+    /// is removed from the index so a stale value or a deleted key cannot be
+    /// resurrected.
+    pub dropped_keys: Vec<(String, u64, u64)>,
     /// Whether any recovery action was taken (false for clean startups).
     pub had_issues: bool,
 }
@@ -111,6 +116,129 @@ impl PositionalReader for File {
 /// This makes the two ID spaces structurally disjoint instead of relying on
 /// counter seeding.
 const COMPACTION_ID_BASE: u64 = u64::MAX / 2;
+
+/// Magic at the start of a v2 segment file.
+pub const SEGMENT_MAGIC: [u8; 8] = *b"LIVENv2\0";
+/// Fixed v2 segment header length.
+pub const SEGMENT_HEADER_LEN: u64 = 64;
+/// On-disk segment format version written by this build.
+pub const SEGMENT_VERSION: u16 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentFormat {
+    /// Headerless 0.1.x file; frames start at offset 0.
+    V1,
+    /// Versioned file; frames start after the 64-byte header.
+    V2,
+    /// A v2 file whose header was torn by a crash before any frame could be
+    /// written. Safe to reset: no frame can exist before the fixed header.
+    V2TornHeader,
+}
+
+/// The v2 segment header. Layout (big-endian, 64 bytes):
+/// `magic[8] | version[u16] | header_len[u16] | flags[u32] | segment_id[u64]
+///  | created_ms[i64] | key_id[16] | suite_id[u16] | reserved[u16]
+///  | header_crc32[u32] | pad[8]`.
+#[derive(Debug, Clone, Copy)]
+struct SegmentHeaderV2 {
+    flags: u32,
+    segment_id: u64,
+    created_ms: i64,
+    key_id: [u8; 16],
+    suite_id: u16,
+}
+
+impl SegmentHeaderV2 {
+    fn new(segment_id: u64) -> Self {
+        let created_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        Self {
+            flags: 0,
+            segment_id,
+            created_ms,
+            key_id: [0u8; 16],
+            suite_id: 0,
+        }
+    }
+
+    fn encode(&self) -> [u8; 64] {
+        let mut buf = [0u8; 64];
+        buf[0..8].copy_from_slice(&SEGMENT_MAGIC);
+        buf[8..10].copy_from_slice(&SEGMENT_VERSION.to_be_bytes());
+        buf[10..12].copy_from_slice(&(SEGMENT_HEADER_LEN as u16).to_be_bytes());
+        buf[12..16].copy_from_slice(&self.flags.to_be_bytes());
+        buf[16..24].copy_from_slice(&self.segment_id.to_be_bytes());
+        buf[24..32].copy_from_slice(&self.created_ms.to_be_bytes());
+        buf[32..48].copy_from_slice(&self.key_id);
+        buf[48..50].copy_from_slice(&self.suite_id.to_be_bytes());
+        // 50..52 reserved (zero)
+        let crc = crc32fast::hash(&buf[..52]);
+        buf[52..56].copy_from_slice(&crc.to_be_bytes());
+        // 56..64 padding (zero)
+        buf
+    }
+}
+
+/// Detect a segment's format and the first frame offset.
+///
+/// A file beginning with the v2 magic is **never** treated as v1. If its
+/// header is incomplete, corrupt, or an unsupported version, this fails closed
+/// so recovery cannot mistake it for a torn v1 tail and truncate it.
+fn detect_segment_format(
+    file: &File,
+    segment_id: u64,
+) -> crate::error::Result<(SegmentFormat, u64)> {
+    let len = file.metadata().map_err(LivenError::Io)?.len();
+    if len < SEGMENT_MAGIC.len() as u64 {
+        return Ok((SegmentFormat::V1, 0));
+    }
+    let mut magic = [0u8; 8];
+    file.read_exact_at(&mut magic, 0).map_err(LivenError::Io)?;
+    if magic != SEGMENT_MAGIC {
+        return Ok((SegmentFormat::V1, 0));
+    }
+    if len < SEGMENT_HEADER_LEN {
+        // A crash during header creation leaves a prefix of the magic. No
+        // frame can exist yet, so this is recoverable (reset to empty).
+        return Ok((SegmentFormat::V2TornHeader, 0));
+    }
+    let mut buf = [0u8; 64];
+    file.read_exact_at(&mut buf, 0).map_err(LivenError::Io)?;
+    let version = u16::from_be_bytes([buf[8], buf[9]]);
+    if version != SEGMENT_VERSION {
+        return Err(LivenError::UnsupportedFormatVersion {
+            segment_id,
+            detail: format!("version {version}"),
+        });
+    }
+    let header_len = u16::from_be_bytes([buf[10], buf[11]]) as u64;
+    if header_len != SEGMENT_HEADER_LEN {
+        return Err(LivenError::UnsupportedFormatVersion {
+            segment_id,
+            detail: format!("header_len {header_len}"),
+        });
+    }
+    let declared_crc = u32::from_be_bytes([buf[52], buf[53], buf[54], buf[55]]);
+    if crc32fast::hash(&buf[..52]) != declared_crc {
+        if len == SEGMENT_HEADER_LEN {
+            // Header-sized file with a torn CRC: no frames exist yet.
+            return Ok((SegmentFormat::V2TornHeader, 0));
+        }
+        return Err(LivenError::CorruptSegmentHeader { segment_id });
+    }
+    let declared_id = u64::from_be_bytes([
+        buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23],
+    ]);
+    if declared_id != segment_id {
+        return Err(LivenError::SegmentIdMismatch {
+            segment_id,
+            declared_id,
+        });
+    }
+    Ok((SegmentFormat::V2, SEGMENT_HEADER_LEN))
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct RetentionPolicy {
@@ -225,6 +353,9 @@ pub struct StorageEngine {
     /// Controls how corruption is handled during recovery.
     /// Default: RecoveryMode::Default.
     pub recovery_mode: RecoveryMode,
+    /// On-disk format for newly created segments (1 headerless, 2 versioned).
+    /// Existing files are detected independently and both are always readable.
+    pub format_version: u8,
     /// Timeout in seconds for advisory file locks during recovery.
     /// Default: 5. Set to 0 to disable (block indefinitely).
     pub lock_timeout_secs: u64,
@@ -374,6 +505,43 @@ impl StorageEngine {
         commit_drain_window_us: u64,
         commit_max_batch_size: usize,
     ) -> crate::error::Result<Self> {
+        Self::new_with_tuning_and_format(
+            data_dir,
+            max_segment_size,
+            recovery_mode,
+            max_streams,
+            max_index_ram_bytes,
+            max_fds,
+            max_connections,
+            broadcast_capacity,
+            commit_drain_window_us,
+            commit_max_batch_size,
+            2,
+        )
+    }
+
+    /// Like [`StorageEngine::new_with_tuning`], but chooses the on-disk format
+    /// for newly created segments (`1` headerless, `2` versioned header).
+    /// Existing segments are always detected per file.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_tuning_and_format<P: AsRef<Path>>(
+        data_dir: P,
+        max_segment_size: u64,
+        recovery_mode: RecoveryMode,
+        max_streams: usize,
+        max_index_ram_bytes: u64,
+        max_fds: usize,
+        max_connections: usize,
+        broadcast_capacity: usize,
+        commit_drain_window_us: u64,
+        commit_max_batch_size: usize,
+        format_version: u8,
+    ) -> crate::error::Result<Self> {
+        if !matches!(format_version, 1 | 2) {
+            return Err(LivenError::Config(format!(
+                "storage.format_version = {format_version}: only 1 and 2 are supported"
+            )));
+        }
         let path = data_dir.as_ref().to_path_buf();
         ensure_data_dir(&path)?;
 
@@ -455,6 +623,7 @@ impl StorageEngine {
             commit_drain_window_us,
             commit_max_batch_size,
             recovery_mode,
+            format_version,
             lock_timeout_secs: 5,
             recovery_report: None,
             max_normal_segment_id: 0,
@@ -516,6 +685,7 @@ impl StorageEngine {
         let flusher_timestamp_indexes = engine.timestamp_indexes.clone();
         let flusher_drain_window_us = engine.commit_drain_window_us;
         let flusher_max_batch = engine.commit_max_batch_size;
+        let flusher_format = engine.format_version;
 
         let flusher_handle = std::thread::spawn(move || {
             run_flusher_loop(
@@ -543,6 +713,7 @@ impl StorageEngine {
                 flusher_timestamp_indexes,
                 flusher_drain_window_us,
                 flusher_max_batch,
+                flusher_format,
             );
         });
 
@@ -638,6 +809,7 @@ impl StorageEngine {
             commit_drain_window_us: 5000,
             commit_max_batch_size: 2048,
             recovery_mode: mode,
+            format_version: 2,
             lock_timeout_secs: 5,
             recovery_report: None,
             max_normal_segment_id: 0,
@@ -739,8 +911,22 @@ impl StorageEngine {
         for (segment_id, path) in &segments {
             let mut file = File::open(path).map_err(LivenError::Io)?;
             self.lock_segment_with_timeout(&mut file, *segment_id, path)?;
+            let (format, frame_start) = detect_segment_format(&file, *segment_id)?;
 
-            let file_len = file.metadata().map_err(LivenError::Io)?.len();
+            let mut file_len = file.metadata().map_err(LivenError::Io)?.len();
+            if format == SegmentFormat::V2TornHeader {
+                // A torn header precedes every frame. Nothing was acknowledged
+                // in this file, so reset it and let the active path rewrite the
+                // header. `file` is read-only; use a write handle.
+                let w = OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .map_err(LivenError::Io)?;
+                w.set_len(0).map_err(LivenError::Io)?;
+                w.sync_all().map_err(LivenError::Io)?;
+                pl_truncate_sync(path, 0);
+                file_len = 0;
+            }
             if file_len == 0 {
                 file.unlock().map_err(LivenError::Io)?;
                 if *segment_id < COMPACTION_ID_BASE {
@@ -748,7 +934,7 @@ impl StorageEngine {
                 }
                 continue;
             }
-            let mut offset = 0;
+            let mut offset = frame_start;
             let mut header_buf = [0u8; 26];
             // Highest complete seq in this segment (header + payload fits).
             // Mirrors the removed `segment_scan_summary` and feeds active-id
@@ -1042,7 +1228,17 @@ impl StorageEngine {
             sync_data_dir(&self.data_dir).map_err(LivenError::Io)?;
         }
 
-        let active_len = file.metadata().map_err(LivenError::Io)?.len();
+        let mut active_len = file.metadata().map_err(LivenError::Io)?.len();
+        if active_len == 0 && self.format_version == 2 {
+            // Fresh (or header-only-crash) active segment: write the v2 header
+            // before any frame can be acknowledged.
+            let header = SegmentHeaderV2::new(active_id).encode();
+            let mut writer = &file;
+            writer.write_all(&header).map_err(LivenError::Io)?;
+            file.sync_data().map_err(LivenError::Io)?;
+            pl_write(&active_path, 0, SEGMENT_HEADER_LEN);
+            active_len = SEGMENT_HEADER_LEN;
+        }
 
         let mut active_file_guard = self.active_file.lock().unwrap();
         let mut active_size_guard = self.active_size.lock().unwrap();
@@ -1066,6 +1262,12 @@ impl StorageEngine {
                 warn!(
                     "  Skipped segment {} (corrupted at offset {}, ~{} keys affected)",
                     seg_id, off, keys
+                );
+            }
+            for (key, seg_id, off) in &report.dropped_keys {
+                warn!(
+                    "  Dropped key '{}' (newest frame at segment {} offset {})",
+                    key, seg_id, off
                 );
             }
             for backup in &report.repair_backups {
@@ -1143,6 +1345,18 @@ impl StorageEngine {
                 report,
             )? {
                 TearDecision::Truncate { offset: t, marker } => {
+                    // The frame at the tear offset is the newest version of its
+                    // key and is about to be discarded. For an *inactive*
+                    // segment (repair) an older indexed version would otherwise
+                    // be resurrected, so drop the key and report it. Active
+                    // torn tails keep the previous behaviour: the torn frame
+                    // was never acknowledged, so an older value stays live.
+                    if !is_active
+                        && tear.kind != TearKind::Trailing
+                        && let Some(label) = extract_key_at(&file, tear.file_len, tear.offset)
+                    {
+                        self.drop_truncated_key(&label, tear.segment_id, tear.offset, report);
+                    }
                     match tear.kind {
                         TearKind::Header => warn!(
                             "Torn header at offset {} in segment {} ({} bytes discarded). Truncating to {}.",
@@ -1355,6 +1569,22 @@ impl StorageEngine {
             });
         }
 
+        // Default mode must fail closed for mid-file corruption in an inactive
+        // segment: truncating it here could drop acknowledged keys. Only an
+        // explicit `--repair` pass may truncate or salvage it.
+        if !is_active
+            && matches!(kind, TearKind::Crc | TearKind::Parse)
+            && self.recovery_mode != RecoveryMode::Repair
+        {
+            let keys = extract_key_at(file, file_len, tear_offset).unwrap_or_default();
+            return Err(LivenError::RecoveryRequired {
+                segment_id,
+                offset: tear_offset,
+                stranded: 0,
+                keys,
+            });
+        }
+
         // Inactive segments with a torn header/payload are left on disk and
         // simply stop contributing frames; those tears are always at EOF, so
         // no valid frame is discarded. CRC/parse failures are different: they
@@ -1383,6 +1613,36 @@ impl StorageEngine {
         })
     }
 
+    /// Removes any indexed older version of a key whose newest frame is being
+    /// discarded with a truncated tail, and records the loss. Without this an
+    /// earlier value would be resurrected, and a deleted key could reappear.
+    fn drop_truncated_key(
+        &mut self,
+        label: &str,
+        segment_id: u64,
+        offset: u64,
+        report: &mut RecoveryReport,
+    ) {
+        if let Some(entry) = self.skipmap.remove(label) {
+            let pointer = *entry.value();
+            {
+                let guard = self.timestamp_indexes.lock().unwrap();
+                for index in guard.values() {
+                    if index.remove(pointer.timestamp, pointer.seq_id) {
+                        self.index_ram_bytes
+                            .fetch_sub(TIMESTAMP_INDEX_NODE_BYTES, Ordering::SeqCst);
+                        break;
+                    }
+                }
+            }
+            self.index_ram_bytes
+                .fetch_sub(primary_charge(label), Ordering::SeqCst);
+        }
+        report
+            .dropped_keys
+            .push((label.to_string(), segment_id, offset));
+    }
+
     fn next_salvage_id(&self) -> crate::error::Result<u64> {
         let mut id = self.max_normal_segment_id.saturating_add(1).max(1);
         while self.segment_path(id).exists() {
@@ -1407,7 +1667,12 @@ impl StorageEngine {
         frames: &[StrandedFrame],
         report: &mut RecoveryReport,
     ) -> crate::error::Result<(u64, PathBuf)> {
-        let total_len: u64 = frames.iter().map(|f| f.len).sum();
+        let header_len = if self.format_version == 2 {
+            SEGMENT_HEADER_LEN
+        } else {
+            0
+        };
+        let total_len: u64 = header_len + frames.iter().map(|f| f.len).sum::<u64>();
         let marker = salvage_marker_path(source, tear_offset);
         let existing = read_salvage_marker(&marker);
 
@@ -1430,6 +1695,10 @@ impl StorageEngine {
                 .open(&target_path)
                 .map_err(LivenError::Io)?;
             pl_create(&target_path);
+            if self.format_version == 2 {
+                let header = SegmentHeaderV2::new(target_id).encode();
+                out.write_all(&header).map_err(LivenError::Io)?;
+            }
             let mut buf = vec![0u8; 64 * 1024];
             for frame in frames {
                 let mut read = 0u64;
@@ -2175,8 +2444,12 @@ impl StorageEngine {
                     return Err(e);
                 }
             };
+            let (format, frame_start) = detect_segment_format(&file, *segment_id)?;
+            if format == SegmentFormat::V2TornHeader {
+                continue;
+            }
             let file_len = file.metadata().map_err(LivenError::Io)?.len();
-            let mut offset = 0;
+            let mut offset = frame_start;
 
             while offset + 26 <= file_len && records.len() < effective_limit {
                 // Read the fixed header. When scoping, read a payload prefix in the
@@ -2366,7 +2639,14 @@ impl StorageEngine {
         comp_file.lock_exclusive().map_err(LivenError::Io)?;
         test_crash_point("after_create");
 
-        let mut offset = 0u64;
+        let mut offset = if self.format_version == 2 {
+            let header = SegmentHeaderV2::new(compacted_segment_id).encode();
+            comp_file.write_all(&header).map_err(LivenError::Io)?;
+            pl_write(&compacted_path, 0, SEGMENT_HEADER_LEN);
+            SEGMENT_HEADER_LEN
+        } else {
+            0u64
+        };
 
         // Group rewritten pointers to batch updates: (old, new) so the swap can
         // verify the entry still points at the frame we read.
@@ -3248,6 +3528,7 @@ fn run_flusher_loop(
     timestamp_indexes: Arc<Mutex<HashMap<String, Arc<timestamp_index::TimestampIndex>>>>,
     drain_window_us: u64,
     max_batch: usize,
+    format_version: u8,
 ) {
     // Solo-caller fast path: if the channel is empty after a short check,
     // flush immediately instead of waiting out the full drain window.
@@ -3321,6 +3602,7 @@ fn run_flusher_loop(
             &high_water_reached,
             &flush_fsyncs,
             &timestamp_indexes,
+            format_version,
         ) {
             // Notify all waiting entries of the failure
             for entry in batch.drain(..) {
@@ -3375,6 +3657,7 @@ fn execute_batch_append(
     high_water_reached: &Arc<AtomicBool>,
     flush_fsyncs: &Arc<AtomicU64>,
     timestamp_indexes: &Arc<Mutex<HashMap<String, Arc<timestamp_index::TimestampIndex>>>>,
+    format_version: u8,
 ) -> crate::error::Result<()> {
     let mut active_file_guard = active_file.lock().unwrap();
     let mut active_size_guard = active_size.lock().unwrap();
@@ -3753,6 +4036,15 @@ fn execute_batch_append(
             })?;
         pl_create(&new_path);
         test_crash_point("rollover_after_create");
+        if format_version == 2 {
+            let header = SegmentHeaderV2::new(new_active_id).encode();
+            let mut writer = &file;
+            writer.write_all(&header).map_err(|e| {
+                failed.store(true, Ordering::SeqCst);
+                LivenError::Io(e)
+            })?;
+            pl_write(&new_path, 0, SEGMENT_HEADER_LEN);
+        }
         // Persist the directory entry before acknowledging records written into
         // this segment; otherwise a crash can lose the file (and the writes).
         sync_data_dir(data_dir).map_err(|e| {
@@ -3762,7 +4054,11 @@ fn execute_batch_append(
         test_crash_point("rollover_after_dir_sync");
 
         *active_file_guard = Some(file);
-        *active_size_guard = 0;
+        *active_size_guard = if format_version == 2 {
+            SEGMENT_HEADER_LEN
+        } else {
+            0
+        };
         info!("Rolled over to new active segment: {}", new_active_id);
     }
 
@@ -4271,8 +4567,18 @@ fn segment_is_fully_expired(
     policy: &RetentionPolicy,
 ) -> crate::error::Result<bool> {
     let mut file = File::open(path).map_err(LivenError::Io)?;
+    let segment_id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let (format, frame_start) = detect_segment_format(&file, segment_id)?;
+    if format == SegmentFormat::V2TornHeader {
+        // Conservative: never expire a segment we cannot parse.
+        return Ok(false);
+    }
     let file_len = file.metadata().map_err(LivenError::Io)?.len();
-    let mut offset = 0u64;
+    let mut offset = frame_start;
     let mut header = [0u8; 26];
     let mut saw_live_frame = false;
 
@@ -4387,6 +4693,7 @@ mod ack_tests {
             &high_water,
             &fsyncs,
             &timestamp_indexes,
+            2,
         )
         .unwrap();
 
