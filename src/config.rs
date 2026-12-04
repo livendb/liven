@@ -104,6 +104,10 @@ pub struct LimitsConfig {
     /// Usage percentage at which the index high-water metric flips.
     #[serde(default = "default_index_high_water_percent")]
     pub index_high_water_percent: u8,
+    /// Dedicated scan-decryption thread count. `0` (default) uses a
+    /// conservative auto value. Never uses Rayon's global pool.
+    #[serde(default)]
+    pub scan_threads: usize,
 }
 
 fn default_limits() -> LimitsConfig {
@@ -118,6 +122,7 @@ fn default_limits() -> LimitsConfig {
         max_segment_size_mb: 16,
         max_scan_results: 100_000,
         index_high_water_percent: 90,
+        scan_threads: 0,
     }
 }
 
@@ -681,6 +686,7 @@ impl AppConfig {
                 max_segment_size_mb: max_segment_mb,
                 max_scan_results: 100_000,
                 index_high_water_percent: 90,
+                scan_threads: 0,
             },
             security: SecurityConfig {
                 mode: "none".to_string(),

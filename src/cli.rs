@@ -63,7 +63,7 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
 }
 
 /// Open the configured key provider (local master key or Vault Transit).
-#[cfg(all(feature = "crypto", feature = "server"))]
+#[cfg(feature = "crypto")]
 fn open_configured_cipher(
     config: &liven::config::AppConfig,
     data_directory: &str,
@@ -685,6 +685,31 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 warn!("{}", warning);
             }
 
+            // Restrictive filesystem permissions are part of the server's
+            // security baseline. Production refuses, development warns.
+            let mut key_paths = vec![Path::new(data_directory).join("liven.key")];
+            if let Some(p) = &config.security.encryption.master_key_path {
+                key_paths.push(PathBuf::from(p));
+            }
+            if let Some(vault) = &config.security.encryption.vault {
+                if let Some(p) = &vault.manifest_mac_key_path {
+                    key_paths.push(PathBuf::from(p));
+                }
+                if let Some(p) = &vault.token_file {
+                    key_paths.push(PathBuf::from(p));
+                }
+            }
+            let allow_insecure = std::env::var("LIVEN_ALLOW_INSECURE").as_deref() == Ok("1");
+            let production = config.server.environment == "production";
+            for issue in liven::security::inspect_permissions(Path::new(data_directory), &key_paths)
+            {
+                if production && !allow_insecure {
+                    eprintln!("refusing to start: {}", issue.message);
+                    exit(1);
+                }
+                warn!("{}", issue.message);
+            }
+
             // Save PID of the current process
             let current_pid = std::process::id();
             fs::write(get_pid_file(), current_pid.to_string())?;
@@ -720,7 +745,8 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 .broadcast_capacity(config.server.broadcast_capacity)
                 .commit_drain_window_us(5_000)
                 .commit_max_batch_size(2_048)
-                .format_version(config.storage.format_version);
+                .format_version(config.storage.format_version)
+                .scan_threads(config.limits.scan_threads);
 
             let encryption_mode =
                 liven::cipher::EncryptionMode::parse(&config.security.encryption.mode)
@@ -1119,6 +1145,25 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     exit(1);
                 }
             };
+            #[cfg_attr(not(feature = "crypto"), allow(unused_variables))]
+            let import_mode =
+                liven::cipher::EncryptionMode::parse(&config.security.encryption.mode)
+                    .unwrap_or(liven::cipher::EncryptionMode::Off);
+            #[cfg(feature = "crypto")]
+            let import_cipher: Option<Arc<dyn liven::cipher::Cipher>> =
+                if import_mode == liven::cipher::EncryptionMode::Off {
+                    None
+                } else {
+                    match open_configured_cipher(&config, &config.storage.data_directory) {
+                        Ok(c) => Some(c),
+                        Err(e) => {
+                            println!("\x1b[31m❌ Encryption key error: {}\x1b[0m", e);
+                            exit(1);
+                        }
+                    }
+                };
+            #[cfg(not(feature = "crypto"))]
+            let import_cipher: Option<Arc<dyn liven::cipher::Cipher>> = None;
             let db_addr = format!("{}:{}", config.server.host, config.server.db_port);
             let mut client = if let Some(key) = auth_key {
                 let full_addr = format!("{}?auth_key={}", db_addr, key);
@@ -1226,8 +1271,12 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 // Perform the actual import
-                match liven::import_export::import_jsonl_file(&mut client, Path::new(&file_path))
-                    .await
+                match liven::import_export::import_jsonl_file(
+                    &mut client,
+                    Path::new(&file_path),
+                    import_cipher.as_deref(),
+                )
+                .await
                 {
                     Ok(stats) => {
                         println!(
@@ -1254,8 +1303,12 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     exit(0);
                 }
 
-                match liven::import_export::import_binary_file(&mut client, Path::new(&file_path))
-                    .await
+                match liven::import_export::import_binary_file(
+                    &mut client,
+                    Path::new(&file_path),
+                    import_cipher.as_deref(),
+                )
+                .await
                 {
                     Ok(stats) => {
                         println!(
@@ -1336,6 +1389,27 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     exit(1);
                 }
             };
+            let export_mode =
+                liven::cipher::EncryptionMode::parse(&config.security.encryption.mode)
+                    .unwrap_or(liven::cipher::EncryptionMode::Off);
+            let allow_plaintext_export = args.contains(&"--allow-plaintext-export".to_string());
+            #[cfg(feature = "crypto")]
+            let export_cipher: Option<Arc<dyn liven::cipher::Cipher>> =
+                if export_mode == liven::cipher::EncryptionMode::Off || allow_plaintext_export {
+                    None
+                } else {
+                    match open_configured_cipher(&config, &config.storage.data_directory) {
+                        Ok(c) => Some(c),
+                        Err(e) => {
+                            println!("\x1b[31m❌ Encryption key error: {}\x1b[0m", e);
+                            exit(1);
+                        }
+                    }
+                };
+            #[cfg(not(feature = "crypto"))]
+            let export_cipher: Option<Arc<dyn liven::cipher::Cipher>> = None;
+            let require_encrypted =
+                export_mode == liven::cipher::EncryptionMode::Required && !allow_plaintext_export;
             let db_addr = format!("{}:{}", config.server.host, config.server.db_port);
             let mut client = if let Some(ref key) = auth_key {
                 let full_addr = format!("{}?auth_key={}", db_addr, key);
@@ -1459,6 +1533,8 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                         &mut client,
                         target_stream,
                         Path::new(&stream_file_path),
+                        export_cipher.as_deref(),
+                        require_encrypted,
                     )
                     .await
                     {
@@ -1479,6 +1555,8 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                         &mut client,
                         target_stream,
                         Path::new(&stream_file_path),
+                        export_cipher.as_deref(),
+                        require_encrypted,
                     )
                     .await
                     {

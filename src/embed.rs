@@ -51,6 +51,9 @@ pub struct LivenConfig {
     pub commit_max_batch_size: usize,
     /// Index usage percentage at which the high-water metric flips. Default: 90.
     pub index_high_water_percent: u8,
+    /// Dedicated scan-decryption thread count. `0` (default) uses a
+    /// conservative auto value; scans never use Rayon's global pool.
+    pub scan_threads: usize,
     /// Fallback retention max-age in seconds. `0` disables retention.
     pub retention_default_secs: u64,
     /// Per-stream retention overrides in seconds.
@@ -94,6 +97,7 @@ impl Default for LivenConfig {
             commit_drain_window_us: 5000,
             commit_max_batch_size: 2048,
             index_high_water_percent: 90,
+            scan_threads: 0,
             retention_default_secs: 0,
             retention_streams: HashMap::new(),
             encryption_mode: crate::cipher::EncryptionMode::Off,
@@ -145,6 +149,9 @@ impl Liven {
         // larger than the standalone defaults can be reopened (see
         // StorageEngine::new_with_limits).
         let data_dir = path.as_ref().to_path_buf();
+        for issue in crate::security::inspect_permissions(&data_dir, &[]) {
+            tracing::warn!("{}", issue.message);
+        }
         #[cfg_attr(not(feature = "crypto"), allow(unused_mut))]
         let mut options = StorageOptions::new(&data_dir)
             .segment_size(segment_size)
@@ -159,7 +166,8 @@ impl Liven {
             .broadcast_capacity(config.broadcast_capacity)
             .commit_drain_window_us(config.commit_drain_window_us)
             .commit_max_batch_size(config.commit_max_batch_size)
-            .format_version(config.format_version);
+            .format_version(config.format_version)
+            .scan_threads(config.scan_threads);
 
         if config.encryption_mode.encrypts_writes() {
             #[cfg(feature = "crypto")]

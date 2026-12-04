@@ -226,6 +226,7 @@ async fn test_ztna_development_mode() {
             max_scan_results: 100_000,
 
             index_high_water_percent: 90,
+            scan_threads: 0,
         },
         security: SecurityConfig {
             mode: "none".to_string(),
@@ -313,6 +314,7 @@ async fn test_ztna_production_mode_cleartext_rejected() {
             max_scan_results: 100_000,
 
             index_high_water_percent: 90,
+            scan_threads: 0,
         },
         security: SecurityConfig {
             mode: "none".to_string(),
@@ -443,6 +445,7 @@ async fn test_ztna_production_mode_mtls_success_with_filtering() {
             max_scan_results: 100_000,
 
             index_high_water_percent: 90,
+            scan_threads: 0,
         },
         security: SecurityConfig {
             mode: "none".to_string(),

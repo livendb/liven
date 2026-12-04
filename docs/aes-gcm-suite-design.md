@@ -7,12 +7,18 @@ records the design so it can be implemented behind a feature flag if the
 ## Motivation
 
 On the Apple M4 (portable ChaCha20 + portable Poly1305) an encrypted point
-lookup or key-filtered query costs ~0.6–0.9 µs more than plaintext: **+58–62%**,
-far over the <10% budget. Full scans are ~+11% after parallelisation. On
-x86_64 the ChaCha20/Poly1305 backends auto-select AVX2, which should narrow the
-gap, but small per-record opens remain dominated by fixed AEAD cost.
-`aes-gcm` (RustCrypto) uses hardware AES/CLMUL intrinsics on x86_64 (AES-NI +
-PCLMULQDQ) and ARMv8 (AES + PMULL), with a pure-Rust fallback. No C dependency.
+lookup or key-filtered query costs ~0.6–0.9 µs more than plaintext
+(**+58–62%**). Full scans are ~+11% after parallelisation. On x86_64 the
+ChaCha20/Poly1305 backends auto-select AVX2, which should narrow the gap, but
+small per-record opens remain dominated by fixed AEAD cost. `aes-gcm`
+(RustCrypto) uses hardware AES/CLMUL intrinsics on x86_64 (AES-NI + PCLMULQDQ)
+and ARMv8 (AES + PMULL), with a pure-Rust fallback. No C dependency.
+
+**Budget change (approved):** the relative point-lookup/filtered-query budget
+was replaced by an **absolute** target: **≤2 µs added p99 latency for values
+≤1 KiB on Linux x86_64**. The relative 10% target was not achievable for small
+records with software AEAD. The new absolute target still needs a Linux x86_64
+run (see `.github/workflows/bench-crypto.yml`); it has not been validated yet.
 
 ## Suite and envelope
 
@@ -48,6 +54,11 @@ nonce = epoch[4] || seq_id[8]
   documented restore invariant, enforced by the Phase 2 restore path.
 - No per-frame RNG call: the nonce is derived, so it is deterministic across
   retries of the same seq_id (the frame is only written once).
+- **Known limitation:** a crash that loses a frame can reuse that frame's
+  `seq_id` on restart while the 32-bit random epoch is re-drawn, giving a
+  ~2^-32 nonce-reuse probability per such event. Any future version must use a
+  stronger scheme (e.g. a persisted per-DEK monotonic counter or an epoch
+  stored durably with the key) before AES-GCM is enabled by default.
 
 Rejected alternative: random 96-bit nonces. With 2^32 frames under one key the
 collision probability is ~2^-33, which is not acceptable for a durable store.

@@ -1,9 +1,10 @@
+use crate::cipher::{AEAD_TAG_LEN, AadContext, Cipher, ENVELOPE_PREFIX_LEN};
 use crate::types::DataValue;
 use base64::{Engine as _, engine::general_purpose};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead};
 use std::path::Path;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -42,6 +43,88 @@ pub struct BinaryExport {
 }
 
 pub const BINARY_MAGIC: &[u8] = b"LIVEN01";
+
+/// Encrypted export container magic (distinct from the plaintext binary magic).
+pub const EXPORT_MAGIC: &[u8; 8] = b"LIVENX01";
+pub const EXPORT_VERSION: u8 = 1;
+pub const EXPORT_FORMAT_JSONL: u8 = 1;
+pub const EXPORT_FORMAT_BINARY: u8 = 2;
+/// Tenant used to select the DEK for export encryption.
+const EXPORT_TENANT: &str = "liven/export";
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// True when `data` is an encrypted export container.
+pub fn is_encrypted_export(data: &[u8]) -> bool {
+    data.starts_with(EXPORT_MAGIC)
+}
+
+/// Encrypt `plaintext` into the export container. The header fields are bound
+/// as AAD, so a tampered format/version/timestamp fails authentication.
+pub fn encrypt_export(
+    cipher: &dyn Cipher,
+    format: u8,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, String> {
+    let created_at = now_secs();
+    let envelope_len = ENVELOPE_PREFIX_LEN + plaintext.len() + AEAD_TAG_LEN;
+    let aad = AadContext {
+        seq_id: created_at as u64,
+        timestamp: created_at,
+        type_tag: format,
+        flags: 0,
+        payload_len: envelope_len as u32,
+        metadata: &[],
+    };
+    let envelope = cipher
+        .encrypt(EXPORT_TENANT, &aad, plaintext)
+        .map_err(|e| format!("export encryption failed: {e}"))?;
+    let mut out = Vec::with_capacity(18 + envelope.len());
+    out.extend_from_slice(EXPORT_MAGIC);
+    out.push(EXPORT_VERSION);
+    out.push(format);
+    out.extend_from_slice(&created_at.to_be_bytes());
+    out.extend_from_slice(&envelope);
+    Ok(out)
+}
+
+/// Decrypt an export container, returning `(format, plaintext)`.
+pub fn decrypt_export(cipher: &dyn Cipher, data: &[u8]) -> Result<(u8, Vec<u8>), String> {
+    if data.len() < 18 + ENVELOPE_PREFIX_LEN + AEAD_TAG_LEN {
+        return Err("encrypted export is too short".to_string());
+    }
+    if !data.starts_with(EXPORT_MAGIC) {
+        return Err("not an encrypted export".to_string());
+    }
+    let version = data[8];
+    if version != EXPORT_VERSION {
+        return Err(format!("unsupported encrypted export version {version}"));
+    }
+    let format = data[9];
+    let created_at = i64::from_be_bytes(
+        data[10..18]
+            .try_into()
+            .map_err(|_| "bad export timestamp".to_string())?,
+    );
+    let envelope = &data[18..];
+    let aad = AadContext {
+        seq_id: created_at as u64,
+        timestamp: created_at,
+        type_tag: format,
+        flags: 0,
+        payload_len: envelope.len() as u32,
+        metadata: &[],
+    };
+    let plaintext = cipher
+        .decrypt(&aad, envelope)
+        .map_err(|e| format!("export decryption failed: {e}"))?;
+    Ok((format, plaintext))
+}
 
 /// Convert JSON value to DataValue, handling base64 encoding for binary data
 pub fn json_to_datavalue_with_base64(json: serde_json::Value) -> Result<DataValue, String> {
@@ -254,9 +337,25 @@ pub async fn check_stream_conflicts(
 pub async fn import_jsonl_file(
     client: &mut crate::client::LivenClient,
     path: &Path,
+    cipher: Option<&dyn Cipher>,
 ) -> Result<ImportStats, String> {
-    let file = fs::File::open(path).map_err(|e| format!("Failed to open file: {}", e))?;
-    let reader = io::BufReader::new(file);
+    let raw = fs::read(path).map_err(|e| format!("Failed to open file: {}", e))?;
+    let bytes = if is_encrypted_export(&raw) {
+        let Some(cipher) = cipher else {
+            return Err(
+                "encrypted export: configure the encryption key (security.encryption) to import it"
+                    .to_string(),
+            );
+        };
+        let (format, plaintext) = decrypt_export(cipher, &raw)?;
+        if format != EXPORT_FORMAT_JSONL {
+            return Err("encrypted export is not JSONL format".to_string());
+        }
+        plaintext
+    } else {
+        raw
+    };
+    let reader = io::BufReader::new(io::Cursor::new(bytes));
 
     let mut imported_count = 0;
     let skipped_count = 0;
@@ -326,6 +425,8 @@ pub async fn export_jsonl_file(
     client: &mut crate::client::LivenClient,
     stream_name: &str,
     path: &Path,
+    cipher: Option<&dyn Cipher>,
+    require_encrypted: bool,
 ) -> Result<usize, String> {
     let query = format!("from(\"{}\")", stream_name);
     let records = match client.query(&query).await {
@@ -333,8 +434,7 @@ pub async fn export_jsonl_file(
         Err(e) => return Err(format!("Failed to query stream '{}': {}", stream_name, e)),
     };
 
-    let mut file = fs::File::create(path).map_err(|e| format!("Failed to create file: {}", e))?;
-
+    let mut plain = Vec::new();
     for record in &records {
         let json_record = serde_json::json!({
             "stream": record.stream_name,
@@ -344,10 +444,22 @@ pub async fn export_jsonl_file(
             "flags": record.flags,
             "value": datavalue_to_json(&record.value)
         });
-
-        writeln!(file, "{}", json_record).map_err(|e| format!("Failed to write to file: {}", e))?;
+        serde_json::to_writer(&mut plain, &json_record)
+            .map_err(|e| format!("Failed to serialize export: {}", e))?;
+        plain.push(b'\n');
     }
 
+    let data = match cipher {
+        Some(cipher) => encrypt_export(cipher, EXPORT_FORMAT_JSONL, &plain)?,
+        None if require_encrypted => {
+            return Err(
+                "plaintext export refused while encryption mode is 'required'; pass --allow-plaintext-export to override"
+                    .to_string(),
+            );
+        }
+        None => plain,
+    };
+    fs::write(path, data).map_err(|e| format!("Failed to create file: {}", e))?;
     Ok(records.len())
 }
 
@@ -356,6 +468,8 @@ pub async fn export_binary_file(
     client: &mut crate::client::LivenClient,
     stream_name: &str,
     path: &Path,
+    cipher: Option<&dyn Cipher>,
+    require_encrypted: bool,
 ) -> Result<usize, String> {
     let query = format!("from(\"{}\")", stream_name);
     let records = match client.query(&query).await {
@@ -400,7 +514,17 @@ pub async fn export_binary_file(
     let checksum = crc32fast::hash(&data[checksum_pos + 4..]);
     data[checksum_pos..checksum_pos + 4].copy_from_slice(&checksum.to_be_bytes());
 
-    fs::write(path, &data).map_err(|e| format!("Failed to write binary file: {}", e))?;
+    let out = match cipher {
+        Some(cipher) => encrypt_export(cipher, EXPORT_FORMAT_BINARY, &data)?,
+        None if require_encrypted => {
+            return Err(
+                "plaintext export refused while encryption mode is 'required'; pass --allow-plaintext-export to override"
+                    .to_string(),
+            );
+        }
+        None => data,
+    };
+    fs::write(path, out).map_err(|e| format!("Failed to write binary file: {}", e))?;
 
     Ok(export.records.len())
 }
@@ -409,8 +533,24 @@ pub async fn export_binary_file(
 pub async fn import_binary_file(
     client: &mut crate::client::LivenClient,
     path: &Path,
+    cipher: Option<&dyn Cipher>,
 ) -> Result<ImportStats, String> {
-    let data = fs::read(path).map_err(|e| format!("Failed to read file: {}", e))?;
+    let raw = fs::read(path).map_err(|e| format!("Failed to read file: {}", e))?;
+    let data = if is_encrypted_export(&raw) {
+        let Some(cipher) = cipher else {
+            return Err(
+                "encrypted export: configure the encryption key (security.encryption) to import it"
+                    .to_string(),
+            );
+        };
+        let (format, plaintext) = decrypt_export(cipher, &raw)?;
+        if format != EXPORT_FORMAT_BINARY {
+            return Err("encrypted export is not binary format".to_string());
+        }
+        plaintext
+    } else {
+        raw
+    };
 
     // Verify magic bytes
     if data.len() < BINARY_MAGIC.len() + 4 {

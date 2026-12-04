@@ -40,6 +40,11 @@ directories keep opening; new segments use the versioned v2 format.
 - `StorageEngine::repair_with_cipher` gained an `accept_stale_risk: bool`
   argument. `RecoveryReport` gained `stale_risk_frames` and
   `LivenError::StaleRiskNotAccepted` (wire code `stale_risk_not_accepted`).
+- `import_export::{export_jsonl_file, export_binary_file}` gained
+  `cipher: Option<&dyn Cipher>` and `require_encrypted: bool`; the import
+  functions gained `cipher: Option<&dyn Cipher>`. Plaintext files remain
+  importable; encrypted exports use the new `LIVENX01` container. Code that
+  called the old signatures must pass `None, false` (import: `None`).
 
 ### Changed
 
@@ -157,16 +162,33 @@ directories keep opening; new segments use the versioned v2 format.
 - The keyed AEAD instance is cached per DEK, so the XChaCha20 key schedule is
   not repeated for every frame.
 - **Parallel reads.** `scan_live_stream` and the `vector_filter` /
-  `vector_search` stages use Rayon (pure Rust) with pre-resolved segment
-  handles. Full-scan encryption overhead fell to ~11% on the test machine;
-  point lookups and key-filtered queries remain ~+60%.
+  `vector_search` stages use a **dedicated, configurable Rayon pool**
+  (`scan_threads`, default auto `min(available_parallelism, 8)`), never the
+  global pool, so scans cannot starve the flusher or the async server. Segment
+  handles are resolved once per scan. Full-scan encryption overhead is ~0–11%
+  on the test machine; point lookups/key-filtered queries remain ~+60%.
 - **`--repair --accept-stale-risk`.** With `encrypt_metadata`, a corrupted
   inactive-segment frame cannot have its key identified. `--repair` now refuses
   (`StaleRiskNotAccepted`) unless the operator passes `--accept-stale-risk`;
   accepted frames are logged and listed in `RecoveryReport::stale_risk_frames`.
 - Benchmark backend findings and the proposed optional AES-256-GCM suite are in
   `bench-results/2026-12-04-phase1-crypto.md` and
-  `docs/aes-gcm-suite-design.md`.
+  `docs/aes-gcm-suite-design.md`. The point-lookup budget is now **absolute**
+  (≤2 µs added p99 for ≤1 KiB values on Linux x86_64); the design doc records
+  the 2^-32 nonce-reuse caveat of the proposed epoch scheme.
+- **Encrypted exports.** `export_jsonl_file` / `export_binary_file` encrypt the
+  whole export into a `LIVENX01` container when a cipher is supplied; in
+  `required` mode plaintext export is refused unless `--allow-plaintext-export`
+  is passed. Import auto-detects the container and needs the key.
+- **Server security baseline.** Auth remains on by default (`security.mode =
+  "auth_key"`). New data directories are created 0700; startup inspects the
+  data directory, `keys/`, master key, Vault token/MAC files and refuses in
+  `production` (or warns in development) on group/world-accessible modes unless
+  `LIVEN_ALLOW_INSECURE=1`.
+- Linux x86_64 write/read/encryption benchmarks: `scripts/run-bench-linux.sh`
+  and `.github/workflows/bench-crypto.yml`; reports land in `bench-results/`.
+  TLS provider trade-offs are documented in `docs/tls-provider-options.md`
+  (no provider change).
 
 ## [0.1.4] — unreleased
 

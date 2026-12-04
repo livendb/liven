@@ -434,6 +434,9 @@ pub struct StorageEngine {
     /// Repair-only: allow truncating a corrupted frame whose encrypted metadata
     /// makes its key unidentifiable (an older version may resurface).
     pub accept_stale_risk: bool,
+    /// Dedicated thread pool for scan decryption/read work. `None` when pool
+    /// construction failed (scans then run sequentially).
+    scan_pool: Option<Arc<rayon::ThreadPool>>,
     /// Optional cipher implementation (feature `crypto`). `None` means encrypted
     /// frames cannot be decrypted and are rejected with an actionable error.
     cipher: Option<Arc<dyn Cipher>>,
@@ -606,6 +609,7 @@ pub struct StorageOptions {
     format_version: u8,
     encryption_mode: EncryptionMode,
     encrypt_metadata: bool,
+    scan_threads: usize,
     cipher: Option<Arc<dyn Cipher>>,
     /// Benchmark/test only (feature `test-hooks`). `"always"` is the durable
     /// default; anything else skips the per-batch `sync_data`.
@@ -646,6 +650,7 @@ impl StorageOptions {
             format_version: 2,
             encryption_mode: EncryptionMode::Off,
             encrypt_metadata: false,
+            scan_threads: 0,
             cipher: None,
             #[cfg(feature = "test-hooks")]
             sync_mode: "always".to_string(),
@@ -758,6 +763,14 @@ impl StorageOptions {
         self
     }
 
+    /// Dedicated scan-decryption pool size. `0` (default) uses a conservative
+    /// auto value (`min(available_parallelism, 8)`), separate from Rayon's
+    /// global pool so scans cannot starve the flusher or async server.
+    pub fn scan_threads(mut self, n: usize) -> Self {
+        self.scan_threads = n;
+        self
+    }
+
     /// **Benchmark/test only.** `"always"` (the only durable setting) fsyncs
     /// before acknowledging; any other value skips the per-batch `sync_data` and
     /// must never be used outside `cargo bench`/tests.
@@ -783,6 +796,7 @@ impl StorageOptions {
             self.format_version,
             self.encryption_mode,
             self.encrypt_metadata,
+            self.scan_threads,
             self.cipher,
             {
                 #[cfg(feature = "test-hooks")]
@@ -926,6 +940,7 @@ impl StorageEngine {
             format_version,
             EncryptionMode::Off,
             false,
+            0,
             None,
             "always".to_string(),
         )
@@ -950,6 +965,7 @@ impl StorageEngine {
         format_version: u8,
         encryption_mode: EncryptionMode,
         encrypt_metadata: bool,
+        scan_threads: usize,
         cipher: Option<Arc<dyn Cipher>>,
         sync_mode: String,
     ) -> crate::error::Result<Self> {
@@ -973,6 +989,7 @@ impl StorageEngine {
         ensure_data_dir(&path)?;
 
         let max_scan_results: usize = 100_000;
+        let scan_pool = build_scan_pool(scan_threads);
 
         let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(max_connections));
         let (broadcast_tx, _) = broadcast::channel(broadcast_capacity);
@@ -1062,6 +1079,7 @@ impl StorageEngine {
             encryption_mode,
             encrypt_metadata,
             accept_stale_risk: false,
+            scan_pool,
             cipher,
             active_segment_v2: Arc::new(AtomicBool::new(false)),
             lock_timeout_secs: 5,
@@ -1381,6 +1399,7 @@ impl StorageEngine {
             encryption_mode: EncryptionMode::Off,
             encrypt_metadata: false,
             accept_stale_risk,
+            scan_pool: None,
             cipher,
             active_segment_v2: Arc::new(AtomicBool::new(false)),
             lock_timeout_secs: 5,
@@ -2881,6 +2900,11 @@ impl StorageEngine {
             .clone()
     }
 
+    /// Dedicated scan-decryption pool (never Rayon's global pool).
+    pub(crate) fn scan_pool(&self) -> Option<&rayon::ThreadPool> {
+        self.scan_pool.as_deref()
+    }
+
     /// Crypto-shred `tenant` (the root namespace component): destroy its key,
     /// drop every index entry under that namespace, force the active segment to
     /// roll over, then compact. After this returns, no frame for the tenant
@@ -3361,26 +3385,32 @@ impl StorageEngine {
             }
         }
 
-        let mut records: Vec<Record> = entries
-            .par_iter()
-            .with_min_len(512)
-            .filter_map(|(key, pointer)| {
-                self.frames_read.fetch_add(1, Ordering::Relaxed);
-                if let Some(file) = handles.get(&pointer.segment_id)
-                    && let Ok(r) = self.read_record_with_file(file, *pointer)
-                {
-                    return Some(r);
-                }
-                // Compaction may have relocated the record; retry once with a
-                // fresh pointer, and give up if it is gone.
-                let pointer = match self.skipmap.get(key) {
-                    Some(e) => *e.value(),
-                    None => return None,
-                };
-                self.frames_read.fetch_add(1, Ordering::Relaxed);
-                self.read_record(pointer).ok()
-            })
-            .collect();
+        let read_one = |key: &IndexKey, pointer: &LogPointer| -> Option<Record> {
+            self.frames_read.fetch_add(1, Ordering::Relaxed);
+            if let Some(file) = handles.get(&pointer.segment_id)
+                && let Ok(r) = self.read_record_with_file(file, *pointer)
+            {
+                return Some(r);
+            }
+            // Compaction may have relocated the record; retry once with a fresh
+            // pointer, and give up if it is gone.
+            let pointer = *self.skipmap.get(key)?.value();
+            self.frames_read.fetch_add(1, Ordering::Relaxed);
+            self.read_record(pointer).ok()
+        };
+        let mut records: Vec<Record> = match self.scan_pool.as_deref() {
+            Some(pool) => pool.install(|| {
+                entries
+                    .par_iter()
+                    .with_min_len(512)
+                    .filter_map(|(key, pointer)| read_one(key, pointer))
+                    .collect()
+            }),
+            None => entries
+                .iter()
+                .filter_map(|(key, pointer)| read_one(key, pointer))
+                .collect(),
+        };
 
         if records.len() >= self.max_scan_results && max_records > self.max_scan_results {
             return Err(LivenError::Query(format!(
@@ -4002,6 +4032,24 @@ fn pl_dir_sync(dir: &Path) {
 
 /// Create the data directory and, when it is new, persist its entry in the
 /// parent directory before any segment can be acknowledged.
+/// Build the dedicated scan pool. Never uses Rayon's global pool.
+fn build_scan_pool(threads: usize) -> Option<Arc<rayon::ThreadPool>> {
+    let n = if threads == 0 {
+        std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(2)
+            .clamp(1, 8)
+    } else {
+        threads.max(1)
+    };
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(n)
+        .thread_name(|i| format!("liven-scan-{i}"))
+        .build()
+        .ok()
+        .map(Arc::new)
+}
+
 fn ensure_data_dir(path: &Path) -> crate::error::Result<()> {
     // Record every missing level so each new directory entry can be made
     // durable in its parent, not just the leaf.
@@ -4015,6 +4063,13 @@ fn ensure_data_dir(path: &Path) -> crate::error::Result<()> {
         }
     }
     fs::create_dir_all(path).map_err(LivenError::Io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for dir in &missing {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+    }
     for dir in missing.iter().rev() {
         pl_create(dir);
         let parent = dir

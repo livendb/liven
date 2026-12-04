@@ -124,6 +124,7 @@ async fn test_auth_key_handshake_lifecycle() {
             max_scan_results: 100_000,
 
             index_high_water_percent: 90,
+            scan_threads: 0,
         },
         security: SecurityConfig {
             mode: "auth_key".to_string(),
@@ -264,6 +265,7 @@ async fn test_rest_auth_key_challenge_login_lifecycle() {
             max_scan_results: 100_000,
 
             index_high_water_percent: 90,
+            scan_threads: 0,
         },
         security: SecurityConfig {
             mode: "auth_key".to_string(),
@@ -687,6 +689,7 @@ async fn test_session_role_downgrade_takes_effect_immediately() {
             max_scan_results: 100_000,
 
             index_high_water_percent: 90,
+            scan_threads: 0,
         },
         security: SecurityConfig {
             mode: "auth_key".to_string(),
