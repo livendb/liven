@@ -55,6 +55,21 @@ directories keep opening; new segments use the versioned v2 format.
   and the segment key are required. Torn/garbage headers still surface as CRC
   tears (the check runs only for CRC-valid frames).
 
+### Encryption at rest (feature `crypto`, Phase 1 — in progress)
+
+- New `crypto` feature (pure Rust: `chacha20poly1305`, `hkdf`, `sha2`,
+  `zeroize`; no `-sys`/`cc`/`bindgen`).
+- `MasterKey` loading from `LIVEN_MASTER_KEY` (base64) or a key file; the
+  default path is outside the data directory and startup is refused if the key
+  resolves inside it unless `allow_master_key_in_data_dir` is set. See
+  `docs/threat-model.md`.
+- `KeyProvider` trait + `LocalKeyProvider` (HKDF-SHA256 KEK, XChaCha20-Poly1305
+  wrapping with a fresh 24-byte nonce; wrapped-DEK AAD binds index + tenant).
+- `KeyRegistry`: authoritative append-only manifest + per-key files with the
+  documented crash ordering (Create = key file fsync → manifest → use; Shred =
+  intent → delete → fsync dir → done). Per-tenant DEKs with `u32` indices;
+  `create_dek`, `dek`, `dek_for_tenant`, `active_for_tenant`, `shred`.
+
 ## [0.1.4] — unreleased
 
 Durability and upgrade release. **0.1.0–0.1.3 can lose acknowledged data** in the two situations

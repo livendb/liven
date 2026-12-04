@@ -34,6 +34,8 @@
 pub mod client;
 pub mod codec;
 pub mod config;
+#[cfg(feature = "crypto")]
+pub mod crypto;
 pub mod embed;
 pub mod error;
 pub mod executor;

@@ -52,6 +52,13 @@ server = [
 ]
 tui = ["dep:ratatui", "dep:crossterm"]
 tls = ["dep:tokio-rustls", "dep:rustls-pemfile", "dep:x509-parser"]
+# At-rest encryption (Phase 1). Pure-Rust crypto only.
+crypto = [
+    "dep:chacha20poly1305",
+    "dep:hkdf",
+    "dep:sha2",
+    "dep:zeroize",
+]
 
 
 [dependencies]
@@ -76,6 +83,12 @@ rand = "0.8.5"
 config = { version = "0.14.0", features = ["toml"] }
 blake3 = "1.5"
 base64 = "0.22.0"
+
+# At-rest encryption (feature = "crypto"); all RustCrypto, pure Rust.
+chacha20poly1305 = { version = "0.10", optional = true }
+hkdf = { version = "0.12", optional = true }
+sha2 = { version = "0.10", optional = true }
+zeroize = { version = "1", optional = true }
 
 # Server only
 axum = { version = "0.7.5", features = ["ws"], optional = true }
