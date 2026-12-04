@@ -283,15 +283,8 @@ fn shredded_tenant_bytes_are_purged_after_compaction() {
         .open()
         .unwrap();
 
-    let acme = engine.namespace(&["acme"]);
-    for i in 0..20 {
-        acme.insert(
-            "notes",
-            &format!("secret-key-{i}"),
-            DataValue::String(format!("secret-value-{i}")),
-        )
-        .unwrap();
-    }
+    // Write the other tenant first, then acme, so acme's newest frames live in
+    // the *active* segment at shred time. The purge must roll it over.
     let other = engine.namespace(&["other"]);
     for i in 0..200 {
         other
@@ -301,6 +294,15 @@ fn shredded_tenant_bytes_are_purged_after_compaction() {
                 DataValue::String(format!("value-{i}")),
             )
             .unwrap();
+    }
+    let acme = engine.namespace(&["acme"]);
+    for i in 0..20 {
+        acme.insert(
+            "notes",
+            &format!("secret-key-{i}"),
+            DataValue::String(format!("secret-value-{i}")),
+        )
+        .unwrap();
     }
 
     assert!(

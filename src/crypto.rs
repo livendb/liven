@@ -20,7 +20,7 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -441,11 +441,22 @@ enum ManifestEvent {
         tenant: String,
         at_ms: i64,
     },
+    /// The tenant's key is gone; its frames must still be physically purged
+    /// from segments. Cleared by `PurgeComplete`.
+    PurgePending {
+        tenant: String,
+        at_ms: i64,
+    },
+    PurgeComplete {
+        tenant: String,
+        at_ms: i64,
+    },
 }
 
 struct RegistryState {
     entries: Vec<KeyEntry>,
     next_index: u32,
+    pending_purges: HashSet<String>,
 }
 
 /// Authoritative registry of wrapped per-tenant DEKs.
@@ -491,6 +502,7 @@ impl KeyRegistry {
         let mut state = RegistryState {
             entries: Vec::new(),
             next_index: 1,
+            pending_purges: HashSet::new(),
         };
         for ev in events {
             match ev {
@@ -520,6 +532,12 @@ impl KeyRegistry {
                     if let Some(e) = state.entries.iter_mut().find(|e| e.index == index) {
                         e.status = KeyStatus::Shredded;
                     }
+                }
+                ManifestEvent::PurgePending { tenant, .. } => {
+                    state.pending_purges.insert(tenant);
+                }
+                ManifestEvent::PurgeComplete { tenant, .. } => {
+                    state.pending_purges.remove(&tenant);
                 }
             }
         }
@@ -728,7 +746,45 @@ impl KeyRegistry {
                 e.status = KeyStatus::Shredded;
             }
         }
+        // The key is gone, so the data is already unreadable. Record that the
+        // frames still need to be physically purged; `open` resumes this.
+        if !indices.is_empty() && !state.pending_purges.contains(tenant) {
+            let at_ms = now_ms();
+            self.append_event(&ManifestEvent::PurgePending {
+                tenant: tenant.to_string(),
+                at_ms,
+            })?;
+            state.pending_purges.insert(tenant.to_string());
+        }
         Ok(indices)
+    }
+
+    /// Tenants whose key is destroyed but whose frames may still be on disk.
+    pub fn pending_purges(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .state
+            .lock()
+            .unwrap()
+            .pending_purges
+            .iter()
+            .cloned()
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Mark a tenant's on-disk purge as complete.
+    pub fn mark_purge_complete(&self, tenant: &str) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if !state.pending_purges.contains(tenant) {
+            return Ok(());
+        }
+        self.append_event(&ManifestEvent::PurgeComplete {
+            tenant: tenant.to_string(),
+            at_ms: now_ms(),
+        })?;
+        state.pending_purges.remove(tenant);
+        Ok(())
     }
 
     /// All entries (a snapshot).
@@ -964,6 +1020,16 @@ impl Cipher for OpenedCrypto {
             .map_err(|e| LivenError::Encryption(e.to_string()))?;
         self.forget_tenant(tenant);
         Ok(())
+    }
+
+    fn pending_purges(&self) -> Vec<String> {
+        self.registry.pending_purges()
+    }
+
+    fn mark_purge_complete(&self, tenant: &str) -> crate::error::Result<()> {
+        self.registry
+            .mark_purge_complete(tenant)
+            .map_err(|e| LivenError::Encryption(e.to_string()))
     }
 }
 

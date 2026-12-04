@@ -1012,6 +1012,10 @@ impl StorageEngine {
             Ordering::SeqCst,
         );
 
+        // Complete any shred whose key was destroyed but whose frames were not
+        // yet purged. Runs before the flusher starts, so purges are serialized.
+        engine.resume_pending_purges()?;
+
         let flusher_data_dir = engine.data_dir.clone();
         let flusher_max_size = engine.max_segment_size;
         let flusher_seq = current_sequence_id;
@@ -2722,13 +2726,12 @@ impl StorageEngine {
     }
 
     /// Crypto-shred `tenant` (the root namespace component): destroy its key,
-    /// drop every index entry under that namespace, then compact so the
-    /// tenant's frames disappear from inactive segments.
+    /// drop every index entry under that namespace, force the active segment to
+    /// roll over, then compact. After this returns, no frame for the tenant
+    /// remains in any segment (active or inactive).
     ///
-    /// The active segment is never rewritten in place, so any of the tenant's
-    /// frames written since the last rollover stay on disk as ciphertext until
-    /// the segment is sealed. They are unreadable immediately because the key is
-    /// gone; a subsequent compaction (after rollover) removes them physically.
+    /// The manifest records `PurgePending` after the key is destroyed; a crash
+    /// before the compaction completes is resumed on the next open.
     pub fn shred_tenant(&self, tenant: &str) -> crate::error::Result<()> {
         if tenant.is_empty() {
             return Err(LivenError::Config(
@@ -2741,7 +2744,20 @@ impl StorageEngine {
             ));
         };
         cipher.shred_tenant(tenant)?;
+        // The key is destroyed and `PurgePending` is durable in the manifest.
+        // A crash here resumes the purge in `open_engine`.
+        test_crash_point("shred_after_key_destroyed");
+        self.purge_tenant_frames(tenant)?;
+        test_crash_point("shred_after_purge");
+        cipher.mark_purge_complete(tenant)?;
+        Ok(())
+    }
 
+    /// Remove every index entry under `tenant`'s root namespace, roll the active
+    /// segment over, then compact. The rollover is what guarantees the tenant's
+    /// frames are no longer in the active segment, so compaction can delete every
+    /// segment that held them.
+    fn purge_tenant_frames(&self, tenant: &str) -> crate::error::Result<()> {
         let mut removed: Vec<(IndexKey, Vec<String>, LogPointer)> = Vec::new();
         for entry in self.skipmap.iter() {
             let Some((namespace, _stream)) = entry.key().decode_stream() else {
@@ -2782,18 +2798,73 @@ impl StorageEngine {
                 map.remove(&namespace);
             }
         }
-        self.namespace_ram.lock().unwrap().remove(
-            &removed
-                .iter()
-                .map(|(_, ns, _)| ns.clone())
-                .next()
-                .unwrap_or_default(),
-        );
 
-        // Drop the tenant's frames from inactive segments. Anything still in
-        // the active segment is unreadable (key destroyed) and is purged on the
-        // next compaction after rollover.
+        self.force_rollover()?;
         self.compact()
+    }
+
+    /// Finish any shred whose key destruction completed but whose physical purge
+    /// did not. Runs during open, before the flusher starts.
+    fn resume_pending_purges(&self) -> crate::error::Result<()> {
+        let Some(cipher) = self.cipher.as_deref() else {
+            return Ok(());
+        };
+        for tenant in cipher.pending_purges() {
+            info!("resuming pending shred purge for tenant {tenant}");
+            self.purge_tenant_frames(&tenant)?;
+            cipher.mark_purge_complete(&tenant)?;
+        }
+        Ok(())
+    }
+
+    /// Seal the current active segment and start a new one. Serializes with the
+    /// flusher on `active_file`, so no append can interleave.
+    fn force_rollover(&self) -> crate::error::Result<()> {
+        let mut active_file_guard = self.active_file.lock().unwrap();
+        let mut active_size_guard = self.active_size.lock().unwrap();
+
+        let old_segment_id = self.active_segment_id.load(Ordering::SeqCst);
+        let old_path = self.segment_path(old_segment_id);
+        let old_size = *active_size_guard;
+        if let Some(old_file) = active_file_guard.take() {
+            old_file.sync_all().map_err(LivenError::Io)?;
+        }
+        pl_sync(&old_path, old_size);
+
+        let new_active_id = self.segment_id_counter.fetch_add(1, Ordering::SeqCst);
+        if new_active_id >= COMPACTION_ID_BASE {
+            return Err(LivenError::Internal(
+                "normal segment ID space exhausted".to_string(),
+            ));
+        }
+        self.active_segment_id
+            .store(new_active_id, Ordering::SeqCst);
+        let new_path = self.segment_path(new_active_id);
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&new_path)
+            .map_err(LivenError::Io)?;
+        pl_create(&new_path);
+        if self.format_version == 2 {
+            let header = SegmentHeaderV2::new(new_active_id).encode();
+            let mut writer = &file;
+            writer.write_all(&header).map_err(LivenError::Io)?;
+            pl_write(&new_path, 0, SEGMENT_HEADER_LEN);
+        }
+        sync_data_dir(&self.data_dir).map_err(LivenError::Io)?;
+
+        *active_file_guard = Some(file);
+        self.active_segment_v2
+            .store(self.format_version == 2, Ordering::SeqCst);
+        *active_size_guard = if self.format_version == 2 {
+            SEGMENT_HEADER_LEN
+        } else {
+            0
+        };
+        info!("Rolled over to new active segment {new_active_id} (purge)");
+        Ok(())
     }
 
     /// A namespace-scoped handle (insert/get/upsert/delete/scan/list_keys).

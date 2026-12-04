@@ -156,17 +156,15 @@ progress so a crash resumes. Not built yet.
 
 ## Phase 1, increment 2b — shred purge completeness
 
-`StorageEngine::shred_tenant` currently drops the tenant's index entries and
-compacts, which removes its frames from **inactive** segments. Two gaps:
+`StorageEngine::shred_tenant` now removes the tenant's frames from **all**
+segments (it forces an active-segment rollover before compacting), and a
+`PurgePending` manifest record resumes an interrupted purge on open. Remaining
+gap:
 
-1. **Active segment.** Frames written since the last rollover stay on disk as
-   ciphertext until the segment is sealed. They are unreadable (the key is gone)
-   but not physically purged. Follow-up: after a shred, force a rollover (seal the
-   active segment and start a new one) and compact, so nothing remains.
-2. **Sidecars and backups.** Torn-tail backups (`*.torn-*.bak`), repair backups,
+1. **Sidecars and backups.** Torn-tail backups (`*.torn-*.bak`), repair backups,
    salvage segments, import/export sidecars and Phase 2 backups may still contain
-   the tenant's ciphertext. Follow-up: a shred must register a mandatory purge
-   covering every artifact, and Phase 2 backups must participate.
+   the tenant's ciphertext. A shred must register a mandatory purge covering
+   every artifact, and Phase 2 backups must participate.
 
 Also deferred: `encrypt_metadata` (namespace/key cleartext by default), the Vault
 Transit provider, and the optional post-quantum suite — all planned for later

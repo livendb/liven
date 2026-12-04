@@ -104,9 +104,10 @@ directories keep opening; new segments use the versioned v2 format.
   (`RecoveryReport::plaintext_frames`). `Off` still decrypts existing frames when
   a cipher is present.
 - `StorageEngine::shred_tenant(tenant)` (crypto-shredding): destroys the tenant's
-  key, removes its index entries, and compacts. Frames in inactive segments are
-  physically removed; frames still in the active segment become unreadable and
-  are purged on the next compaction after rollover.
+  key, records a `PurgePending` manifest entry, removes its index entries, forces
+  an active-segment rollover, then compacts. After it returns, no frame for the
+  tenant remains in any segment. A crash between key destruction and purge is
+  resumed automatically on the next open.
 - `StorageEngine::repair_with_cipher(..)` lets offline repair/salvage index and
   salvage encrypted frames (copied verbatim, never re-encrypted).
 - Server config `security.encryption { mode, master_key_path,

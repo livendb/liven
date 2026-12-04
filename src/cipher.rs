@@ -97,4 +97,11 @@ pub trait Cipher: Send + Sync {
     /// Destroy the tenant's key material (crypto-shredding). Callers should
     /// drop the tenant's index entries and compact to purge its frames.
     fn shred_tenant(&self, tenant: &str) -> crate::error::Result<()>;
+
+    /// Tenants whose key was destroyed but whose on-disk purge has not been
+    /// confirmed complete. Resumed on open.
+    fn pending_purges(&self) -> Vec<String>;
+
+    /// Record that the tenant's frames have been purged from disk.
+    fn mark_purge_complete(&self, tenant: &str) -> crate::error::Result<()>;
 }
