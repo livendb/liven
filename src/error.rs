@@ -82,6 +82,10 @@ pub enum LivenError {
     #[error("configuration error: {0}")]
     Config(String),
 
+    /// An at-rest encryption/decryption failure.
+    #[error("encryption error: {0}")]
+    Encryption(String),
+
     // ── Query / Pipeline ──────────────────────────────────────────
     /// The query string could not be parsed.
     #[error("parse error: {0}")]
@@ -225,6 +229,7 @@ impl WireError {
             LivenError::KeyAlreadyExists { .. } => "key_already_exists",
             LivenError::KeyTooLong { .. } => "key_too_long",
             LivenError::Config(_) => "config_error",
+            LivenError::Encryption(_) => "encryption_error",
             LivenError::Parse(_) => "parse_error",
             LivenError::InvalidPipeline(_) => "invalid_pipeline",
             LivenError::Query(_) => "query_error",

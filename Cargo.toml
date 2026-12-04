@@ -58,6 +58,7 @@ crypto = [
     "dep:hkdf",
     "dep:sha2",
     "dep:zeroize",
+    "dep:rand_chacha",
 ]
 
 
@@ -89,6 +90,7 @@ chacha20poly1305 = { version = "0.10", optional = true }
 hkdf = { version = "0.12", optional = true }
 sha2 = { version = "0.10", optional = true }
 zeroize = { version = "1", optional = true }
+rand_chacha = { version = "0.3", optional = true }
 
 # Server only
 axum = { version = "0.7.5", features = ["ws"], optional = true }

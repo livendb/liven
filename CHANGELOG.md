@@ -88,6 +88,13 @@ directories keep opening; new segments use the versioned v2 format.
   `create_dek`, `dek`, `dek_for_tenant`, `active_for_tenant`, `shred`. Every
   manifest line is MAC'd with a key derived from the same root; a wrong master
   key or a tampered line fails closed naming the key source.
+- Frame-envelope cipher (`cipher::Cipher`, implemented by `OpenedCrypto`):
+  XChaCha20-Poly1305; envelope `suite u8 | key_index u32 | nonce[24] | ct`; AAD
+  binds the frame header minus CRC (`seq_id, timestamp, type_tag, flags,
+  payload_len`) plus suite + key index + cleartext metadata. Per-frame nonces
+  come from a ChaCha20 CSPRNG seeded and periodically reseeded from the OS (no
+  syscall per frame). In-memory DEK cache. `EncryptionMode { off, on, required }`.
+  (Engine wiring and the `security.encryption` config land in the next step.)
 
 ## [0.1.4] — unreleased
 

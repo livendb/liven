@@ -16,8 +16,11 @@ use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use rand::RngCore;
+use rand::SeedableRng;
+use rand_chacha::ChaCha20Rng;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -25,11 +28,47 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
+use crate::cipher::{AEAD_TAG_LEN, AadContext, Cipher, ENVELOPE_PREFIX_LEN};
+use crate::error::LivenError;
+
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
 /// Wrap-suite id: XChaCha20-Poly1305 under a locally-derived KEK.
 pub const WRAP_SUITE_LOCAL_XCHACHA20: u16 = 1;
+/// Data-AEAD suite id (in the frame envelope): XChaCha20-Poly1305.
+pub const DATA_SUITE_XCHACHA20_POLY1305: u8 = 1;
+
+/// Reseed the per-frame nonce CSPRNG from the OS after this many nonces.
+const NONCE_RESEED_INTERVAL: u64 = 1 << 20;
+
+/// Per-frame nonce generator: a ChaCha20 CSPRNG seeded and periodically
+/// reseeded from the OS. This avoids a syscall per frame while never reusing a
+/// nonce (a fresh random 24-byte nonce per encryption).
+struct NonceRng {
+    rng: ChaCha20Rng,
+    used: u64,
+}
+
+impl NonceRng {
+    fn new() -> Self {
+        Self {
+            rng: ChaCha20Rng::from_entropy(),
+            used: 0,
+        }
+    }
+
+    fn next(&mut self) -> [u8; 24] {
+        if self.used >= NONCE_RESEED_INTERVAL {
+            self.rng = ChaCha20Rng::from_entropy();
+            self.used = 0;
+        }
+        self.used += 1;
+        let mut nonce = [0u8; 24];
+        self.rng.fill_bytes(&mut nonce);
+        nonce
+    }
+}
 /// Manifest / key-file format version.
 const KEY_FORMAT_VERSION: u8 = 1;
 const KEY_FILE_MAGIC: &[u8; 4] = b"LDEK";
@@ -697,6 +736,17 @@ impl KeyRegistry {
         self.state.lock().unwrap().entries.clone()
     }
 
+    /// Status of a key index (`None` if unknown).
+    pub fn status(&self, index: u32) -> Option<KeyStatus> {
+        self.state
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .find(|e| e.index == index)
+            .map(|e| e.status)
+    }
+
     fn finish_pending_shreds(&self) -> Result<()> {
         let pending: Vec<(u32, String)> = {
             let state = self.state.lock().unwrap();
@@ -742,6 +792,12 @@ pub struct OpenedCrypto {
     pub source: String,
     /// KEK fingerprint (also the manifest `provider_id`).
     pub fingerprint: String,
+    /// Unwrapped DEKs, keyed by key index (one atomic-map lookup per write).
+    dek_cache: Mutex<HashMap<u32, Arc<Zeroizing<[u8; 32]>>>>,
+    /// Tenant -> active key index, so writes do not re-scan the registry.
+    tenant_key: Mutex<HashMap<String, u32>>,
+    /// Per-frame nonce CSPRNG.
+    rng: Mutex<NonceRng>,
 }
 
 pub fn open(data_dir: &Path, cfg: &MasterKeyConfig) -> Result<OpenedCrypto> {
@@ -759,7 +815,148 @@ pub fn open(data_dir: &Path, cfg: &MasterKeyConfig) -> Result<OpenedCrypto> {
         registry,
         source,
         fingerprint,
+        dek_cache: Mutex::new(HashMap::new()),
+        tenant_key: Mutex::new(HashMap::new()),
+        rng: Mutex::new(NonceRng::new()),
     })
+}
+
+impl OpenedCrypto {
+    fn dek_by_index(&self, index: u32) -> Result<Arc<Zeroizing<[u8; 32]>>> {
+        if let Some(d) = self.dek_cache.lock().unwrap().get(&index).cloned() {
+            return Ok(d);
+        }
+        let d = Arc::new(self.registry.dek(index)?);
+        self.dek_cache.lock().unwrap().insert(index, d.clone());
+        Ok(d)
+    }
+
+    fn dek_for_tenant(&self, tenant: &str) -> Result<(u32, Arc<Zeroizing<[u8; 32]>>)> {
+        let cached = self.tenant_key.lock().unwrap().get(tenant).copied();
+        if let Some(index) = cached
+            && let Ok(d) = self.dek_by_index(index)
+        {
+            return Ok((index, d));
+        }
+        let (index, dek) = self.registry.dek_for_tenant(tenant)?;
+        let dek = Arc::new(dek);
+        self.tenant_key
+            .lock()
+            .unwrap()
+            .insert(tenant.to_string(), index);
+        self.dek_cache.lock().unwrap().insert(index, dek.clone());
+        Ok((index, dek))
+    }
+
+    fn next_nonce(&self) -> [u8; 24] {
+        self.rng.lock().unwrap().next()
+    }
+
+    /// Drop cached key material for a tenant (call after shredding it).
+    pub fn forget_tenant(&self, tenant: &str) {
+        if let Some(index) = self.tenant_key.lock().unwrap().remove(tenant) {
+            self.dek_cache.lock().unwrap().remove(&index);
+        }
+    }
+}
+
+fn data_aad(aad: &AadContext<'_>, suite: u8, key_index: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(22 + 5 + aad.metadata.len());
+    out.extend_from_slice(&aad.header_bytes());
+    out.push(suite);
+    out.extend_from_slice(&key_index.to_be_bytes());
+    out.extend_from_slice(aad.metadata);
+    out
+}
+
+impl Cipher for OpenedCrypto {
+    fn encrypt(
+        &self,
+        tenant: &str,
+        aad: &AadContext<'_>,
+        plaintext: &[u8],
+    ) -> crate::error::Result<Vec<u8>> {
+        let (index, dek) = self
+            .dek_for_tenant(tenant)
+            .map_err(|e| LivenError::Encryption(e.to_string()))?;
+        let suite = DATA_SUITE_XCHACHA20_POLY1305;
+        let envelope_len = ENVELOPE_PREFIX_LEN + plaintext.len() + AEAD_TAG_LEN;
+        let expected = aad.metadata.len() + envelope_len;
+        if aad.payload_len as usize != expected {
+            return Err(LivenError::Encryption(format!(
+                "payload_len {} disagrees with envelope {}",
+                aad.payload_len, expected
+            )));
+        }
+        let aad_bytes = data_aad(aad, suite, index);
+        let nonce = self.next_nonce();
+        let cipher = XChaCha20Poly1305::new_from_slice(&dek[..])
+            .map_err(|_| LivenError::Encryption("bad DEK length".into()))?;
+        let ct = cipher
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: &aad_bytes,
+                },
+            )
+            .map_err(|_| LivenError::Encryption("AEAD encrypt failed".into()))?;
+        let mut env = Vec::with_capacity(envelope_len);
+        env.push(suite);
+        env.extend_from_slice(&index.to_be_bytes());
+        env.extend_from_slice(&nonce);
+        env.extend_from_slice(&ct);
+        Ok(env)
+    }
+
+    fn decrypt(&self, aad: &AadContext<'_>, envelope: &[u8]) -> crate::error::Result<Vec<u8>> {
+        if envelope.len() < ENVELOPE_PREFIX_LEN + AEAD_TAG_LEN {
+            return Err(LivenError::Encryption("short envelope".into()));
+        }
+        let suite = envelope[0];
+        if suite != DATA_SUITE_XCHACHA20_POLY1305 {
+            return Err(LivenError::Encryption(format!("unsupported suite {suite}")));
+        }
+        let index = u32::from_be_bytes([envelope[1], envelope[2], envelope[3], envelope[4]]);
+        let aad_bytes = data_aad(aad, suite, index);
+        let dek = self
+            .dek_by_index(index)
+            .map_err(|e| LivenError::Encryption(e.to_string()))?;
+        let cipher = XChaCha20Poly1305::new_from_slice(&dek[..])
+            .map_err(|_| LivenError::Encryption("bad DEK length".into()))?;
+        let pt = cipher
+            .decrypt(
+                XNonce::from_slice(&envelope[5..5 + 24]),
+                Payload {
+                    msg: &envelope[ENVELOPE_PREFIX_LEN..],
+                    aad: &aad_bytes,
+                },
+            )
+            .map_err(|_| {
+                LivenError::Encryption("AEAD decrypt failed (wrong key or tampered)".into())
+            })?;
+        Ok(pt)
+    }
+
+    fn key_index(&self, envelope: &[u8]) -> Option<u32> {
+        if envelope.len() >= 5 {
+            Some(u32::from_be_bytes([
+                envelope[1],
+                envelope[2],
+                envelope[3],
+                envelope[4],
+            ]))
+        } else {
+            None
+        }
+    }
+
+    fn key_shredded(&self, envelope: &[u8]) -> bool {
+        match self.key_index(envelope) {
+            Some(index) => !matches!(self.registry.status(index), Some(KeyStatus::Active)),
+            None => true,
+        }
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
