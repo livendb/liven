@@ -211,6 +211,40 @@ fn embedded_namespace_handle_isolates_tenants() {
     assert!(b.index_ram_bytes() > 0, "globex still holds a live key");
 }
 
+#[test]
+fn concurrent_insert_same_key_two_namespaces_both_succeed() {
+    use std::sync::{Arc, Barrier};
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(engine(dir.path()));
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for ns in ["acme", "globex"] {
+        let engine = Arc::clone(&engine);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let handle = engine.namespace(&[ns]);
+            barrier.wait();
+            handle.insert("s", "k", s("v")).map(|_| ())
+        }));
+    }
+    for handle in handles {
+        handle
+            .join()
+            .unwrap()
+            .expect("the same stream/key in two namespaces must both insert");
+    }
+
+    assert!(engine.namespace(&["acme"]).get("s", "k").unwrap().is_some());
+    assert!(
+        engine
+            .namespace(&["globex"])
+            .get("s", "k")
+            .unwrap()
+            .is_some()
+    );
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 12, .. ProptestConfig::default() })]
 

@@ -362,7 +362,7 @@ pub struct StorageEngine {
     /// Keys with an in-flight `insert` that has been enqueued but not yet
     /// acknowledged. Used to preserve insert uniqueness after the executor
     /// releases `write_lock` before the ack wait.
-    pending_inserts: Arc<Mutex<HashSet<String>>>,
+    pending_inserts: Arc<Mutex<HashSet<IndexKey>>>,
     /// Serializes compaction and retention, which both rewrite/delete inactive
     /// segments and move index pointers.
     maintenance_lock: Arc<Mutex<()>>,
@@ -957,7 +957,7 @@ impl StorageEngine {
 
     /// Build the primary-index key for an explicit namespace, enforcing the
     /// configured caller-key and namespace-component caps.
-    fn index_key_ns(
+    pub(crate) fn index_key_ns(
         &self,
         namespace: &[String],
         stream_name: &str,
@@ -2209,15 +2209,12 @@ impl StorageEngine {
 
     /// Marks a key as having an in-flight insert. Returns false if another
     /// insert for the same key is already pending.
-    pub(crate) fn mark_insert_pending(&self, compound_key: &str) -> bool {
-        self.pending_inserts
-            .lock()
-            .unwrap()
-            .insert(compound_key.to_string())
+    pub(crate) fn mark_insert_pending(&self, key: &IndexKey) -> bool {
+        self.pending_inserts.lock().unwrap().insert(key.clone())
     }
 
-    pub(crate) fn clear_insert_pending(&self, compound_key: &str) {
-        self.pending_inserts.lock().unwrap().remove(compound_key);
+    pub(crate) fn clear_insert_pending(&self, key: &IndexKey) {
+        self.pending_inserts.lock().unwrap().remove(key);
     }
 
     #[cfg(test)]
@@ -2415,10 +2412,9 @@ impl StorageEngine {
         value: DataValue,
     ) -> crate::error::Result<Record> {
         let index_key = self.index_key_ns(namespace, stream_name, key)?;
-        let token = index_key.token();
         let rx = {
             let _guard = self.write_lock.lock().unwrap();
-            if self.skipmap.contains_key(&index_key) || !self.mark_insert_pending(&token) {
+            if self.skipmap.contains_key(&index_key) || !self.mark_insert_pending(&index_key) {
                 return Err(LivenError::KeyAlreadyExists {
                     key: key.to_string(),
                     stream: stream_name.to_string(),
@@ -2427,13 +2423,13 @@ impl StorageEngine {
             match self.append_async_ns(namespace, stream_name, key, value, false) {
                 Ok(rx) => rx,
                 Err(e) => {
-                    self.clear_insert_pending(&token);
+                    self.clear_insert_pending(&index_key);
                     return Err(e);
                 }
             }
         };
         let received = rx.recv();
-        self.clear_insert_pending(&token);
+        self.clear_insert_pending(&index_key);
         let result = received.map_err(|e| {
             LivenError::Internal(format!("LogRingBuffer coordination error: {}", e))
         })?;

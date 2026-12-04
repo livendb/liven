@@ -1,5 +1,6 @@
 use crate::error::LivenError;
 use crate::storage::StorageEngine;
+use crate::storage::key::IndexKey;
 use crate::types::Query;
 use crate::types::{AggregateStrategy, DataValue, FilterExpr, Op, PipelineStage, Record};
 use futures_util::stream::{self, Stream, StreamExt};
@@ -11,7 +12,7 @@ use std::time::SystemTime;
 /// and unwinding, so a failed insert never leaves a key permanently "pending".
 struct PendingInsertGuard<'a> {
     engine: &'a StorageEngine,
-    keys: Vec<String>,
+    keys: Vec<IndexKey>,
 }
 
 impl Drop for PendingInsertGuard<'_> {
@@ -1411,7 +1412,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             // Validate key length at parse layer
             validate_key_length(key, engine.max_key_bytes)?;
 
-            let compound_key = format!("{}:{}", stream_name, key);
+            let index_key = engine.index_key_ns(&[], stream_name, key)?;
             // Hold write_lock only for validation, sequencing and enqueue. The
             // ack wait happens after the guard is dropped, so concurrent callers
             // can share a group-commit batch. The pending set preserves insert
@@ -1419,7 +1420,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             let (rx, pending) = {
                 let _guard = engine.write_lock.lock().unwrap();
                 if engine.get(stream_name, key)?.is_some()
-                    || !engine.mark_insert_pending(&compound_key)
+                    || !engine.mark_insert_pending(&index_key)
                 {
                     return Err(LivenError::Query(format!(
                         "Key '{}' already exists in stream '{}'.\n   Use upsert to overwrite an existing key or\n   update to merge changes into an existing record.",
@@ -1428,7 +1429,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                 }
                 let pending = PendingInsertGuard {
                     engine,
-                    keys: vec![compound_key.clone()],
+                    keys: vec![index_key.clone()],
                 };
                 let rx = engine.append_async(
                     stream_name,
@@ -1465,14 +1466,14 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                             key, stream_name
                         )));
                     }
-                    let compound_key = format!("{}:{}", stream_name, key);
-                    if !engine.mark_insert_pending(&compound_key) {
+                    let index_key = engine.index_key_ns(&[], stream_name, key)?;
+                    if !engine.mark_insert_pending(&index_key) {
                         return Err(LivenError::Query(format!(
                             "Key '{}' already exists in stream '{}' (batch insertion aborted)",
                             key, stream_name
                         )));
                     }
-                    pending.keys.push(compound_key);
+                    pending.keys.push(index_key);
                 }
                 let records: Vec<(String, String, DataValue)> = batch
                     .iter()
@@ -2568,12 +2569,13 @@ mod pending_tests {
     fn pending_insert_guard_clears_on_drop() {
         let dir = tempfile::tempdir().unwrap();
         let engine = StorageEngine::new(dir.path(), 1024 * 1024).unwrap();
-        assert!(engine.mark_insert_pending("s:k"));
+        let k = IndexKey::new(&[], "s", b"k").unwrap();
+        assert!(engine.mark_insert_pending(&k));
         assert_eq!(engine.pending_insert_count(), 1);
         {
             let _guard = PendingInsertGuard {
                 engine: &engine,
-                keys: vec!["s:k".to_string()],
+                keys: vec![k.clone()],
             };
         }
         assert_eq!(engine.pending_insert_count(), 0);
@@ -2583,11 +2585,12 @@ mod pending_tests {
     fn pending_insert_guard_clears_on_panic() {
         let dir = tempfile::tempdir().unwrap();
         let engine = StorageEngine::new(dir.path(), 1024 * 1024).unwrap();
-        assert!(engine.mark_insert_pending("s:k"));
+        let k = IndexKey::new(&[], "s", b"k").unwrap();
+        assert!(engine.mark_insert_pending(&k));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = PendingInsertGuard {
                 engine: &engine,
-                keys: vec!["s:k".to_string()],
+                keys: vec![k.clone()],
             };
             panic!("simulated caller panic");
         }));
