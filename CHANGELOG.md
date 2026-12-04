@@ -38,6 +38,16 @@ directories keep opening; new segments use the versioned v2 format.
   tenant exceeds `max_namespace_index_ram_mb`. Wire code:
   `namespace_index_ram_limit_exceeded`.
 
+### Changed
+
+- **Compaction copies frames verbatim** (header + payload) instead of decoding
+  and re-encoding. This preserves every header field and the payload bytes
+  (required for encrypted envelopes) and is faster. Each copied frame's CRC is
+  verified; compaction aborts (keeping the sources) on a CRC mismatch, or when a
+  `format_version = 1` target cannot represent the frame's flags (`0x10`/`0x08`).
+  v1 payloads are **no longer upgraded to v2** by compaction; re-encoding (v1→v2
+  upgrade, DEK rotation) is a separate explicit rewrite path (see `FOLLOWUPS.md`).
+
 ### Added
 
 - Namespaces: per-tenant isolation across write, upsert, delete, compaction,

@@ -3201,81 +3201,142 @@ impl StorageEngine {
         // Group rewritten pointers to batch updates: (old, new) so the swap can
         // verify the entry still points at the frame we read.
         let mut new_pointers: HashMap<IndexKey, (LogPointer, LogPointer)> = HashMap::new();
-        // If any live record cannot be read, abort instead of deleting segments.
-        let mut read_failed = false;
+        // If any live frame cannot be read or verified, abort instead of deleting
+        // sources. `abort_reason` carries the actionable cause.
+        let mut abort_reason: Option<String> = None;
+        // Reused per-frame buffers (one pread usually covers header + payload).
+        let mut peek = [0u8; 512];
+        let mut frame_buf: Vec<u8> = Vec::with_capacity(512);
 
         for (compound_key, pointer) in active_pointers_to_rewrite {
-            let record = match self.read_record(pointer) {
-                Ok(rec) => rec,
+            // Copy the frame verbatim. Compaction must not decode/re-encode: the
+            // header fields (seq_id, timestamp, type_tag, flags, payload_len) and
+            // the payload bytes (including an encrypted envelope) must survive
+            // byte-for-byte so the AAD and key binding stay valid.
+            let src = match self.get_or_load_file_handle(pointer.segment_id) {
+                Ok(f) => f,
                 Err(e) => {
                     warn!(
-                        "Compaction cannot read record for key {}: {} — aborting to avoid data loss",
+                        "Compaction cannot open segment {} for key {}: {} — aborting to avoid data loss",
+                        pointer.segment_id,
                         compound_key.label(),
                         e
                     );
-                    read_failed = true;
+                    abort_reason
+                        .get_or_insert_with(|| format!("a live record could not be read ({e})"));
+                    continue;
+                }
+            };
+            let src_len = match src.metadata() {
+                Ok(m) => m.len(),
+                Err(e) => {
+                    warn!(
+                        "Compaction cannot stat segment {}: {} — aborting",
+                        pointer.segment_id, e
+                    );
+                    abort_reason
+                        .get_or_insert_with(|| format!("a live record could not be read ({e})"));
                     continue;
                 }
             };
 
+            let n = match src.read_at(&mut peek, pointer.file_offset) {
+                Ok(n) => n,
+                Err(_) => {
+                    warn!(
+                        "Compaction cannot read frame for key {} at {}:{} — aborting",
+                        compound_key.label(),
+                        pointer.segment_id,
+                        pointer.file_offset
+                    );
+                    abort_reason.get_or_insert_with(|| {
+                        "a live record could not be read (short frame)".to_string()
+                    });
+                    continue;
+                }
+            };
+            if n < 26 {
+                abort_reason.get_or_insert_with(|| {
+                    "a live record could not be read (truncated frame header)".to_string()
+                });
+                continue;
+            }
+            let mut header = [0u8; 26];
+            header.copy_from_slice(&peek[..26]);
+            let (seq_id, timestamp, _type_tag, flags, payload_len, crc32) =
+                decode_frame_header(&header);
+            let frame_len = 26u64 + payload_len as u64;
+            if pointer.file_offset.saturating_add(frame_len) > src_len {
+                warn!(
+                    "Compaction cannot read frame for key {} at {}:{} (declared {} bytes) — aborting",
+                    compound_key.label(),
+                    pointer.segment_id,
+                    pointer.file_offset,
+                    frame_len
+                );
+                abort_reason.get_or_insert_with(|| {
+                    "a live record could not be read (truncated frame payload)".to_string()
+                });
+                continue;
+            }
+
+            // A headerless v1 target cannot represent payload-v2 or encrypted
+            // frames. Refuse rather than writing a frame the format can't encode.
+            if self.format_version == 1 && flags & (FLAG_PAYLOAD_V2 | FLAG_ENCRYPTED_PAYLOAD) != 0 {
+                warn!(
+                    "Compaction cannot copy key {} (flags 0x{flags:02x}) into a v1 segment — aborting",
+                    compound_key.label()
+                );
+                abort_reason.get_or_insert_with(|| {
+                    format!("cannot copy a frame with flags 0x{flags:02x} into format_version = 1")
+                });
+                continue;
+            }
+
+            let frame_len_usize = frame_len as usize;
+            frame_buf.clear();
+            if n >= frame_len_usize {
+                frame_buf.extend_from_slice(&peek[..frame_len_usize]);
+            } else {
+                frame_buf.resize(frame_len_usize, 0);
+                if src
+                    .read_exact_at(&mut frame_buf, pointer.file_offset)
+                    .is_err()
+                {
+                    warn!(
+                        "Compaction cannot read payload for key {} at {}:{} — aborting",
+                        compound_key.label(),
+                        pointer.segment_id,
+                        pointer.file_offset
+                    );
+                    abort_reason.get_or_insert_with(|| {
+                        "a live record could not be read (short payload)".to_string()
+                    });
+                    continue;
+                }
+            }
+            if crc32fast::hash(&frame_buf[26..]) != crc32 {
+                warn!(
+                    "Compaction CRC mismatch for key {} at {}:{} — aborting to avoid copying corruption",
+                    compound_key.label(),
+                    pointer.segment_id,
+                    pointer.file_offset
+                );
+                abort_reason
+                    .get_or_insert_with(|| "a live record failed its CRC verification".to_string());
+                continue;
+            }
+
             let new_ptr = LogPointer {
                 segment_id: compacted_segment_id,
                 file_offset: offset,
-                seq_id: record.sequence_id,
-                timestamp: record.timestamp,
+                seq_id,
+                timestamp,
             };
-
-            SERIALIZATION_BUFFER.with(|buf_cell| {
-                let mut local_buf = buf_cell.borrow_mut();
-                let mut frame_flags = record.flags;
-                if self.format_version == 2 {
-                    serialize_payload_v2_into(
-                        &record.namespace,
-                        &record.stream_name,
-                        record.key.as_str(),
-                        &record.value,
-                        &mut local_buf,
-                    );
-                    frame_flags |= FLAG_PAYLOAD_V2;
-                } else {
-                    if !record.namespace.is_empty() {
-                        return Err(LivenError::Internal(
-                            "cannot compact a namespaced record into a v1 segment".to_string(),
-                        ));
-                    }
-                    serialize_payload_into(
-                        &record.stream_name,
-                        record.key.as_str(),
-                        &record.value,
-                        &mut local_buf,
-                    );
-                    frame_flags &= !FLAG_PAYLOAD_V2;
-                }
-                let payload_len = local_buf.len() as u32;
-                let crc32 = crc32fast::hash(&local_buf);
-
-                let mut frame_buf = Vec::with_capacity(26 + local_buf.len());
-                frame_buf.extend_from_slice(&record.sequence_id.to_be_bytes());
-                frame_buf.extend_from_slice(&record.timestamp.to_be_bytes());
-                frame_buf.push(record.type_tag);
-                frame_buf.push(frame_flags);
-                frame_buf.extend_from_slice(&payload_len.to_be_bytes());
-                frame_buf.extend_from_slice(&crc32.to_be_bytes());
-                frame_buf.extend_from_slice(&local_buf);
-
-                let frame_start = offset;
-                comp_file.write_all(&frame_buf).map_err(LivenError::Io)?;
-                pl_write(
-                    &compacted_path,
-                    frame_start,
-                    frame_start + frame_buf.len() as u64,
-                );
-
-                new_pointers.insert(compound_key, (pointer, new_ptr));
-
-                offset += frame_buf.len() as u64;
-                Ok::<(), LivenError>(())
-            })?;
+            comp_file.write_all(&frame_buf).map_err(LivenError::Io)?;
+            pl_write(&compacted_path, offset, offset + frame_len);
+            new_pointers.insert(compound_key, (pointer, new_ptr));
+            offset += frame_len;
         }
 
         test_crash_point("after_write");
@@ -3284,12 +3345,12 @@ impl StorageEngine {
         test_crash_point("after_sync_data");
         comp_file.unlock().map_err(LivenError::Io)?;
 
-        if read_failed {
+        if let Some(reason) = abort_reason {
             // Never delete sources we may have failed to copy.
-            return Err(LivenError::Internal(
-                "compaction aborted: a live record could not be read; old segments kept"
-                    .to_string(),
-            ));
+            warn!("Compaction aborted: {reason}; old segments kept");
+            return Err(LivenError::Internal(format!(
+                "compaction aborted: {reason}; old segments kept"
+            )));
         }
 
         // Make the new segment's directory entry durable *before* removing the

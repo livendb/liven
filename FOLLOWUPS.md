@@ -135,3 +135,21 @@ Tests required: cross-tenant isolation (the same stream/key in two namespaces
 must not collide through write, compaction, recovery or retention) and per-namespace
 quota enforcement. Run the power-loss harness (`tests/power_loss_tests.rs`, a
 namespaced crash point) because the write path changes.
+
+## Phase 1 — explicit rewrite path (v1→v2 payload upgrade, DEK rotation)
+
+Compaction now copies frames **verbatim** (header + payload) and no longer
+decodes/re-encodes. Consequences:
+
+- A v1 (headerless-payload) frame is no longer upgraded to payload v2 by
+  compaction; it is copied as-is (readable via its frame flag).
+- Rotating a DEK for existing data, or migrating a segment's `suite_id`/`key_id`,
+  requires decoding and re-encrypting frames — which compaction deliberately no
+  longer does.
+
+Both need a separate, explicit, crash-safe and resumable **rewrite command**
+(e.g. `liven rewrite --upgrade-payloads` / `liven keys rotate --tenant`). It must
+copy each frame through decrypt→re-encode→encrypt with a fresh nonce, update the
+segment header's `key_id`/`suite_id`, preserve `seq_id`/`timestamp`/`type_tag`
+(flags and `payload_len` may legitimately change on re-encode), and record
+progress so a crash resumes. Not built yet.
