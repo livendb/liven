@@ -633,6 +633,14 @@ impl StorageOptions {
         engine.max_key_bytes = self.max_key_bytes;
         engine.max_namespace_component_bytes = self.max_namespace_component_bytes;
         engine.namespace_index_ram_bytes = self.namespace_index_ram_bytes;
+        if let Some(quota) = self.namespace_index_ram_bytes {
+            tracing::warn!(
+                quota_bytes = quota,
+                "max_namespace_index_ram is configured but per-namespace quotas are \
+                 not enforced yet; only the global index budget applies (coming in \
+                 phase 0, step 2d-2)"
+            );
+        }
         Ok(engine)
     }
 }

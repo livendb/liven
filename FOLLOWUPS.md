@@ -68,3 +68,26 @@ file. In 0.2.0 the same detection is implemented by
 frame can exist before the fixed header), or a fail-closed error for an
 unsupported version, a corrupt header with frames present, or a
 segment-id/filename mismatch.
+
+## Phase 0, step 2c — move the Trash marker out of `Record.flags`
+
+Frame flag **`0x04` is never written to disk.** It is an executor-only
+in-memory marker for the `PipelineStage::Trash` view:
+
+- The on-disk flag vocabulary is `0x01` active, `0x02` tombstone, `0x08`
+  AEAD-reserved, `0x10` payload-v2. `header_shape_plausible` rejects `0x04`
+  during salvage resync, so a stray `0x04` byte on disk cannot be mistaken
+  for a frame.
+- `decode_frame_payload` / `scan_segment_frames` mask decoded flags with
+  `LOGICAL_FLAGS_MASK` (`active | tombstone`) **before** a `Record` reaches
+  the executor, so masking always runs before any stage can observe or set a
+  Trash bit.
+- Today the executor only *filters* on `0x04` (`try_apply_pipeline_stages_to_vec`,
+  `PipelineStage::Delete` / `Trash`); no production path sets it. The
+  `test_delete_trash_execution` test constructs a `flags: 0x04` record to
+  cover the Trash view.
+
+Follow-up: give `Record` a dedicated `trash: bool` (or a separate in-memory
+envelope) instead of overloading `flags`, so the frame flag space and the
+record's logical state cannot be confused. This is a public-struct change and
+should ride a minor release with the other wire-visible `Record` changes.

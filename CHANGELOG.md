@@ -3,6 +3,31 @@
 All notable changes to LivenDB are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow semver.
 
+## [0.2.0] — unreleased
+
+Foundations release for the memory-layer work (phase 0). Existing 0.1.x data
+directories keep opening; new segments use the versioned v2 format.
+
+### Breaking changes (library / server API)
+
+- **`LivenError::KeyTooLong` gained a `max` field** so the message reports the
+  configured limit instead of a hardcoded 32 bytes. Matches that destructure the
+  variant by field must add `max` (or use `..`). `WireError::code_for` and the
+  wire encoding are unchanged (`key_too_long`).
+- **`StorageEngine::skipmap` is now `pub(crate)`.** The primary index is an
+  implementation detail; use the accessors `contains_key`, `pointer`,
+  `stream_key_prefix`, `live_key_count` (and the public read/write methods).
+  Code that iterated the skipmap directly must move to those accessors.
+- The caller-key limit is now `max_key_bytes` (default **1024**, was a hardcoded
+  32) and the per-namespace stream cap is `max_streams_per_namespace` (default
+  **1024**, was 32). `max_streams` / `max_concurrent_streams` remain one-release
+  aliases.
+- `Record` gained a `namespace` field. It is `#[serde(skip)]`, so the positional
+  MessagePack / JSON wire shape is unchanged; it is populated only from
+  payload-v2 frames and will be exposed with a wire protocol-version bump.
+- `StorageEngine::new_with_tuning*` are deprecated in favour of
+  `StorageOptions`; they still work for one release.
+
 ## [0.1.4] — unreleased
 
 Durability and upgrade release. **0.1.0–0.1.3 can lose acknowledged data** in the two situations
