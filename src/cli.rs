@@ -127,6 +127,35 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     match args[1].as_str() {
+        #[cfg(feature = "crypto")]
+        "keys" => {
+            if args.len() < 3 || args[2] != "init" {
+                eprintln!("usage: liven keys init [--path <key-file>] [--config <file>]");
+                exit(2);
+            }
+            let config = load_config(&args)?;
+            let mut cfg = liven::crypto::MasterKeyConfig::default();
+            let mut i = 3;
+            while i < args.len() {
+                if args[i] == "--path" && i + 1 < args.len() {
+                    cfg.path = Some(PathBuf::from(&args[i + 1]));
+                    i += 2;
+                } else if args[i] == "--allow-in-data-dir" {
+                    cfg.allow_master_key_in_data_dir = true;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            let data_dir = PathBuf::from(&config.storage.data_directory);
+            match liven::crypto::init_master_key(&data_dir, &cfg) {
+                Ok(path) => println!("created master key at {}", path.display()),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    exit(1);
+                }
+            }
+        }
         #[cfg(feature = "server")]
         "reset-key" => {
             // Check if server is running

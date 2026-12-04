@@ -61,14 +61,23 @@ directories keep opening; new segments use the versioned v2 format.
   `zeroize`; no `-sys`/`cc`/`bindgen`).
 - `MasterKey` loading from `LIVEN_MASTER_KEY` (base64) or a key file; the
   default path is outside the data directory and startup is refused if the key
-  resolves inside it unless `allow_master_key_in_data_dir` is set. See
+  resolves inside it unless `allow_master_key_in_data_dir` is set. The master
+  key is **never generated implicitly** except for a brand-new data directory
+  (no registry, no segments); a missing key over an existing registry fails
+  closed naming the expected path. Server mode requires an explicit key source
+  (env or path) and never uses the default path. `liven keys init` creates a key
+  explicitly. Startup logs the key source and fingerprint. See
   `docs/threat-model.md`.
 - `KeyProvider` trait + `LocalKeyProvider` (HKDF-SHA256 KEK, XChaCha20-Poly1305
-  wrapping with a fresh 24-byte nonce; wrapped-DEK AAD binds index + tenant).
+  wrapping with a fresh 24-byte nonce; wrapped-DEK AAD binds index + tenant; the
+  provider fingerprint is derived with its own HKDF label
+  `liven/kek-fingerprint/v1`).
 - `KeyRegistry`: authoritative append-only manifest + per-key files with the
   documented crash ordering (Create = key file fsync → manifest → use; Shred =
   intent → delete → fsync dir → done). Per-tenant DEKs with `u32` indices;
-  `create_dek`, `dek`, `dek_for_tenant`, `active_for_tenant`, `shred`.
+  `create_dek`, `dek`, `dek_for_tenant`, `active_for_tenant`, `shred`. Every
+  manifest line is MAC'd with a key derived from the same root; a wrong master
+  key or a tampered line fails closed naming the key source.
 
 ## [0.1.4] — unreleased
 

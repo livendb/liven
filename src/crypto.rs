@@ -44,6 +44,22 @@ pub enum CryptoError {
         "the master key must live outside the data directory (set allow_master_key_in_data_dir to override)"
     )]
     MasterKeyInDataDir,
+    #[error(
+        "server mode requires an explicit key source (LIVEN_MASTER_KEY or a configured key path); no default path is used"
+    )]
+    ExplicitKeySourceRequired,
+    #[error(
+        "no master key at '{path}'; run `liven keys init` to create one, or point at an existing key"
+    )]
+    MasterKeyMissing { path: String },
+    #[error(
+        "master key fingerprint mismatch: registry expects {expected}, found {found} (key source: {path})"
+    )]
+    ProviderMismatch {
+        expected: String,
+        found: String,
+        path: String,
+    },
     #[error("invalid master key: {0}")]
     InvalidMasterKey(String),
     #[error("base64 error: {0}")]
@@ -123,10 +139,14 @@ impl MasterKey {
 /// Where the master key comes from and whether it may live inside `data_dir`.
 #[derive(Debug, Clone, Default)]
 pub struct MasterKeyConfig {
-    /// Explicit key file path. `None` uses [`default_master_key_path`].
+    /// Explicit key file path. `None` uses [`default_master_key_path`] (embedded)
+    /// or is refused (server, when `require_explicit_source` is set).
     pub path: Option<PathBuf>,
     /// Allow the key file inside the data directory (discouraged; threat model).
     pub allow_master_key_in_data_dir: bool,
+    /// Server mode: require `LIVEN_MASTER_KEY` or an explicit `path`; never fall
+    /// back to the default path.
+    pub require_explicit_source: bool,
 }
 
 /// Default master-key location: `$XDG_CONFIG_HOME/liven/master.key`, else
@@ -153,10 +173,27 @@ pub fn key_inside_data_dir(key_path: &Path, data_dir: &Path) -> bool {
     canonical(key_path).starts_with(canonical(data_dir))
 }
 
-/// Resolve the master key: `LIVEN_MASTER_KEY` first, then the configured file
-/// (created if missing). Enforces the "not inside the data directory" policy.
+/// True when `data_dir` has no key registry and no segment files (a fresh
+/// install). Only then may a missing master key be generated implicitly.
+pub fn data_dir_is_brand_new(data_dir: &Path) -> bool {
+    if data_dir.join("keys").join("manifest.log").exists() {
+        return false;
+    }
+    match fs::read_dir(data_dir) {
+        Ok(entries) => !entries
+            .filter_map(|e| e.ok())
+            .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("liven")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// Resolve the master key: `LIVEN_MASTER_KEY` first, then the configured file.
 ///
-/// Returns the key and a human-readable source description.
+/// Generation rules: a missing key is **only** generated when the data directory
+/// is brand new (no registry, no segments). If a registry exists and the key is
+/// missing, this fails closed naming the expected path. Server mode
+/// (`require_explicit_source`) never uses the default path.
 pub fn resolve_master_key(data_dir: &Path, cfg: &MasterKeyConfig) -> Result<(MasterKey, String)> {
     if let Ok(value) = std::env::var(MASTER_KEY_ENV)
         && !value.trim().is_empty()
@@ -167,18 +204,53 @@ pub fn resolve_master_key(data_dir: &Path, cfg: &MasterKeyConfig) -> Result<(Mas
         ));
     }
 
+    if cfg.require_explicit_source && cfg.path.is_none() {
+        return Err(CryptoError::ExplicitKeySourceRequired);
+    }
+
     let path = cfg.path.clone().unwrap_or_else(default_master_key_path);
     if key_inside_data_dir(&path, data_dir) && !cfg.allow_master_key_in_data_dir {
         return Err(CryptoError::MasterKeyInDataDir);
     }
 
     if path.exists() {
-        Ok((MasterKey::from_file(&path)?, path.display().to_string()))
-    } else {
+        return Ok((MasterKey::from_file(&path)?, path.display().to_string()));
+    }
+
+    // Missing key: generate only for a brand-new directory.
+    if data_dir_is_brand_new(data_dir) {
         let key = MasterKey::generate();
         key.save(&path)?;
-        Ok((key, format!("{} (generated)", path.display())))
+        return Ok((key, format!("{} (generated)", path.display())));
     }
+
+    Err(CryptoError::MasterKeyMissing {
+        path: path.display().to_string(),
+    })
+}
+
+/// Explicitly create a master key (`liven keys init`). Refuses to overwrite an
+/// existing key or to create one for a directory that already has a registry.
+pub fn init_master_key(data_dir: &Path, cfg: &MasterKeyConfig) -> Result<PathBuf> {
+    let path = cfg.path.clone().unwrap_or_else(default_master_key_path);
+    if key_inside_data_dir(&path, data_dir) && !cfg.allow_master_key_in_data_dir {
+        return Err(CryptoError::MasterKeyInDataDir);
+    }
+    if path.exists() {
+        return Err(CryptoError::InvalidMasterKey(format!(
+            "refusing to overwrite an existing master key at {}",
+            path.display()
+        )));
+    }
+    if data_dir.join("keys").join("manifest.log").exists() {
+        return Err(CryptoError::InvalidMasterKey(format!(
+            "refusing to create a new master key: {} already has a key registry",
+            data_dir.display()
+        )));
+    }
+    let key = MasterKey::generate();
+    key.save(&path)?;
+    Ok(path)
 }
 
 // ───────────────────────────── key provider ─────────────────────────────
@@ -191,24 +263,35 @@ pub trait KeyProvider: Send + Sync {
     fn provider_id(&self) -> &str;
     /// Wrap-suite id stored in the DEK file.
     fn wrap_suite(&self) -> u16;
+    /// MAC for one manifest line, using a key derived from the same root.
+    fn manifest_mac(&self, data: &[u8]) -> [u8; 32];
 }
 
 /// KEK derived from a [`MasterKey`] with HKDF-SHA256; wraps DEKs with
 /// XChaCha20-Poly1305 and a fresh random 24-byte nonce.
 pub struct LocalKeyProvider {
     kek: Zeroizing<[u8; 32]>,
+    mac_key: Zeroizing<[u8; 32]>,
     id: String,
 }
 
 impl LocalKeyProvider {
     pub fn from_master(master: &MasterKey) -> Self {
-        let hk = Hkdf::<Sha256>::new(Some(b"liven/kek/v1"), master.as_bytes());
         let mut kek = Zeroizing::new([0u8; 32]);
-        hk.expand(b"liven/kek/v1/dek-wrap", &mut kek[..])
+        Hkdf::<Sha256>::new(Some(b"liven/kek/v1"), master.as_bytes())
+            .expand(b"liven/kek/v1/dek-wrap", &mut kek[..])
             .expect("32-byte HKDF output");
-        let fingerprint = blake3::hash(&kek[..]);
-        let id = format!("local:{}", &fingerprint.to_hex().as_str()[..16]);
-        Self { kek, id }
+        let mut mac_key = Zeroizing::new([0u8; 32]);
+        Hkdf::<Sha256>::new(Some(b"liven/manifest-mac/v1"), master.as_bytes())
+            .expand(b"manifest-mac", &mut mac_key[..])
+            .expect("32-byte HKDF output");
+        // Provider id is derived with its own label, not read out of the KEK.
+        let mut fp = [0u8; 16];
+        Hkdf::<Sha256>::new(Some(b"liven/kek-fingerprint/v1"), master.as_bytes())
+            .expand(b"fingerprint", &mut fp)
+            .expect("16-byte HKDF output");
+        let id = format!("local:{}", hex(&fp));
+        Self { kek, mac_key, id }
     }
 
     /// Resolve the master key per [`MasterKeyConfig`] and build the provider.
@@ -271,6 +354,10 @@ impl KeyProvider for LocalKeyProvider {
 
     fn wrap_suite(&self) -> u16 {
         WRAP_SUITE_LOCAL_XCHACHA20
+    }
+
+    fn manifest_mac(&self, data: &[u8]) -> [u8; 32] {
+        *blake3::keyed_hash(&self.mac_key, data).as_bytes()
     }
 }
 
@@ -339,14 +426,29 @@ pub struct KeyRegistry {
     state: Mutex<RegistryState>,
 }
 
+impl std::fmt::Debug for KeyRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let entries = self
+            .state
+            .lock()
+            .map(|s| s.entries.len())
+            .unwrap_or_default();
+        f.debug_struct("KeyRegistry")
+            .field("entries", &entries)
+            .finish()
+    }
+}
+
 impl KeyRegistry {
-    pub fn open(data_dir: &Path, provider: Arc<dyn KeyProvider>) -> Result<Self> {
+    /// Open the registry. `key_source` is the master-key path/source, used only
+    /// to make a fingerprint-mismatch error actionable.
+    pub fn open(data_dir: &Path, provider: Arc<dyn KeyProvider>, key_source: &str) -> Result<Self> {
         let keys_dir = data_dir.join("keys");
         fs::create_dir_all(&keys_dir)?;
         sync_dir(data_dir)?;
         let manifest_path = keys_dir.join("manifest.log");
 
-        let events = read_manifest(&manifest_path)?;
+        let events = read_manifest(&manifest_path, provider.as_ref(), key_source)?;
         let mut state = RegistryState {
             entries: Vec::new(),
             next_index: 1,
@@ -383,6 +485,23 @@ impl KeyRegistry {
             }
         }
 
+        // The master key must match the registry. A mismatch means the wrong key
+        // was supplied (or the key file was replaced): fail closed.
+        let current = provider.provider_id().to_string();
+        if let Some(expected) = state
+            .entries
+            .iter()
+            .filter(|e| e.status != KeyStatus::Shredded)
+            .map(|e| e.provider_id.clone())
+            .find(|id| id != &current)
+        {
+            return Err(CryptoError::ProviderMismatch {
+                expected,
+                found: current,
+                path: key_source.to_string(),
+            });
+        }
+
         let registry = Self {
             keys_dir,
             manifest_path,
@@ -408,13 +527,16 @@ impl KeyRegistry {
     }
 
     fn append_event(&self, event: &ManifestEvent) -> Result<()> {
-        let line =
+        let json =
             serde_json::to_vec(event).map_err(|e| CryptoError::CorruptManifest(e.to_string()))?;
+        let mac = self.provider.manifest_mac(&json);
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.manifest_path)?;
-        f.write_all(&line)?;
+        f.write_all(hex(&mac).as_bytes())?;
+        f.write_all(b" ")?;
+        f.write_all(&json)?;
         f.write_all(b"\n")?;
         f.sync_all()?;
         if let Some(parent) = self.manifest_path.parent() {
@@ -610,6 +732,58 @@ impl KeyRegistry {
     }
 }
 
+/// Open the crypto stack: resolve the master key, build the local provider, open
+/// the key registry, and log the source + fingerprint. This is the entry point
+/// the write/read path uses in increment 2.
+pub struct OpenedCrypto {
+    pub provider: Arc<dyn KeyProvider>,
+    pub registry: KeyRegistry,
+    /// Master-key source (path, `env:LIVEN_MASTER_KEY`, or `… (generated)`).
+    pub source: String,
+    /// KEK fingerprint (also the manifest `provider_id`).
+    pub fingerprint: String,
+}
+
+pub fn open(data_dir: &Path, cfg: &MasterKeyConfig) -> Result<OpenedCrypto> {
+    let (master, source) = resolve_master_key(data_dir, cfg)?;
+    let provider: Arc<dyn KeyProvider> = Arc::new(LocalKeyProvider::from_master(&master));
+    let fingerprint = provider.provider_id().to_string();
+    let registry = KeyRegistry::open(data_dir, provider.clone(), &source)?;
+    tracing::info!(
+        key_source = %source,
+        key_fingerprint = %fingerprint,
+        "encryption key loaded"
+    );
+    Ok(OpenedCrypto {
+        provider,
+        registry,
+        source,
+        fingerprint,
+    })
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+fn decode_hex(bytes: &[u8]) -> Option<[u8; 32]> {
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = (bytes[2 * i] as char).to_digit(16)?;
+        let lo = (bytes[2 * i + 1] as char).to_digit(16)?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
 fn decode_key_file(raw: &[u8]) -> Result<(u16, String, Vec<u8>)> {
     if raw.len() < 4 + 1 + 2 + 2 + 4 || &raw[..4] != KEY_FILE_MAGIC {
         return Err(CryptoError::CorruptKeyFile("bad magic or short".into()));
@@ -681,7 +855,11 @@ fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn read_manifest(path: &Path) -> Result<Vec<ManifestEvent>> {
+fn read_manifest(
+    path: &Path,
+    provider: &dyn KeyProvider,
+    key_source: &str,
+) -> Result<Vec<ManifestEvent>> {
     let data = match fs::read(path) {
         Ok(d) => d,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -700,11 +878,28 @@ fn read_manifest(path: &Path) -> Result<Vec<ManifestEvent>> {
         f.sync_all()?;
     }
     let mut events = Vec::new();
-    for line in data[..complete_len].split(|&b| b == b'\n') {
+    for (n, line) in data[..complete_len].split(|&b| b == b'\n').enumerate() {
         if line.is_empty() {
             continue;
         }
-        let ev: ManifestEvent = serde_json::from_slice(line)
+        // Format: `<hex mac> <json>`. A missing or wrong MAC is tampering.
+        let Some(space) = line.iter().position(|&b| b == b' ') else {
+            return Err(CryptoError::CorruptManifest(format!(
+                "line {} has no MAC",
+                n + 1
+            )));
+        };
+        let expected = decode_hex(&line[..space]).ok_or_else(|| {
+            CryptoError::CorruptManifest(format!("line {} has a malformed MAC", n + 1))
+        })?;
+        let json = &line[space + 1..];
+        if provider.manifest_mac(json) != expected {
+            return Err(CryptoError::CorruptManifest(format!(
+                "line {} authentication failed (wrong master key at '{key_source}' or tampered manifest)",
+                n + 1
+            )));
+        }
+        let ev: ManifestEvent = serde_json::from_slice(json)
             .map_err(|e| CryptoError::CorruptManifest(e.to_string()))?;
         events.push(ev);
     }

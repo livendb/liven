@@ -3,7 +3,7 @@
 
 use liven::crypto::{
     CryptoError, KeyProvider, KeyRegistry, KeyStatus, LocalKeyProvider, MasterKey, MasterKeyConfig,
-    WRAP_SUITE_LOCAL_XCHACHA20, key_inside_data_dir, resolve_master_key,
+    WRAP_SUITE_LOCAL_XCHACHA20, init_master_key, key_inside_data_dir, resolve_master_key,
 };
 use std::sync::Arc;
 
@@ -12,11 +12,14 @@ fn provider(master: &MasterKey) -> Arc<dyn KeyProvider> {
 }
 
 fn open(dir: &std::path::Path, master: &MasterKey) -> KeyRegistry {
-    KeyRegistry::open(dir, provider(master)).unwrap()
+    KeyRegistry::open(dir, provider(master), "test").unwrap()
 }
 
 #[test]
 fn master_key_inside_data_dir_is_refused() {
+    if env_master_key_set() {
+        return;
+    }
     let data = tempfile::tempdir().unwrap();
     let inside = data.path().join("liven.key");
     std::fs::write(&inside, [0u8; 32]).unwrap();
@@ -25,6 +28,7 @@ fn master_key_inside_data_dir_is_refused() {
     let cfg = MasterKeyConfig {
         path: Some(inside.clone()),
         allow_master_key_in_data_dir: false,
+        ..Default::default()
     };
     let err = resolve_master_key(data.path(), &cfg).unwrap_err();
     assert!(matches!(err, CryptoError::MasterKeyInDataDir), "{err:?}");
@@ -33,6 +37,7 @@ fn master_key_inside_data_dir_is_refused() {
     let cfg = MasterKeyConfig {
         path: Some(inside),
         allow_master_key_in_data_dir: true,
+        ..Default::default()
     };
     assert!(resolve_master_key(data.path(), &cfg).is_ok());
 }
@@ -79,17 +84,22 @@ fn registry_reopen_continues_indices_and_decrypts() {
 }
 
 #[test]
-fn wrong_master_key_fails_to_unwrap() {
+fn wrong_master_key_fails_closed_on_open() {
     let data = tempfile::tempdir().unwrap();
-    let (wrong, i) = {
+    let wrong = {
         let good = MasterKey::generate();
         let reg = open(data.path(), &good);
-        let i = reg.create_dek("acme").unwrap();
-        (MasterKey::generate(), i)
+        reg.create_dek("acme").unwrap();
+        MasterKey::generate()
     };
-    let reg = open(data.path(), &wrong);
-    let err = reg.dek(i).unwrap_err();
-    assert!(matches!(err, CryptoError::UnwrapFailed), "{err:?}");
+    // The manifest is MAC'd with a key derived from the master, so a wrong key
+    // fails authentication before any DEK is read.
+    let err = KeyRegistry::open(data.path(), provider(&wrong), "master-B").unwrap_err();
+    assert!(matches!(err, CryptoError::CorruptManifest(_)), "{err:?}");
+    assert!(
+        err.to_string().contains("master-B"),
+        "error must name the key source: {err}"
+    );
 }
 
 #[test]
@@ -154,4 +164,135 @@ fn dek_for_tenant_reuses_active_key() {
     reg.shred("acme").unwrap();
     let (i3, _) = reg.dek_for_tenant("acme").unwrap();
     assert_ne!(i3, i1, "a new DEK is created after shredding");
+}
+
+fn env_master_key_set() -> bool {
+    std::env::var("LIVEN_MASTER_KEY")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
+#[test]
+fn manifest_tamper_fails_closed() {
+    let data = tempfile::tempdir().unwrap();
+    let master = MasterKey::generate();
+    {
+        let reg = open(data.path(), &master);
+        reg.create_dek("acme").unwrap();
+    }
+    let manifest = data.path().join("keys").join("manifest.log");
+    let mut bytes = std::fs::read(&manifest).unwrap();
+    // Flip a byte inside the JSON payload (after the "<hex> " prefix).
+    let space = bytes.iter().position(|&b| b == b' ').unwrap();
+    bytes[space + 5] ^= 0x01;
+    std::fs::write(&manifest, &bytes).unwrap();
+
+    let err = KeyRegistry::open(data.path(), provider(&master), "test").unwrap_err();
+    assert!(matches!(err, CryptoError::CorruptManifest(_)), "{err:?}");
+}
+
+#[test]
+fn missing_key_with_existing_registry_fails_closed() {
+    if env_master_key_set() {
+        return;
+    }
+    let data = tempfile::tempdir().unwrap();
+    let keydir = tempfile::tempdir().unwrap();
+    let key_path = keydir.path().join("master.key");
+    let master = MasterKey::generate();
+    master.save(&key_path).unwrap();
+    {
+        let reg = open(data.path(), &master);
+        reg.create_dek("acme").unwrap();
+    }
+    std::fs::remove_file(&key_path).unwrap();
+
+    let cfg = MasterKeyConfig {
+        path: Some(key_path),
+        ..Default::default()
+    };
+    let err = resolve_master_key(data.path(), &cfg).unwrap_err();
+    match err {
+        CryptoError::MasterKeyMissing { path } => assert!(path.contains("master.key")),
+        other => panic!("expected MasterKeyMissing, got {other:?}"),
+    }
+}
+
+#[test]
+fn brand_new_dir_generates_key_only_once() {
+    if env_master_key_set() {
+        return;
+    }
+    let data = tempfile::tempdir().unwrap();
+    let keydir = tempfile::tempdir().unwrap();
+    let key_path = keydir.path().join("master.key");
+    let cfg = MasterKeyConfig {
+        path: Some(key_path.clone()),
+        ..Default::default()
+    };
+    let (_, src) = resolve_master_key(data.path(), &cfg).unwrap();
+    assert!(src.contains("generated"));
+    assert!(key_path.exists());
+    // Second call reloads the existing key (no regeneration).
+    let (_, src) = resolve_master_key(data.path(), &cfg).unwrap();
+    assert!(!src.contains("generated"));
+}
+
+#[test]
+fn init_refuses_existing_key_or_registry() {
+    let data = tempfile::tempdir().unwrap();
+    let keydir = tempfile::tempdir().unwrap();
+    let key_path = keydir.path().join("master.key");
+    let cfg = MasterKeyConfig {
+        path: Some(key_path.clone()),
+        ..Default::default()
+    };
+    assert_eq!(init_master_key(data.path(), &cfg).unwrap(), key_path);
+    assert!(init_master_key(data.path(), &cfg).is_err(), "no overwrite");
+
+    // A data dir that already has a registry refuses a fresh key.
+    let data2 = tempfile::tempdir().unwrap();
+    let master = MasterKey::generate();
+    {
+        let reg = open(data2.path(), &master);
+        reg.create_dek("acme").unwrap();
+    }
+    let key2dir = tempfile::tempdir().unwrap();
+    let cfg2 = MasterKeyConfig {
+        path: Some(key2dir.path().join("new.key")),
+        ..Default::default()
+    };
+    assert!(init_master_key(data2.path(), &cfg2).is_err());
+}
+
+#[test]
+fn provider_fingerprint_mismatch_fails_closed() {
+    let data = tempfile::tempdir().unwrap();
+    let a = MasterKey::generate();
+    {
+        let reg = open(data.path(), &a);
+        reg.create_dek("acme").unwrap();
+    }
+    let b = MasterKey::generate();
+    let err = KeyRegistry::open(data.path(), provider(&b), "/keys/master.key").unwrap_err();
+    // A wrong master fails manifest authentication; the error names the source.
+    assert!(matches!(err, CryptoError::CorruptManifest(_)), "{err:?}");
+    assert!(err.to_string().contains("/keys/master.key"), "{err}");
+}
+
+#[test]
+fn server_requires_explicit_source() {
+    if env_master_key_set() {
+        return;
+    }
+    let data = tempfile::tempdir().unwrap();
+    let cfg = MasterKeyConfig {
+        require_explicit_source: true,
+        ..Default::default()
+    };
+    let err = resolve_master_key(data.path(), &cfg).unwrap_err();
+    assert!(
+        matches!(err, CryptoError::ExplicitKeySourceRequired),
+        "{err:?}"
+    );
 }
