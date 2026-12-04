@@ -185,6 +185,11 @@ impl MasterKey {
     fn as_bytes(&self) -> &[u8] {
         &self.0[..]
     }
+
+    /// Copy the key bytes (zeroized on drop). Used for recovery export.
+    pub fn to_bytes(&self) -> Zeroizing<[u8; 32]> {
+        master_key_bytes(self)
+    }
 }
 
 /// Where the master key comes from and whether it may live inside `data_dir`.

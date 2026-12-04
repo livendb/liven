@@ -60,6 +60,15 @@ crypto = [
     "dep:zeroize",
     "dep:rand_chacha",
 ]
+# Optional post-quantum primitives (hybrid X25519+ML-KEM-768 and
+# Ed25519+ML-DSA-65). Pure Rust; off by default.
+pqc = [
+    "crypto",
+    "dep:ml-kem",
+    "dep:ml-dsa",
+    "dep:x25519-dalek",
+    "dep:ed25519-dalek",
+]
 
 
 [dependencies]
@@ -92,6 +101,12 @@ hkdf = { version = "0.12", optional = true }
 sha2 = { version = "0.10", optional = true }
 zeroize = { version = "1", optional = true }
 rand_chacha = { version = "0.3", optional = true }
+
+# Post-quantum (feature = "pqc"); RustCrypto / dalek, pure Rust.
+ml-kem = { version = "0.3", optional = true, default-features = false, features = ["alloc", "getrandom"] }
+ml-dsa = { version = "0.1", optional = true, default-features = false, features = ["alloc", "getrandom"] }
+x25519-dalek = { version = "3", optional = true, features = ["static_secrets"] }
+ed25519-dalek = { version = "3", optional = true, features = ["signature"] }
 
 # Server only
 axum = { version = "0.7.5", features = ["ws"], optional = true }

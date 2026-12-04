@@ -44,6 +44,8 @@ pub mod import_export;
 pub mod parser;
 #[cfg(feature = "test-hooks")]
 mod power_loss;
+#[cfg(feature = "pqc")]
+pub mod pqc;
 pub mod query;
 pub mod security;
 pub mod storage;

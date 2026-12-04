@@ -34,6 +34,34 @@ fn configured_path() -> Option<&'static Path> {
     CONFIG_PATH.get().and_then(|path| path.as_deref())
 }
 
+/// Write a secret file with 0600 permissions (recovery keys/exports).
+#[cfg(feature = "crypto")]
+fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = fs::File::create(path)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    Ok(())
+}
+
 /// Open the configured key provider (local master key or Vault Transit).
 #[cfg(all(feature = "crypto", feature = "server"))]
 fn open_configured_cipher(
@@ -172,62 +200,238 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     match args[1].as_str() {
         #[cfg(feature = "crypto")]
         "keys" => {
-            if args.len() < 3 || args[2] != "init" {
+            if args.len() < 3 {
                 eprintln!(
-                    "usage: liven keys init [--vault] [--path <key-file>] [--mac-path <file>] [--config <file>]"
+                    "usage: liven keys <init|recovery-init|recovery-export|recovery-rewrap> ..."
                 );
                 exit(2);
             }
-            let config = load_config(&args)?;
-            let is_vault = args.iter().any(|a| a == "--vault");
-            let mut cfg = liven::crypto::MasterKeyConfig::default();
-            let mut mac_path: Option<PathBuf> = None;
-            let mut i = 3;
-            while i < args.len() {
-                if args[i] == "--path" && i + 1 < args.len() {
-                    cfg.path = Some(PathBuf::from(&args[i + 1]));
-                    i += 2;
-                } else if args[i] == "--mac-path" && i + 1 < args.len() {
-                    mac_path = Some(PathBuf::from(&args[i + 1]));
-                    i += 2;
-                } else if args[i] == "--allow-in-data-dir" {
-                    cfg.allow_master_key_in_data_dir = true;
-                    i += 1;
-                } else {
-                    i += 1;
+            match args[2].as_str() {
+                "init" => {
+                    let config = load_config(&args)?;
+                    let is_vault = args.iter().any(|a| a == "--vault");
+                    let mut cfg = liven::crypto::MasterKeyConfig::default();
+                    let mut mac_path: Option<PathBuf> = None;
+                    let mut i = 3;
+                    while i < args.len() {
+                        if args[i] == "--path" && i + 1 < args.len() {
+                            cfg.path = Some(PathBuf::from(&args[i + 1]));
+                            i += 2;
+                        } else if args[i] == "--mac-path" && i + 1 < args.len() {
+                            mac_path = Some(PathBuf::from(&args[i + 1]));
+                            i += 2;
+                        } else if args[i] == "--allow-in-data-dir" {
+                            cfg.allow_master_key_in_data_dir = true;
+                            i += 1;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    let data_dir = PathBuf::from(&config.storage.data_directory);
+                    if is_vault {
+                        // The master key lives in Vault; only the local manifest-MAC
+                        // key is created here.
+                        let configured = mac_path.or_else(|| cfg.path.clone()).or_else(|| {
+                            config
+                                .security
+                                .encryption
+                                .vault
+                                .as_ref()
+                                .and_then(|v| v.manifest_mac_key_path.as_ref())
+                                .map(PathBuf::from)
+                        });
+                        match liven::crypto::init_manifest_mac_key(
+                            &data_dir,
+                            configured.as_deref(),
+                            cfg.allow_master_key_in_data_dir,
+                        ) {
+                            Ok(path) => {
+                                println!("created manifest MAC key at {}", path.display())
+                            }
+                            Err(e) => {
+                                eprintln!("error: {e}");
+                                exit(1);
+                            }
+                        }
+                    } else {
+                        match liven::crypto::init_master_key(&data_dir, &cfg) {
+                            Ok(path) => println!("created master key at {}", path.display()),
+                            Err(e) => {
+                                eprintln!("error: {e}");
+                                exit(1);
+                            }
+                        }
+                    }
                 }
-            }
-            let data_dir = PathBuf::from(&config.storage.data_directory);
-            if is_vault {
-                // The master key lives in Vault; only the local manifest-MAC key
-                // is created here.
-                let configured = mac_path.or_else(|| cfg.path.clone()).or_else(|| {
-                    config
-                        .security
-                        .encryption
-                        .vault
-                        .as_ref()
-                        .and_then(|v| v.manifest_mac_key_path.as_ref())
-                        .map(PathBuf::from)
-                });
-                match liven::crypto::init_manifest_mac_key(
-                    &data_dir,
-                    configured.as_deref(),
-                    cfg.allow_master_key_in_data_dir,
-                ) {
-                    Ok(path) => println!("created manifest MAC key at {}", path.display()),
-                    Err(e) => {
+                #[cfg(feature = "pqc")]
+                "recovery-init" => {
+                    let mut secret_path: Option<PathBuf> = None;
+                    let mut public_path: Option<PathBuf> = None;
+                    let mut i = 3;
+                    while i < args.len() {
+                        if args[i] == "--path" && i + 1 < args.len() {
+                            secret_path = Some(PathBuf::from(&args[i + 1]));
+                            i += 2;
+                        } else if args[i] == "--pub" && i + 1 < args.len() {
+                            public_path = Some(PathBuf::from(&args[i + 1]));
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    let default_base = liven::crypto::default_manifest_mac_key_path();
+                    let secret_path =
+                        secret_path.unwrap_or_else(|| default_base.with_file_name("recovery.key"));
+                    let public_path =
+                        public_path.unwrap_or_else(|| secret_path.with_extension("pub"));
+                    let (secret, public) = liven::pqc::HybridRecoverySecret::generate();
+                    if let Err(e) = write_private(&secret_path, &secret.to_bytes()[..]) {
+                        eprintln!("error: {e}");
+                        exit(1);
+                    }
+                    if let Err(e) = fs::write(&public_path, public.as_bytes()) {
+                        eprintln!("error: {e}");
+                        exit(1);
+                    }
+                    println!(
+                        "created hybrid recovery key: secret {} (0600), public {}",
+                        secret_path.display(),
+                        public_path.display()
+                    );
+                }
+                #[cfg(feature = "pqc")]
+                "recovery-export" => {
+                    let config = load_config(&args)?;
+                    let mut recovery_path: Option<PathBuf> = None;
+                    let mut out_path: Option<PathBuf> = None;
+                    let mut master_path: Option<PathBuf> = None;
+                    let mut i = 3;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--recovery" if i + 1 < args.len() => {
+                                recovery_path = Some(PathBuf::from(&args[i + 1]));
+                                i += 2;
+                            }
+                            "--out" if i + 1 < args.len() => {
+                                out_path = Some(PathBuf::from(&args[i + 1]));
+                                i += 2;
+                            }
+                            "--path" if i + 1 < args.len() => {
+                                master_path = Some(PathBuf::from(&args[i + 1]));
+                                i += 2;
+                            }
+                            _ => i += 1,
+                        }
+                    }
+                    let Some(recovery_path) = recovery_path else {
+                        eprintln!("error: --recovery <public-key-file> is required");
+                        exit(2);
+                    };
+                    let Some(out_path) = out_path else {
+                        eprintln!("error: --out <file> is required");
+                        exit(2);
+                    };
+                    let recovery = match fs::read(&recovery_path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|b| {
+                            liven::pqc::HybridRecoveryPublic::from_bytes(&b)
+                                .map_err(|e| e.to_string())
+                        }) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            exit(1);
+                        }
+                    };
+                    let key_cfg = liven::crypto::MasterKeyConfig {
+                        path: master_path,
+                        require_explicit_source: true,
+                        ..Default::default()
+                    };
+                    let (master, _) = match liven::crypto::resolve_master_key(
+                        Path::new(&config.storage.data_directory),
+                        &key_cfg,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            exit(1);
+                        }
+                    };
+                    let blob = match liven::pqc::export_master_key(&master.to_bytes(), &recovery) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            exit(1);
+                        }
+                    };
+                    if let Err(e) = write_private(&out_path, &blob) {
+                        eprintln!("error: {e}");
+                        exit(1);
+                    }
+                    println!("wrote recovery export to {}", out_path.display());
+                }
+                #[cfg(feature = "pqc")]
+                "recovery-rewrap" => {
+                    let mut old_path: Option<PathBuf> = None;
+                    let mut new_public_path: Option<PathBuf> = None;
+                    let mut in_path: Option<PathBuf> = None;
+                    let mut out_path: Option<PathBuf> = None;
+                    let mut i = 3;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--old" if i + 1 < args.len() => {
+                                old_path = Some(PathBuf::from(&args[i + 1]));
+                                i += 2;
+                            }
+                            "--new-public" if i + 1 < args.len() => {
+                                new_public_path = Some(PathBuf::from(&args[i + 1]));
+                                i += 2;
+                            }
+                            "--in" if i + 1 < args.len() => {
+                                in_path = Some(PathBuf::from(&args[i + 1]));
+                                i += 2;
+                            }
+                            "--out" if i + 1 < args.len() => {
+                                out_path = Some(PathBuf::from(&args[i + 1]));
+                                i += 2;
+                            }
+                            _ => i += 1,
+                        }
+                    }
+                    let (Some(old_path), Some(new_public_path), Some(in_path), Some(out_path)) =
+                        (old_path, new_public_path, in_path, out_path)
+                    else {
+                        eprintln!(
+                            "error: --old <secret> --new-public <file> --in <blob> --out <blob> are required"
+                        );
+                        exit(2);
+                    };
+                    let result = (|| -> Result<(), String> {
+                        let secret = liven::pqc::HybridRecoverySecret::from_bytes(
+                            &fs::read(&old_path).map_err(|e| e.to_string())?,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let new_public = liven::pqc::HybridRecoveryPublic::from_bytes(
+                            &fs::read(&new_public_path).map_err(|e| e.to_string())?,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let blob = fs::read(&in_path).map_err(|e| e.to_string())?;
+                        let rewrapped =
+                            liven::pqc::rewrap_recovery_export(&secret, &blob, &new_public)
+                                .map_err(|e| e.to_string())?;
+                        write_private(&out_path, &rewrapped).map_err(|e| e.to_string())?;
+                        println!("rewrapped recovery export into {}", out_path.display());
+                        Ok(())
+                    })();
+                    if let Err(e) = result {
                         eprintln!("error: {e}");
                         exit(1);
                     }
                 }
-            } else {
-                match liven::crypto::init_master_key(&data_dir, &cfg) {
-                    Ok(path) => println!("created master key at {}", path.display()),
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        exit(1);
-                    }
+                other => {
+                    eprintln!("unknown keys subcommand '{other}'");
+                    exit(2);
                 }
             }
         }

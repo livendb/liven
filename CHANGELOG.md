@@ -143,6 +143,14 @@ directories keep opening; new segments use the versioned v2 format.
   key (`LIVEN_MANIFEST_MAC_KEY`, a key file, or
   `liven keys init --vault`), independent of Vault. `provider_id` includes the
   Vault namespace. Wrapped-DEK suite id: `2`.
+- **Optional `pqc` feature (off by default).** Pure-Rust hybrid primitives:
+  X25519 + ML-KEM-768 recovery wrapping (`HybridRecoverySecret` /
+  `HybridRecoveryPublic`, suite `1`) and Ed25519 + ML-DSA-65 signatures
+  (`HybridSigningKey` / `HybridVerifyKey`, suite `1`) for hash-chain anchors.
+  `liven keys recovery-init|recovery-export|recovery-rewrap` create a recovery
+  key, seal the master key to it, and rewrap exports. Crates: `ml-kem` 0.3.4
+  and `ml-dsa` 0.1.2 (RustCrypto, pure Rust, **not externally audited**),
+  `x25519-dalek` 3.0.0, `ed25519-dalek` 3.0.0. See `docs/pqc.md`.
 - Benchmarks: `write_path_bench --encrypted` and `--sync off` (test-hooks only),
   plus `crypto_bench` (payload encode/decode microbenchmarks and a 100k-record
   read-path comparison). Results in `bench-results/2026-12-04-phase1-crypto.md`.
