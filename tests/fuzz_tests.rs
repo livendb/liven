@@ -187,29 +187,19 @@ proptest! {
         let _ = truncated.to_string();
     }
 
-    /// Keys at and around the 32-byte boundary must behave correctly
+    /// Keys up to the hard encoding limit must succeed (the old 32-byte cap
+    /// is gone; the configurable per-engine cap is enforced by StorageEngine).
     #[test]
     fn fuzz_stream_key_length_boundary(base in "[a-z]{1,40}") {
         let key = &base[..base.len().min(40)];
 
-        if key.len() <= 32 {
-            // Keys at or under limit must succeed
-            let result = StreamKey::try_new(key);
-            prop_assert!(
-                result.is_ok(),
-                "Key of {} bytes should succeed, got: {:?}",
-                key.len(),
-                result
-            );
-        } else {
-            // Keys over limit must return KeyTooLong, never panic
-            let result = StreamKey::try_new(key);
-            prop_assert!(
-                result.is_err(),
-                "Key of {} bytes should fail with KeyTooLong",
-                key.len()
-            );
-        }
+        let result = StreamKey::try_new(key);
+        prop_assert!(
+            result.is_ok(),
+            "Key of {} bytes should succeed, got: {:?}",
+            key.len(),
+            result
+        );
 
         // from_str_truncated must always succeed and produce a key <= 32 bytes
         let truncated = StreamKey::from_str_truncated(key);
@@ -219,6 +209,15 @@ proptest! {
             truncated.as_bytes().len()
         );
     }
+}
+
+#[test]
+fn hard_stream_key_limit_is_enforced() {
+    use liven::storage::key::MAX_ENCODED_COMPONENT_BYTES;
+    let ok = "a".repeat(MAX_ENCODED_COMPONENT_BYTES);
+    assert!(StreamKey::try_new(&ok).is_ok());
+    let too_long = "a".repeat(MAX_ENCODED_COMPONENT_BYTES + 1);
+    assert!(StreamKey::try_new(&too_long).is_err());
 }
 
 // ── Storage Invariants ────────────────────────────────────────────────────────

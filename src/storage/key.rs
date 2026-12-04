@@ -1,35 +1,41 @@
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct StreamKey {
-    bytes: [u8; 32],
-    len: u8,
+/// Hard encoding limit for a key (u16 length on disk).
+pub const MAX_ENCODED_COMPONENT_BYTES: usize = u16::MAX as usize;
+/// Default per-record key cap; overridable via `limits.max_key_bytes`.
+pub const DEFAULT_MAX_KEY_BYTES: usize = 1024;
+
+/// A record key. UTF-8, variable length. `Arc<str>` makes clones cheap (the
+/// flusher and recovery copy keys frequently) without adding a dependency.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StreamKey(Arc<str>);
+
+impl Default for StreamKey {
+    fn default() -> Self {
+        Self(Arc::from(""))
+    }
 }
 
 impl StreamKey {
-    /// Create a new StreamKey from a string slice, validating it is <= 32 bytes.
+    /// Validates only the hard encoding limit. The configured
+    /// `max_key_bytes` is enforced by `StorageEngine`.
     pub fn from_str(s: &str) -> crate::error::Result<Self> {
-        let bytes = s.as_bytes();
-        if bytes.len() > 32 {
+        if s.len() > MAX_ENCODED_COMPONENT_BYTES {
             return Err(crate::error::LivenError::KeyTooLong {
-                len: bytes.len(),
-                key: s.to_string(),
+                len: s.len(),
+                key: s.chars().take(64).collect(),
             });
         }
-        let mut arr = [0u8; 32];
-        arr[..bytes.len()].copy_from_slice(bytes);
-        Ok(Self {
-            bytes: arr,
-            len: bytes.len() as u8,
-        })
+        Ok(Self(Arc::from(s)))
     }
 
-    /// Try to create a new StreamKey, returning a key too long error if length > 32 bytes.
     pub fn try_new(s: &str) -> crate::error::Result<Self> {
         Self::from_str(s)
     }
 
-    /// Create a StreamKey from a string slice, truncating to 32 bytes safely (UTF-8 aware).
+    /// Truncate to 32 bytes safely (UTF-8 aware). Used only for generated
+    /// labels such as `status` / `count`, never for caller data.
     pub fn from_str_truncated(s: &str) -> Self {
         let mut bytes = s.as_bytes();
         if bytes.len() > 32 {
@@ -38,63 +44,46 @@ impl StreamKey {
                 bytes = &bytes[..bytes.len() - 1];
             }
         }
-        let mut arr = [0u8; 32];
-        arr[..bytes.len()].copy_from_slice(bytes);
-        Self {
-            bytes: arr,
-            len: bytes.len() as u8,
-        }
+        Self(Arc::from(std::str::from_utf8(bytes).unwrap_or("")))
     }
 
-    /// Generate a K-sortable unique 32-byte ASCII/UTF-8 stack key.
-    /// Combines a 64-bit microsecond-precision timestamp in hex (16 chars)
-    /// and 16 characters of random hex entropy.
+    /// Generate a K-sortable unique 32-byte ASCII key.
     pub fn generate_k_sortable() -> Self {
         use std::time::{SystemTime, UNIX_EPOCH};
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_micros() as u64;
-
-        // Format microsecond timestamp to hex (16 chars)
         let ts_hex = format!("{:016x}", now);
-
-        // Generate 16 chars of random hex entropy (8 bytes)
         let mut rand_bytes = [0u8; 8];
         use rand::RngCore;
         rand::thread_rng().fill_bytes(&mut rand_bytes);
         let rand_hex = format!("{:016x}", u64::from_be_bytes(rand_bytes));
-
-        let mut arr = [0u8; 32];
-        arr[..16].copy_from_slice(ts_hex.as_bytes());
-        arr[16..32].copy_from_slice(rand_hex.as_bytes());
-
-        Self {
-            bytes: arr,
-            len: 32,
-        }
+        Self(Arc::from(format!("{ts_hex}{rand_hex}")))
     }
 
-    /// Get the string representation of the StreamKey.
     pub fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or("")
+        &self.0
     }
 
-    /// Convert to a raw byte slice.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len as usize]
+        self.0.as_bytes()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }
 
 impl std::fmt::Display for StreamKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.as_str())
+        f.write_str(&self.0)
     }
 }
 
 impl std::fmt::Debug for StreamKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "StreamKey({:?})", self.as_str())
+        write!(f, "StreamKey({:?})", self.0)
     }
 }
 
@@ -103,7 +92,7 @@ impl Serialize for StreamKey {
     where
         S: serde::Serializer,
     {
-        serializer.serialize_str(self.as_str())
+        serializer.serialize_str(&self.0)
     }
 }
 

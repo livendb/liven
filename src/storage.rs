@@ -3917,7 +3917,7 @@ fn execute_batch_append(
                         type_tag,
                         flags,
                         stream_name: stream_name.clone(),
-                        key: *key,
+                        key: key.clone(),
                         value: value.clone(),
                     };
 
@@ -3992,7 +3992,7 @@ fn execute_batch_append(
                         type_tag,
                         flags: 0x01,
                         stream_name: stream_name.clone(),
-                        key: *key,
+                        key: key.clone(),
                         value: value.clone(),
                     };
                     batch_records_to_add.push((record, frame_len, false, true));
@@ -4046,7 +4046,7 @@ fn execute_batch_append(
                             type_tag,
                             flags,
                             stream_name: stream_name.clone(),
-                            key: *key,
+                            key: key.clone(),
                             value: DataValue::Null,
                         };
 
@@ -4124,7 +4124,7 @@ fn execute_batch_append(
                             type_tag,
                             flags: 0x01,
                             stream_name: stream_name.clone(),
-                            key: *key,
+                            key: key.clone(),
                             value: value.clone(),
                         };
                         batch_records_to_add.push((record, frame_len, false, false));
