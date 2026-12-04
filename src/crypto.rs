@@ -925,6 +925,8 @@ fn data_aad(aad: &AadContext<'_>, suite: u8, key_index: u32) -> Vec<u8> {
     out
 }
 
+impl crate::cipher::sealed::Sealed for OpenedCrypto {}
+
 impl Cipher for OpenedCrypto {
     fn encrypt(
         &self,

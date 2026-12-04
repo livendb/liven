@@ -309,6 +309,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 let encryption_mode =
                     liven::cipher::EncryptionMode::parse(&config.security.encryption.mode)
                         .unwrap_or(liven::cipher::EncryptionMode::Off);
+                #[cfg_attr(not(feature = "crypto"), allow(unused_mut))]
                 let mut cipher: Option<Arc<dyn liven::cipher::Cipher>> = None;
                 if encryption_mode != liven::cipher::EncryptionMode::Off {
                     #[cfg(feature = "crypto")]

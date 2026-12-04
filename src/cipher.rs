@@ -74,8 +74,14 @@ pub const ENVELOPE_PREFIX_LEN: usize = 1 + 4 + 24;
 /// Authentication tag length for the data AEAD (XChaCha20-Poly1305).
 pub const AEAD_TAG_LEN: usize = 16;
 
-/// Encrypts/decrypts record values. Implemented by the `crypto` feature.
-pub trait Cipher: Send + Sync {
+/// Sealing supertrait: only types in this crate can implement [`Cipher`].
+pub(crate) mod sealed {
+    pub trait Sealed {}
+}
+
+/// Encrypts/decrypts record values. Implemented by the `crypto` feature and
+/// sealed: external crates cannot provide their own implementation.
+pub trait Cipher: sealed::Sealed + Send + Sync {
     /// Encrypt `plaintext` for `tenant`. Returns the envelope
     /// `suite | key_index | nonce | ciphertext`.
     fn encrypt(

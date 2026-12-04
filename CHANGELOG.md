@@ -89,6 +89,8 @@ directories keep opening; new segments use the versioned v2 format.
   `create_dek`, `dek`, `dek_for_tenant`, `active_for_tenant`, `shred`. Every
   manifest line is MAC'd with a key derived from the same root; a wrong master
   key or a tampered line fails closed naming the key source.
+- `cipher::Cipher` is **sealed** (private supertrait): external crates cannot
+  implement it, so the engine can rely on envelope/AAD invariants.
 - Frame-envelope cipher (`cipher::Cipher`, implemented by `OpenedCrypto`):
   XChaCha20-Poly1305; envelope `suite u8 | key_index u32 | nonce[24] | ct`; AAD
   binds the frame header minus CRC (`seq_id, timestamp, type_tag, flags,
