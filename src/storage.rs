@@ -12,6 +12,8 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 
+use self::key::IndexKey;
+
 /// Controls how `recover()` handles corrupted or truncated segment files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryMode {
@@ -302,7 +304,7 @@ pub struct StorageEngine {
     // We protect the active file handle and its size using a Mutex to serialize append operations
     active_file: Arc<Mutex<Option<File>>>,
     active_size: Arc<Mutex<u64>>,
-    pub skipmap: Arc<SkipMap<String, LogPointer>>,
+    pub skipmap: Arc<SkipMap<IndexKey, LogPointer>>,
     broadcast_tx: broadcast::Sender<Record>,
     file_handles: Arc<Mutex<HashMap<u64, Arc<File>>>>,
     ring_buffer: ring_buffer::LogRingBuffer,

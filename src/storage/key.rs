@@ -105,3 +105,144 @@ impl<'de> Deserialize<'de> for StreamKey {
         StreamKey::from_str(&s).map_err(serde::de::Error::custom)
     }
 }
+
+/// Maximum namespace depth (`org → user → agent → session`).
+pub const MAX_NAMESPACE_DEPTH: usize = 4;
+
+/// Order-preserving, binary-safe primary-index key.
+///
+/// Layout: `ns_count u8 | (len u16 | component)* | stream_len u16 | stream
+/// | key bytes`. The final key component is unprefixed so lexicographic order
+/// over the encoded bytes is key order within a (namespace, stream).
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct IndexKey(Vec<u8>);
+
+impl IndexKey {
+    pub fn new(namespace: &[String], stream: &str, key: &[u8]) -> crate::error::Result<Self> {
+        let mut out = Self::encode_namespace(namespace)?;
+        if stream.len() > MAX_ENCODED_COMPONENT_BYTES {
+            return Err(crate::error::LivenError::KeyTooLong {
+                len: stream.len(),
+                key: stream.chars().take(64).collect(),
+            });
+        }
+        out.extend_from_slice(&(stream.len() as u16).to_be_bytes());
+        out.extend_from_slice(stream.as_bytes());
+        out.extend_from_slice(key);
+        Ok(Self(out))
+    }
+
+    /// Prefix covering every key in `(namespace, stream)`.
+    pub fn stream_prefix(namespace: &[String], stream: &str) -> crate::error::Result<Self> {
+        Self::new(namespace, stream, &[])
+    }
+
+    /// Prefix covering every stream in `namespace`.
+    pub fn namespace_prefix(namespace: &[String]) -> crate::error::Result<Self> {
+        Self::encode_namespace(namespace).map(Self)
+    }
+
+    fn encode_namespace(namespace: &[String]) -> crate::error::Result<Vec<u8>> {
+        if namespace.len() > MAX_NAMESPACE_DEPTH {
+            return Err(crate::error::LivenError::Query(format!(
+                "namespace depth {} exceeds the maximum of {MAX_NAMESPACE_DEPTH}",
+                namespace.len()
+            )));
+        }
+        let mut out = Vec::with_capacity(1 + namespace.iter().map(|c| c.len() + 2).sum::<usize>());
+        out.push(namespace.len() as u8);
+        for component in namespace {
+            if component.len() > MAX_ENCODED_COMPONENT_BYTES {
+                return Err(crate::error::LivenError::KeyTooLong {
+                    len: component.len(),
+                    key: component.chars().take(64).collect(),
+                });
+            }
+            out.extend_from_slice(&(component.len() as u16).to_be_bytes());
+            out.extend_from_slice(component.as_bytes());
+        }
+        Ok(out)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// True when `other` is inside this prefix.
+    pub fn is_prefix_of(&self, other: &IndexKey) -> bool {
+        other.0.starts_with(&self.0)
+    }
+
+    /// Decode `(namespace, stream)` from a full key or a stream prefix.
+    pub fn decode_stream(&self) -> Option<(Vec<String>, String)> {
+        let mut pos = 0usize;
+        let count = *self.0.first()? as usize;
+        pos += 1;
+        let mut namespace = Vec::with_capacity(count);
+        for _ in 0..count {
+            let len = u16::from_be_bytes([*self.0.get(pos)?, *self.0.get(pos + 1)?]) as usize;
+            pos += 2;
+            namespace.push(
+                std::str::from_utf8(self.0.get(pos..pos + len)?)
+                    .ok()?
+                    .to_string(),
+            );
+            pos += len;
+        }
+        let len = u16::from_be_bytes([*self.0.get(pos)?, *self.0.get(pos + 1)?]) as usize;
+        pos += 2;
+        let stream = std::str::from_utf8(self.0.get(pos..pos + len)?)
+            .ok()?
+            .to_string();
+        Some((namespace, stream))
+    }
+
+    /// The caller key bytes (after the namespace and stream).
+    pub fn key_bytes(&self) -> Option<&[u8]> {
+        let mut pos = 0usize;
+        let count = *self.0.first()? as usize;
+        pos += 1;
+        for _ in 0..count {
+            let len = u16::from_be_bytes([*self.0.get(pos)?, *self.0.get(pos + 1)?]) as usize;
+            pos += 2 + len;
+        }
+        let len = u16::from_be_bytes([*self.0.get(pos)?, *self.0.get(pos + 1)?]) as usize;
+        pos += 2 + len;
+        self.0.get(pos..)
+    }
+
+    /// Human label for logs and recovery reports.
+    pub fn label(&self) -> String {
+        match self.decode_stream() {
+            Some((ns, stream)) => {
+                let key = self
+                    .key_bytes()
+                    .map(|k| String::from_utf8_lossy(k).into_owned())
+                    .unwrap_or_default();
+                if ns.is_empty() {
+                    format!("{stream}:{key}")
+                } else {
+                    format!("{}/{}:{key}", ns.join("/"), stream)
+                }
+            }
+            None => String::from("<invalid-key>"),
+        }
+    }
+}
+
+impl std::fmt::Debug for IndexKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.decode_stream() {
+            Some((ns, stream)) => write!(f, "IndexKey({ns:?}, {stream:?})"),
+            None => write!(f, "IndexKey({} bytes)", self.0.len()),
+        }
+    }
+}
