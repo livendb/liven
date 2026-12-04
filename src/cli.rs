@@ -34,6 +34,49 @@ fn configured_path() -> Option<&'static Path> {
     CONFIG_PATH.get().and_then(|path| path.as_deref())
 }
 
+/// Open the configured key provider (local master key or Vault Transit).
+#[cfg(all(feature = "crypto", feature = "server"))]
+fn open_configured_cipher(
+    config: &liven::config::AppConfig,
+    data_directory: &str,
+) -> Result<Arc<dyn liven::cipher::Cipher>, String> {
+    if config.security.encryption.provider == "vault" {
+        let v =
+            config.security.encryption.vault.as_ref().ok_or(
+                "security.encryption.provider = 'vault' requires security.encryption.vault",
+            )?;
+        let vcfg = liven::crypto::VaultConfig {
+            address: v.address.clone(),
+            token: v.token.clone(),
+            token_file: v.token_file.as_ref().map(PathBuf::from),
+            namespace: v.namespace.clone(),
+            mount: v.mount.clone(),
+            key_name: v.key_name.clone(),
+            manifest_mac_key_path: v.manifest_mac_key_path.as_ref().map(PathBuf::from),
+            allow_manifest_mac_key_in_data_dir: v.allow_manifest_mac_key_in_data_dir,
+        };
+        liven::crypto::open_vault(Path::new(data_directory), &vcfg)
+            .map(|c| Arc::new(c) as Arc<dyn liven::cipher::Cipher>)
+            .map_err(|e| format!("encryption key error: {e}"))
+    } else {
+        // Server mode requires an explicit key source: `LIVEN_MASTER_KEY` or
+        // `security.encryption.master_key_path` (never an implicit default).
+        let key_cfg = liven::crypto::MasterKeyConfig {
+            path: config
+                .security
+                .encryption
+                .master_key_path
+                .as_ref()
+                .map(PathBuf::from),
+            allow_master_key_in_data_dir: config.security.encryption.allow_key_in_data_dir,
+            require_explicit_source: true,
+        };
+        liven::crypto::open(Path::new(data_directory), &key_cfg)
+            .map(|c| Arc::new(c) as Arc<dyn liven::cipher::Cipher>)
+            .map_err(|e| format!("encryption key error: {e}"))
+    }
+}
+
 fn get_data_dir() -> String {
     if let Ok(config) = liven::config::AppConfig::load_from(configured_path()) {
         config.storage.data_directory
@@ -130,15 +173,22 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "crypto")]
         "keys" => {
             if args.len() < 3 || args[2] != "init" {
-                eprintln!("usage: liven keys init [--path <key-file>] [--config <file>]");
+                eprintln!(
+                    "usage: liven keys init [--vault] [--path <key-file>] [--mac-path <file>] [--config <file>]"
+                );
                 exit(2);
             }
             let config = load_config(&args)?;
+            let is_vault = args.iter().any(|a| a == "--vault");
             let mut cfg = liven::crypto::MasterKeyConfig::default();
+            let mut mac_path: Option<PathBuf> = None;
             let mut i = 3;
             while i < args.len() {
                 if args[i] == "--path" && i + 1 < args.len() {
                     cfg.path = Some(PathBuf::from(&args[i + 1]));
+                    i += 2;
+                } else if args[i] == "--mac-path" && i + 1 < args.len() {
+                    mac_path = Some(PathBuf::from(&args[i + 1]));
                     i += 2;
                 } else if args[i] == "--allow-in-data-dir" {
                     cfg.allow_master_key_in_data_dir = true;
@@ -148,11 +198,36 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             let data_dir = PathBuf::from(&config.storage.data_directory);
-            match liven::crypto::init_master_key(&data_dir, &cfg) {
-                Ok(path) => println!("created master key at {}", path.display()),
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    exit(1);
+            if is_vault {
+                // The master key lives in Vault; only the local manifest-MAC key
+                // is created here.
+                let configured = mac_path.or_else(|| cfg.path.clone()).or_else(|| {
+                    config
+                        .security
+                        .encryption
+                        .vault
+                        .as_ref()
+                        .and_then(|v| v.manifest_mac_key_path.as_ref())
+                        .map(PathBuf::from)
+                });
+                match liven::crypto::init_manifest_mac_key(
+                    &data_dir,
+                    configured.as_deref(),
+                    cfg.allow_master_key_in_data_dir,
+                ) {
+                    Ok(path) => println!("created manifest MAC key at {}", path.display()),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        exit(1);
+                    }
+                }
+            } else {
+                match liven::crypto::init_master_key(&data_dir, &cfg) {
+                    Ok(path) => println!("created master key at {}", path.display()),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        exit(1);
+                    }
                 }
             }
         }
@@ -314,24 +389,8 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 if encryption_mode != liven::cipher::EncryptionMode::Off {
                     #[cfg(feature = "crypto")]
                     {
-                        // Same key-source rules as `start`: an explicit path or
-                        // `LIVEN_MASTER_KEY`; never an implicit default in server mode.
-                        let key_cfg = liven::crypto::MasterKeyConfig {
-                            path: config
-                                .security
-                                .encryption
-                                .master_key_path
-                                .as_ref()
-                                .map(PathBuf::from),
-                            allow_master_key_in_data_dir: config
-                                .security
-                                .encryption
-                                .allow_key_in_data_dir,
-                            require_explicit_source: true,
-                        };
-                        let opened = liven::crypto::open(Path::new(data_directory), &key_cfg)
-                            .map_err(|e| format!("encryption key error: {e}"))?;
-                        cipher = Some(Arc::new(opened));
+                        // Same key-source rules as `start` (local master key or Vault).
+                        cipher = Some(open_configured_cipher(&config, data_directory)?);
                     }
                     #[cfg(not(feature = "crypto"))]
                     {
@@ -382,6 +441,12 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                             "  Salvaged {} frame(s) into {} segment(s)",
                             report.salvaged_frames,
                             report.salvage_segments.len()
+                        );
+                    }
+                    for (segment_id, offset) in &report.stale_risk_frames {
+                        println!(
+                            "  STALE RISK: truncated unidentifiable encrypted-metadata frame at segment {} offset {} (accepted via --accept-stale-risk)",
+                            segment_id, offset
                         );
                     }
                 } else {
@@ -459,27 +524,11 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             if encryption_mode.encrypts_writes() {
                 #[cfg(feature = "crypto")]
                 {
-                    // Server mode requires an explicit key source: `LIVEN_MASTER_KEY`
-                    // or `security.encryption.master_key_path` (never an implicit default).
-                    let key_cfg = liven::crypto::MasterKeyConfig {
-                        path: config
-                            .security
-                            .encryption
-                            .master_key_path
-                            .as_ref()
-                            .map(PathBuf::from),
-                        allow_master_key_in_data_dir: config
-                            .security
-                            .encryption
-                            .allow_key_in_data_dir,
-                        require_explicit_source: true,
-                    };
-                    let cipher = liven::crypto::open(Path::new(data_directory), &key_cfg)
-                        .map_err(|e| format!("encryption key error: {e}"))?;
+                    let cipher = open_configured_cipher(&config, data_directory)?;
                     options = options
                         .encryption_mode(encryption_mode)
                         .encrypt_metadata(config.security.encryption.encrypt_metadata)
-                        .cipher(Arc::new(cipher));
+                        .cipher(cipher);
                 }
                 #[cfg(not(feature = "crypto"))]
                 {

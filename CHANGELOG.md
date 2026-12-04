@@ -134,6 +134,15 @@ directories keep opening; new segments use the versioned v2 format.
   semantics.
 - Encryption requires `storage.format_version = 2`; enabling it on a v1
   directory is refused at startup.
+- **Vault Transit provider.** `VaultTransit` trait plus a built-in
+  `VaultHttpClient` restricted to loopback `http://` or a Vault Agent
+  `unix://` socket (TLS is not in this build). `security.encryption.provider =
+  "vault"` with `security.encryption.vault { address, token, token_file,
+  namespace, mount, key_name, manifest_mac_key_path }`. Auth uses `VAULT_TOKEN`
+  or the sink file, re-read on 401/403. The manifest MAC uses a separate local
+  key (`LIVEN_MANIFEST_MAC_KEY`, a key file, or
+  `liven keys init --vault`), independent of Vault. `provider_id` includes the
+  Vault namespace. Wrapped-DEK suite id: `2`.
 - Benchmarks: `write_path_bench --encrypted` and `--sync off` (test-hooks only),
   plus `crypto_bench` (payload encode/decode microbenchmarks and a 100k-record
   read-path comparison). Results in `bench-results/2026-12-04-phase1-crypto.md`.

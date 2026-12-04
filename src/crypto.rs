@@ -113,6 +113,18 @@ pub enum CryptoError {
     UnwrapFailed,
     #[error("manifest is corrupt: {0}")]
     CorruptManifest(String),
+    #[error("Vault error: {0}")]
+    Vault(String),
+    #[error(
+        "refusing non-loopback Vault address '{0}': only loopback http:// or unix:// is supported in this build"
+    )]
+    NonLoopbackVault(String),
+    #[error(
+        "no manifest MAC key at '{path}'; run `liven keys init --vault` to create one (a local key authenticates the registry even when the KEK lives in Vault)"
+    )]
+    ManifestMacKeyMissing { path: String },
+    #[error("Vault authentication failed: {0}")]
+    VaultAuth(String),
 }
 
 pub type Result<T> = std::result::Result<T, CryptoError>;
@@ -398,6 +410,485 @@ impl KeyProvider for LocalKeyProvider {
     fn manifest_mac(&self, data: &[u8]) -> [u8; 32] {
         *blake3::keyed_hash(&self.mac_key, data).as_bytes()
     }
+}
+
+// ───────────────────────────── Vault Transit ─────────────────────────────
+
+/// Wrap-suite id: DEK wrapped by HashiCorp Vault Transit.
+pub const WRAP_SUITE_VAULT_TRANSIT: u16 = 2;
+const VAULT_MANIFEST_MAC_ENV: &str = "LIVEN_MANIFEST_MAC_KEY";
+const VAULT_MANIFEST_MAC_FILE_ENV: &str = "LIVEN_MANIFEST_MAC_KEY_FILE";
+
+/// Runtime configuration for the Vault Transit provider.
+#[derive(Debug, Clone)]
+pub struct VaultConfig {
+    /// `http://127.0.0.1:8200`, `http://localhost:8200`, `http://[::1]:8200`
+    /// or `unix:///path/to/vault-agent.sock`.
+    pub address: String,
+    pub token: Option<String>,
+    /// Vault Agent sink file; re-read when a request returns 401/403.
+    pub token_file: Option<PathBuf>,
+    pub namespace: Option<String>,
+    /// Transit mount, default `transit`.
+    pub mount: String,
+    pub key_name: String,
+    pub manifest_mac_key_path: Option<PathBuf>,
+    pub allow_manifest_mac_key_in_data_dir: bool,
+}
+
+impl Default for VaultConfig {
+    fn default() -> Self {
+        Self {
+            address: "http://127.0.0.1:8200".to_string(),
+            token: None,
+            token_file: None,
+            namespace: None,
+            mount: "transit".to_string(),
+            key_name: "liven-dek".to_string(),
+            manifest_mac_key_path: None,
+            allow_manifest_mac_key_in_data_dir: false,
+        }
+    }
+}
+
+/// Minimal Vault Transit surface. Implemented by [`VaultHttpClient`] and by
+/// embedders that supply their own transport.
+pub trait VaultTransit: Send + Sync {
+    /// Encrypt `plaintext` under the configured Transit key with `context`
+    /// bound as AAD. Returns the Vault ciphertext string bytes.
+    fn encrypt(&self, plaintext: &[u8], context: &[u8]) -> Result<Vec<u8>>;
+    /// Decrypt a Vault ciphertext previously returned by [`Self::encrypt`].
+    fn decrypt(&self, ciphertext: &[u8], context: &[u8]) -> Result<Vec<u8>>;
+    /// Stable identifier of (mount, key, namespace).
+    fn provider_id(&self) -> String;
+}
+
+/// [`KeyProvider`] backed by Vault Transit. The manifest MAC uses a separate
+/// local key so registry authentication does not require a network call.
+pub struct VaultKeyProvider {
+    transit: Arc<dyn VaultTransit>,
+    mac_key: Zeroizing<[u8; 32]>,
+    id: String,
+}
+
+impl VaultKeyProvider {
+    pub fn new(transit: Arc<dyn VaultTransit>, mac_key: [u8; 32]) -> Self {
+        let id = transit.provider_id();
+        Self {
+            transit,
+            mac_key: Zeroizing::new(mac_key),
+            id,
+        }
+    }
+}
+
+impl KeyProvider for VaultKeyProvider {
+    fn wrap(&self, dek: &[u8; 32], aad: &[u8]) -> Result<Vec<u8>> {
+        self.transit.encrypt(dek, aad)
+    }
+
+    fn unwrap(&self, wrapped: &[u8], aad: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+        let pt = self.transit.decrypt(wrapped, aad)?;
+        if pt.len() != 32 {
+            return Err(CryptoError::CorruptKeyFile(
+                "Vault returned a non-32-byte DEK".into(),
+            ));
+        }
+        let mut dek = Zeroizing::new([0u8; 32]);
+        dek.copy_from_slice(&pt);
+        Ok(dek)
+    }
+
+    fn provider_id(&self) -> &str {
+        &self.id
+    }
+
+    fn wrap_suite(&self) -> u16 {
+        WRAP_SUITE_VAULT_TRANSIT
+    }
+
+    fn manifest_mac(&self, data: &[u8]) -> [u8; 32] {
+        *blake3::keyed_hash(&self.mac_key, data).as_bytes()
+    }
+}
+
+enum VaultEndpoint {
+    Tcp {
+        host: String,
+        addr: String,
+    },
+    #[cfg(unix)]
+    Unix(PathBuf),
+}
+
+/// Built-in Vault Transit client. Supports **loopback http only** and Unix
+/// sockets (Vault Agent); TLS is deliberately out of scope for this build.
+pub struct VaultHttpClient {
+    endpoint: VaultEndpoint,
+    mount: String,
+    key_name: String,
+    namespace: Option<String>,
+    token: Mutex<Option<String>>,
+    token_file: Option<PathBuf>,
+    id: String,
+}
+
+fn parse_vault_address(address: &str) -> Result<(VaultEndpoint, String)> {
+    let address = address.trim();
+    if let Some(rest) = address.strip_prefix("http://") {
+        let authority = rest.split('/').next().unwrap_or(rest);
+        let (host_raw, port) = if let Some(stripped) = authority.strip_prefix('[') {
+            let end = stripped
+                .find(']')
+                .ok_or_else(|| CryptoError::Vault(format!("bad IPv6 address '{authority}'")))?;
+            let host = &stripped[..end];
+            let port = stripped[end + 1..]
+                .strip_prefix(':')
+                .unwrap_or("8200")
+                .to_string();
+            (host.to_string(), port)
+        } else if let Some((host, port)) = authority.rsplit_once(':') {
+            (host.to_string(), port.to_string())
+        } else {
+            (authority.to_string(), "8200".to_string())
+        };
+        let loopback = host_raw == "localhost" || host_raw == "127.0.0.1" || host_raw == "::1";
+        if !loopback {
+            return Err(CryptoError::NonLoopbackVault(address.to_string()));
+        }
+        let addr = if host_raw.contains(':') {
+            format!("[{host_raw}]:{port}")
+        } else {
+            format!("{host_raw}:{port}")
+        };
+        Ok((
+            VaultEndpoint::Tcp {
+                host: authority.to_string(),
+                addr,
+            },
+            authority.to_string(),
+        ))
+    } else if let Some(path) = address.strip_prefix("unix://") {
+        #[cfg(unix)]
+        {
+            Ok((VaultEndpoint::Unix(PathBuf::from(path)), "unix".to_string()))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err(CryptoError::Vault(
+                "unix:// Vault addresses are not supported on this platform".into(),
+            ))
+        }
+    } else {
+        Err(CryptoError::NonLoopbackVault(address.to_string()))
+    }
+}
+
+fn vault_provider_id(mount: &str, key: &str, namespace: Option<&str>) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"liven/vault-provider/v1\0");
+    h.update(mount.as_bytes());
+    h.update(b"\0");
+    h.update(key.as_bytes());
+    h.update(b"\0");
+    h.update(namespace.unwrap_or("").as_bytes());
+    format!("vault:{}", hex(&h.finalize().as_bytes()[..16]))
+}
+
+impl VaultHttpClient {
+    pub fn new(cfg: &VaultConfig) -> Result<Self> {
+        let (endpoint, _) = parse_vault_address(&cfg.address)?;
+        let mount = if cfg.mount.trim().is_empty() {
+            "transit".to_string()
+        } else {
+            cfg.mount.trim().to_string()
+        };
+        if cfg.key_name.trim().is_empty() {
+            return Err(CryptoError::Vault("Vault key_name is empty".into()));
+        }
+        let id = vault_provider_id(&mount, cfg.key_name.trim(), cfg.namespace.as_deref());
+        Ok(Self {
+            endpoint,
+            mount,
+            key_name: cfg.key_name.trim().to_string(),
+            namespace: cfg.namespace.clone(),
+            token: Mutex::new(cfg.token.clone().filter(|t| !t.trim().is_empty())),
+            token_file: cfg.token_file.clone(),
+            id,
+        })
+    }
+
+    fn read_token(&self) -> Result<String> {
+        if let Some(token) = self.token.lock().unwrap().as_ref() {
+            return Ok(token.clone());
+        }
+        let token = std::env::var("VAULT_TOKEN")
+            .ok()
+            .or_else(|| {
+                self.token_file
+                    .as_ref()
+                    .and_then(|p| fs::read_to_string(p).ok())
+            })
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| {
+                CryptoError::VaultAuth(
+                    "no Vault token (VAULT_TOKEN or token_file); set one or configure a Vault Agent sink"
+                        .into(),
+                )
+            })?;
+        *self.token.lock().unwrap() = Some(token.clone());
+        Ok(token)
+    }
+
+    fn invalidate_token(&self) {
+        *self.token.lock().unwrap() = None;
+    }
+
+    fn send(&self, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>)> {
+        let token = self.read_token()?;
+        let mut req = Vec::with_capacity(256 + body.len());
+        req.extend_from_slice(
+            format!("POST {path} HTTP/1.1\r\nHost: {}\r\n", self.host()).as_bytes(),
+        );
+        req.extend_from_slice(format!("X-Vault-Token: {token}\r\n").as_bytes());
+        if let Some(ns) = &self.namespace
+            && !ns.is_empty()
+        {
+            req.extend_from_slice(format!("X-Vault-Namespace: {ns}\r\n").as_bytes());
+        }
+        req.extend_from_slice(b"Content-Type: application/json\r\n");
+        req.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+        req.extend_from_slice(b"Connection: close\r\n\r\n");
+        req.extend_from_slice(body);
+        self.exchange(&req)
+    }
+
+    fn host(&self) -> &str {
+        match &self.endpoint {
+            VaultEndpoint::Tcp { host, .. } => host,
+            #[cfg(unix)]
+            VaultEndpoint::Unix(_) => "localhost",
+        }
+    }
+
+    fn exchange(&self, req: &[u8]) -> Result<(u16, Vec<u8>)> {
+        let mut response = Vec::new();
+        match &self.endpoint {
+            VaultEndpoint::Tcp { addr, .. } => {
+                let mut stream = std::net::TcpStream::connect(addr)
+                    .map_err(|e| CryptoError::Vault(format!("connect {addr}: {e}")))?;
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
+                stream.write_all(req)?;
+                std::io::Read::read_to_end(&mut stream, &mut response)?;
+            }
+            #[cfg(unix)]
+            VaultEndpoint::Unix(path) => {
+                let mut stream = std::os::unix::net::UnixStream::connect(path)
+                    .map_err(|e| CryptoError::Vault(format!("connect {}: {e}", path.display())))?;
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
+                stream.write_all(req)?;
+                std::io::Read::read_to_end(&mut stream, &mut response)?;
+            }
+        }
+        parse_http_response(&response)
+    }
+
+    fn request(&self, path: &str, body: &[u8]) -> Result<Vec<u8>> {
+        let (status, response) = self.send(path, body)?;
+        let (status, response) = if matches!(status, 401 | 403) {
+            // Vault Agent rotates the sink file; re-read it once.
+            self.invalidate_token();
+            self.send(path, body)?
+        } else {
+            (status, response)
+        };
+        if status != 200 {
+            return Err(CryptoError::Vault(format!(
+                "HTTP {status}: {}",
+                String::from_utf8_lossy(&response)
+            )));
+        }
+        Ok(response)
+    }
+}
+
+fn parse_http_response(buf: &[u8]) -> Result<(u16, Vec<u8>)> {
+    let split = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| CryptoError::Vault("malformed HTTP response".into()))?;
+    let head = &buf[..split];
+    let raw_body = &buf[split + 4..];
+    let chunked = String::from_utf8_lossy(head)
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked");
+    let body = if chunked {
+        decode_chunked(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+    let status_line = head
+        .split(|&b| b == b'\n')
+        .next()
+        .and_then(|l| std::str::from_utf8(l).ok())
+        .ok_or_else(|| CryptoError::Vault("malformed HTTP status line".into()))?;
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| CryptoError::Vault(format!("malformed HTTP status '{status_line}'")))?;
+    Ok((status, body))
+}
+
+fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = data
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| CryptoError::Vault("truncated chunk header".into()))?;
+        let size_str = std::str::from_utf8(&data[..line_end])
+            .map_err(|_| CryptoError::Vault("non-UTF-8 chunk size".into()))?;
+        let size = usize::from_str_radix(size_str.split(';').next().unwrap_or("").trim(), 16)
+            .map_err(|_| CryptoError::Vault(format!("bad chunk size '{size_str}'")))?;
+        data = &data[line_end + 2..];
+        if size == 0 {
+            break;
+        }
+        if data.len() < size + 2 {
+            return Err(CryptoError::Vault("truncated chunk body".into()));
+        }
+        out.extend_from_slice(&data[..size]);
+        data = &data[size + 2..];
+    }
+    Ok(out)
+}
+
+impl VaultTransit for VaultHttpClient {
+    fn encrypt(&self, plaintext: &[u8], context: &[u8]) -> Result<Vec<u8>> {
+        let body = serde_json::json!({
+            "plaintext": base64::engine::general_purpose::STANDARD.encode(plaintext),
+            "context": base64::engine::general_purpose::STANDARD.encode(context),
+        });
+        let path = format!("/v1/{}/encrypt/{}", self.mount, self.key_name);
+        let response = self.request(&path, body.to_string().as_bytes())?;
+        let value: serde_json::Value = serde_json::from_slice(&response)
+            .map_err(|e| CryptoError::Vault(format!("bad encrypt response: {e}")))?;
+        value["data"]["ciphertext"]
+            .as_str()
+            .map(|s| s.as_bytes().to_vec())
+            .ok_or_else(|| CryptoError::Vault("encrypt response has no ciphertext".into()))
+    }
+
+    fn decrypt(&self, ciphertext: &[u8], context: &[u8]) -> Result<Vec<u8>> {
+        let ciphertext = std::str::from_utf8(ciphertext)
+            .map_err(|_| CryptoError::Vault("ciphertext is not UTF-8".into()))?;
+        let body = serde_json::json!({
+            "ciphertext": ciphertext,
+            "context": base64::engine::general_purpose::STANDARD.encode(context),
+        });
+        let path = format!("/v1/{}/decrypt/{}", self.mount, self.key_name);
+        let response = self.request(&path, body.to_string().as_bytes())?;
+        let value: serde_json::Value = serde_json::from_slice(&response)
+            .map_err(|e| CryptoError::Vault(format!("bad decrypt response: {e}")))?;
+        let plaintext = value["data"]["plaintext"]
+            .as_str()
+            .ok_or_else(|| CryptoError::Vault("decrypt response has no plaintext".into()))?;
+        base64::engine::general_purpose::STANDARD
+            .decode(plaintext)
+            .map_err(|e| CryptoError::Vault(format!("bad plaintext base64: {e}")))
+    }
+
+    fn provider_id(&self) -> String {
+        self.id.clone()
+    }
+}
+
+/// Default manifest-MAC key location (outside the data directory).
+pub fn default_manifest_mac_key_path() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        PathBuf::from(xdg).join("liven").join("manifest-mac.key")
+    } else if let Some(home) = std::env::var_os("HOME") {
+        PathBuf::from(home)
+            .join(".config")
+            .join("liven")
+            .join("manifest-mac.key")
+    } else {
+        PathBuf::from("liven-manifest-mac.key")
+    }
+}
+
+fn master_key_bytes(key: &MasterKey) -> Zeroizing<[u8; 32]> {
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(key.as_bytes());
+    out
+}
+
+fn manifest_mac_path(_data_dir: &Path, configured: Option<&Path>) -> PathBuf {
+    configured.map(Path::to_path_buf).unwrap_or_else(|| {
+        std::env::var_os(VAULT_MANIFEST_MAC_FILE_ENV)
+            .map(PathBuf::from)
+            .unwrap_or_else(default_manifest_mac_key_path)
+    })
+}
+
+/// Resolve the local manifest-MAC key. It is never generated when a registry
+/// already exists: an operator must run `liven keys init --vault`.
+pub fn resolve_manifest_mac_key(
+    data_dir: &Path,
+    configured: Option<&Path>,
+    allow_in_data_dir: bool,
+) -> Result<Zeroizing<[u8; 32]>> {
+    if let Ok(value) = std::env::var(VAULT_MANIFEST_MAC_ENV)
+        && !value.trim().is_empty()
+    {
+        let key = MasterKey::from_base64(&value)?;
+        return Ok(master_key_bytes(&key));
+    }
+    let path = manifest_mac_path(data_dir, configured);
+    if key_inside_data_dir(&path, data_dir) && !allow_in_data_dir {
+        return Err(CryptoError::ManifestMacKeyMissing {
+            path: path.display().to_string(),
+        });
+    }
+    if path.exists() {
+        let key = MasterKey::from_file(&path)?;
+        return Ok(master_key_bytes(&key));
+    }
+    if data_dir.join("keys").join("manifest.log").exists() {
+        return Err(CryptoError::ManifestMacKeyMissing {
+            path: path.display().to_string(),
+        });
+    }
+    let key = MasterKey::generate();
+    key.save(&path)?;
+    Ok(master_key_bytes(&key))
+}
+
+/// Create a manifest-MAC key explicitly (`liven keys init --vault`).
+pub fn init_manifest_mac_key(
+    data_dir: &Path,
+    configured: Option<&Path>,
+    allow_in_data_dir: bool,
+) -> Result<PathBuf> {
+    let path = manifest_mac_path(data_dir, configured);
+    if key_inside_data_dir(&path, data_dir) && !allow_in_data_dir {
+        return Err(CryptoError::ManifestMacKeyMissing {
+            path: path.display().to_string(),
+        });
+    }
+    if path.exists() {
+        return Err(CryptoError::InvalidMasterKey(format!(
+            "refusing to overwrite an existing manifest MAC key at {}",
+            path.display()
+        )));
+    }
+    MasterKey::generate().save(&path)?;
+    Ok(path)
 }
 
 // ───────────────────────────── key registry ─────────────────────────────
@@ -860,6 +1351,15 @@ pub struct OpenedCrypto {
 pub fn open(data_dir: &Path, cfg: &MasterKeyConfig) -> Result<OpenedCrypto> {
     let (master, source) = resolve_master_key(data_dir, cfg)?;
     let provider: Arc<dyn KeyProvider> = Arc::new(LocalKeyProvider::from_master(&master));
+    open_with_provider(data_dir, provider, source)
+}
+
+/// Open with an arbitrary [`KeyProvider`] (local, Vault, or an embedder's).
+pub fn open_with_provider(
+    data_dir: &Path,
+    provider: Arc<dyn KeyProvider>,
+    source: String,
+) -> Result<OpenedCrypto> {
     let fingerprint = provider.provider_id().to_string();
     let registry = KeyRegistry::open(data_dir, provider.clone(), &source)?;
     tracing::info!(
@@ -876,6 +1376,19 @@ pub fn open(data_dir: &Path, cfg: &MasterKeyConfig) -> Result<OpenedCrypto> {
         tenant_key: Mutex::new(HashMap::new()),
         rng: Mutex::new(NonceRng::new()),
     })
+}
+
+/// Open the key stack with HashiCorp Vault Transit as the KEK provider. A local
+/// manifest-MAC key is still required (see [`resolve_manifest_mac_key`]).
+pub fn open_vault(data_dir: &Path, cfg: &VaultConfig) -> Result<OpenedCrypto> {
+    let transit: Arc<dyn VaultTransit> = Arc::new(VaultHttpClient::new(cfg)?);
+    let mac_key = resolve_manifest_mac_key(
+        data_dir,
+        cfg.manifest_mac_key_path.as_deref(),
+        cfg.allow_manifest_mac_key_in_data_dir,
+    )?;
+    let provider: Arc<dyn KeyProvider> = Arc::new(VaultKeyProvider::new(transit, *mac_key));
+    open_with_provider(data_dir, provider, format!("vault:{}", cfg.address))
 }
 
 /// A DEK plus the AEAD instance keyed by it. Keeping the keyed cipher avoids

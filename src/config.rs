@@ -184,6 +184,11 @@ pub struct SecurityConfig {
 /// a key and reports any remaining plaintext frames.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EncryptionConfig {
+    /// Key-provider backend: `local` (default) or `vault`.
+    #[serde(default = "default_encryption_provider")]
+    pub provider: String,
+    #[serde(default)]
+    pub vault: Option<VaultEncryptionConfig>,
     #[serde(default = "default_encryption_mode")]
     pub mode: String,
     /// Explicit master-key file. Server mode requires `LIVEN_MASTER_KEY` or this
@@ -202,9 +207,38 @@ fn default_encryption_mode() -> String {
     "off".to_string()
 }
 
+fn default_encryption_provider() -> String {
+    "local".to_string()
+}
+
+fn default_vault_mount() -> String {
+    "transit".to_string()
+}
+
+/// HashiCorp Vault Transit settings (`security.encryption.provider = "vault"`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct VaultEncryptionConfig {
+    /// Loopback `http://` or `unix://` (Vault Agent). Non-loopback http and
+    /// https are refused by this build.
+    pub address: String,
+    pub token: Option<String>,
+    /// Vault Agent token sink; re-read on 401/403.
+    pub token_file: Option<String>,
+    pub namespace: Option<String>,
+    #[serde(default = "default_vault_mount")]
+    pub mount: String,
+    pub key_name: String,
+    /// Local key used to MAC the key-registry manifest.
+    pub manifest_mac_key_path: Option<String>,
+    #[serde(default)]
+    pub allow_manifest_mac_key_in_data_dir: bool,
+}
+
 impl Default for EncryptionConfig {
     fn default() -> Self {
         Self {
+            provider: default_encryption_provider(),
+            vault: None,
             mode: default_encryption_mode(),
             master_key_path: None,
             allow_key_in_data_dir: false,
@@ -442,6 +476,14 @@ impl AppConfig {
         if let Some(value) = config.security.encryption.master_key_path.as_mut() {
             *value = resolve_path(&base_dir, value);
         }
+        if let Some(vault) = config.security.encryption.vault.as_mut() {
+            if let Some(value) = vault.manifest_mac_key_path.as_mut() {
+                *value = resolve_path(&base_dir, value);
+            }
+            if let Some(value) = vault.token_file.as_mut() {
+                *value = resolve_path(&base_dir, value);
+            }
+        }
 
         // Key resolution order:
         // 1. LIVEN_SECURITY_MASTER_KEY
@@ -526,6 +568,35 @@ impl AppConfig {
                     "security.encryption.mode requires a build with the 'crypto' feature"
                         .to_string(),
                 );
+            }
+            match self.security.encryption.provider.as_str() {
+                "local" => {}
+                "vault" => {
+                    let Some(vault) = self.security.encryption.vault.as_ref() else {
+                        return Err(
+                            "security.encryption.provider = 'vault' requires security.encryption.vault"
+                                .to_string(),
+                        );
+                    };
+                    if vault.key_name.trim().is_empty() {
+                        return Err("security.encryption.vault.key_name is required".to_string());
+                    }
+                    let addr = vault.address.trim();
+                    let loopback = addr.starts_with("http://127.0.0.1")
+                        || addr.starts_with("http://localhost")
+                        || addr.starts_with("http://[::1]")
+                        || addr.starts_with("unix://");
+                    if !loopback {
+                        return Err(format!(
+                            "security.encryption.vault.address = '{addr}': only loopback http:// or unix:// is supported"
+                        ));
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "security.encryption.provider = '{other}': use 'local' or 'vault'"
+                    ));
+                }
             }
         }
         let allow_insecure = matches!(
