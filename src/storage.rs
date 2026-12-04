@@ -334,7 +334,15 @@ pub struct StorageEngine {
     /// Once set, all future writes fail fast and the database must be reopened
     /// (which runs recovery and truncates any torn tail).
     failed: Arc<std::sync::atomic::AtomicBool>,
-    max_streams: usize,
+    max_streams_per_namespace: usize,
+    /// Maximum length of a caller key, enforced before enqueue. The hard
+    /// on-disk encoding limit (u16) still applies in `StreamKey`.
+    pub max_key_bytes: usize,
+    /// Maximum length of one namespace path component.
+    pub max_namespace_component_bytes: usize,
+    /// Optional per-namespace index RAM quota. `None` means only the global
+    /// `max_index_ram_bytes` budget applies.
+    pub namespace_index_ram_bytes: Option<u64>,
     max_fds: usize,
     max_index_ram_bytes: u64,
     pub index_ram_bytes: Arc<AtomicU64>,
@@ -488,7 +496,10 @@ pub struct StorageOptions {
     data_dir: PathBuf,
     max_segment_size: u64,
     recovery_mode: RecoveryMode,
-    max_streams: usize,
+    max_streams_per_namespace: usize,
+    max_key_bytes: usize,
+    max_namespace_component_bytes: usize,
+    namespace_index_ram_bytes: Option<u64>,
     max_index_ram_bytes: u64,
     max_fds: usize,
     max_connections: usize,
@@ -504,7 +515,11 @@ impl StorageOptions {
             data_dir: data_dir.as_ref().to_path_buf(),
             max_segment_size: 16 * 1024 * 1024,
             recovery_mode: RecoveryMode::Default,
-            max_streams: 32,
+            max_streams_per_namespace: crate::storage::key::DEFAULT_MAX_STREAMS_PER_NAMESPACE,
+            max_key_bytes: crate::storage::key::DEFAULT_MAX_KEY_BYTES,
+            max_namespace_component_bytes:
+                crate::storage::key::DEFAULT_MAX_NAMESPACE_COMPONENT_BYTES,
+            namespace_index_ram_bytes: None,
             max_index_ram_bytes: 16 * 1024 * 1024,
             max_fds: 64,
             max_connections: 10_000,
@@ -529,8 +544,33 @@ impl StorageOptions {
         self
     }
 
-    pub fn max_streams(mut self, n: usize) -> Self {
-        self.max_streams = n;
+    /// Deprecated alias for [`StorageOptions::max_streams_per_namespace`].
+    pub fn max_streams(self, n: usize) -> Self {
+        self.max_streams_per_namespace(n)
+    }
+
+    /// Soft cap on distinct streams per namespace. Default: 1024.
+    pub fn max_streams_per_namespace(mut self, n: usize) -> Self {
+        self.max_streams_per_namespace = n;
+        self
+    }
+
+    /// Maximum caller-key length in bytes. Default: 1024.
+    pub fn max_key_bytes(mut self, n: usize) -> Self {
+        self.max_key_bytes = n;
+        self
+    }
+
+    /// Maximum length of one namespace path component. Default: 256.
+    pub fn max_namespace_component_bytes(mut self, n: usize) -> Self {
+        self.max_namespace_component_bytes = n;
+        self
+    }
+
+    /// Optional per-namespace index RAM quota in megabytes. `None` (default)
+    /// leaves only the global index budget in force.
+    pub fn namespace_index_ram_mb(mut self, mb: Option<u64>) -> Self {
+        self.namespace_index_ram_bytes = mb.map(|m| m * 1024 * 1024);
         self
     }
 
@@ -576,11 +616,11 @@ impl StorageOptions {
 
     #[allow(deprecated)]
     pub fn open(self) -> crate::error::Result<StorageEngine> {
-        StorageEngine::new_with_tuning_and_format(
+        let mut engine = StorageEngine::new_with_tuning_and_format(
             self.data_dir,
             self.max_segment_size,
             self.recovery_mode,
-            self.max_streams,
+            self.max_streams_per_namespace,
             self.max_index_ram_bytes,
             self.max_fds,
             self.max_connections,
@@ -588,7 +628,12 @@ impl StorageOptions {
             self.commit_drain_window_us,
             self.commit_max_batch_size,
             self.format_version,
-        )
+        )?;
+        // Limits that do not participate in recovery are applied after open.
+        engine.max_key_bytes = self.max_key_bytes;
+        engine.max_namespace_component_bytes = self.max_namespace_component_bytes;
+        engine.namespace_index_ram_bytes = self.namespace_index_ram_bytes;
+        Ok(engine)
     }
 }
 
@@ -755,7 +800,11 @@ impl StorageEngine {
             sync_mode: sync_mode.clone(),
             is_running: is_running.clone(),
             failed: failed.clone(),
-            max_streams,
+            max_streams_per_namespace: max_streams,
+            max_key_bytes: crate::storage::key::DEFAULT_MAX_KEY_BYTES,
+            max_namespace_component_bytes:
+                crate::storage::key::DEFAULT_MAX_NAMESPACE_COMPONENT_BYTES,
+            namespace_index_ram_bytes: None,
             max_fds,
             max_index_ram_bytes,
             index_ram_bytes: index_ram_bytes.clone(),
@@ -887,7 +936,47 @@ impl StorageEngine {
 
     /// Build the primary-index key for the default (empty) namespace.
     fn index_key(&self, stream_name: &str, key: &str) -> crate::error::Result<IndexKey> {
-        IndexKey::new(&[], stream_name, key.as_bytes())
+        self.index_key_ns(&[], stream_name, key)
+    }
+
+    /// Build the primary-index key for an explicit namespace, enforcing the
+    /// configured caller-key and namespace-component caps.
+    fn index_key_ns(
+        &self,
+        namespace: &[String],
+        stream_name: &str,
+        key: &str,
+    ) -> crate::error::Result<IndexKey> {
+        self.check_key_bytes(key)?;
+        self.check_namespace(namespace)?;
+        IndexKey::new(namespace, stream_name, key.as_bytes())
+    }
+
+    /// Enforce the configured caller-key length cap.
+    fn check_key_bytes(&self, key: &str) -> crate::error::Result<()> {
+        if key.len() > self.max_key_bytes {
+            return Err(LivenError::KeyTooLong {
+                len: key.len(),
+                key: key.chars().take(64).collect(),
+                max: self.max_key_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    /// Enforce the configured per-component namespace length cap. Depth is
+    /// enforced by [`IndexKey`] (`MAX_NAMESPACE_DEPTH`).
+    fn check_namespace(&self, namespace: &[String]) -> crate::error::Result<()> {
+        for component in namespace {
+            if component.len() > self.max_namespace_component_bytes {
+                return Err(LivenError::KeyTooLong {
+                    len: component.len(),
+                    key: component.chars().take(64).collect(),
+                    max: self.max_namespace_component_bytes,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Prefix covering every key in `stream_name` (default namespace).
@@ -977,7 +1066,11 @@ impl StorageEngine {
             sync_mode: String::new(),
             is_running: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            max_streams: 32,
+            max_streams_per_namespace: crate::storage::key::DEFAULT_MAX_STREAMS_PER_NAMESPACE,
+            max_key_bytes: crate::storage::key::DEFAULT_MAX_KEY_BYTES,
+            max_namespace_component_bytes:
+                crate::storage::key::DEFAULT_MAX_NAMESPACE_COMPONENT_BYTES,
+            namespace_index_ram_bytes: None,
             max_fds: 64,
             max_index_ram_bytes: 16 * 1024 * 1024,
             index_ram_bytes: index_ram_bytes.clone(),
@@ -1298,9 +1391,9 @@ impl StorageEngine {
                             {
                                 let mut streams_guard = self.streams_set.lock().unwrap();
                                 streams_guard.insert(stream_name.to_string());
-                                if streams_guard.len() > self.max_streams {
+                                if streams_guard.len() > self.max_streams_per_namespace {
                                     return Err(LivenError::StreamLimitExceeded {
-                                        max: self.max_streams,
+                                        max: self.max_streams_per_namespace,
                                     });
                                 }
                             }
@@ -2120,9 +2213,9 @@ impl StorageEngine {
         {
             let mut streams_guard = self.streams_set.lock().unwrap();
             if !streams_guard.contains(stream_name) {
-                if streams_guard.len() >= self.max_streams {
+                if streams_guard.len() >= self.max_streams_per_namespace {
                     return Err(LivenError::StreamLimitExceeded {
-                        max: self.max_streams,
+                        max: self.max_streams_per_namespace,
                     });
                 }
                 streams_guard.insert(stream_name.to_string());
@@ -2171,9 +2264,9 @@ impl StorageEngine {
         {
             let mut streams_guard = self.streams_set.lock().unwrap();
             if !streams_guard.contains(stream_name) {
-                if streams_guard.len() >= self.max_streams {
+                if streams_guard.len() >= self.max_streams_per_namespace {
                     return Err(LivenError::StreamLimitExceeded {
-                        max: self.max_streams,
+                        max: self.max_streams_per_namespace,
                     });
                 }
                 streams_guard.insert(stream_name.to_string());
@@ -2251,9 +2344,9 @@ impl StorageEngine {
                 }
             }
 
-            if streams_guard.len() + new_streams.len() > self.max_streams {
+            if streams_guard.len() + new_streams.len() > self.max_streams_per_namespace {
                 return Err(LivenError::StreamLimitExceeded {
-                    max: self.max_streams,
+                    max: self.max_streams_per_namespace,
                 });
             }
         }
@@ -2268,6 +2361,7 @@ impl StorageEngine {
 
         let mut records = Vec::with_capacity(batch.len());
         for (stream_name, key, value) in batch {
+            self.check_key_bytes(&key)?;
             let stream_key = crate::storage::key::StreamKey::from_str(&key)?;
             records.push((stream_name, stream_key, value));
         }
@@ -2291,9 +2385,9 @@ impl StorageEngine {
         {
             let mut streams_guard = self.streams_set.lock().unwrap();
             if !streams_guard.contains(stream_name) {
-                if streams_guard.len() >= self.max_streams {
+                if streams_guard.len() >= self.max_streams_per_namespace {
                     return Err(LivenError::StreamLimitExceeded {
-                        max: self.max_streams,
+                        max: self.max_streams_per_namespace,
                     });
                 }
                 streams_guard.insert(stream_name.to_string());
@@ -2302,6 +2396,7 @@ impl StorageEngine {
 
         let mut stream_keys = Vec::with_capacity(keys.len());
         for key in keys {
+            self.check_key_bytes(key)?;
             stream_keys.push(crate::storage::key::StreamKey::from_str(key)?);
         }
         let (response_tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -4886,8 +4981,23 @@ pub fn deserialize_payload_fuzz(
 }
 
 impl StorageEngine {
+    /// Legacy alias for [`StorageEngine::set_max_streams_per_namespace`].
     pub fn set_max_streams(&mut self, val: usize) {
-        self.max_streams = val;
+        self.max_streams_per_namespace = val;
+    }
+    pub fn set_max_streams_per_namespace(&mut self, val: usize) {
+        self.max_streams_per_namespace = val;
+    }
+    pub fn set_max_key_bytes(&mut self, val: usize) {
+        self.max_key_bytes = val;
+    }
+    pub fn set_max_namespace_component_bytes(&mut self, val: usize) {
+        self.max_namespace_component_bytes = val;
+    }
+    /// Per-namespace index RAM quota in bytes. `None` removes the per-tenant
+    /// limit (the global `max_index_ram_bytes` budget still applies).
+    pub fn set_namespace_index_ram_bytes(&mut self, val: Option<u64>) {
+        self.namespace_index_ram_bytes = val;
     }
     pub fn set_max_index_ram_bytes(&mut self, val: u64) {
         self.max_index_ram_bytes = val;

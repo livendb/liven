@@ -5,6 +5,12 @@ use std::sync::Arc;
 pub const MAX_ENCODED_COMPONENT_BYTES: usize = u16::MAX as usize;
 /// Default per-record key cap; overridable via `limits.max_key_bytes`.
 pub const DEFAULT_MAX_KEY_BYTES: usize = 1024;
+/// Default cap for one namespace path component; overridable via
+/// `limits.max_namespace_component_bytes`.
+pub const DEFAULT_MAX_NAMESPACE_COMPONENT_BYTES: usize = 256;
+/// Default number of distinct streams allowed per namespace. The global index
+/// RAM budget remains the hard bound; this is a soft per-tenant guard.
+pub const DEFAULT_MAX_STREAMS_PER_NAMESPACE: usize = 1024;
 
 /// A record key. UTF-8, variable length. `Arc<str>` makes clones cheap (the
 /// flusher and recovery copy keys frequently) without adding a dependency.
@@ -25,6 +31,7 @@ impl StreamKey {
             return Err(crate::error::LivenError::KeyTooLong {
                 len: s.len(),
                 key: s.chars().take(64).collect(),
+                max: MAX_ENCODED_COMPONENT_BYTES,
             });
         }
         Ok(Self(Arc::from(s)))
@@ -124,6 +131,7 @@ impl IndexKey {
             return Err(crate::error::LivenError::KeyTooLong {
                 len: stream.len(),
                 key: stream.chars().take(64).collect(),
+                max: MAX_ENCODED_COMPONENT_BYTES,
             });
         }
         out.extend_from_slice(&(stream.len() as u16).to_be_bytes());
@@ -156,6 +164,7 @@ impl IndexKey {
                 return Err(crate::error::LivenError::KeyTooLong {
                     len: component.len(),
                     key: component.chars().take(64).collect(),
+                    max: MAX_ENCODED_COMPONENT_BYTES,
                 });
             }
             out.extend_from_slice(&(component.len() as u16).to_be_bytes());

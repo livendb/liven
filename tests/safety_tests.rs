@@ -167,7 +167,10 @@ fn test_update_tombstones_old_records() {
 fn test_key_length_validation() {
     let temp_dir = tempdir().unwrap();
     let data_dir = temp_dir.path();
-    let engine = Arc::new(StorageEngine::new(data_dir, 16 * 1024 * 1024).unwrap());
+    let mut engine = StorageEngine::new(data_dir, 16 * 1024 * 1024).unwrap();
+    // The default cap is 1024 bytes; configure the legacy 32-byte cap here.
+    engine.set_max_key_bytes(32);
+    let engine = Arc::new(engine);
 
     // 33-byte key should fail
     let long_key = "a".repeat(33);

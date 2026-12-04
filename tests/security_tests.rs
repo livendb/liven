@@ -114,6 +114,10 @@ async fn test_auth_key_handshake_lifecycle() {
         },
         limits: LimitsConfig {
             max_concurrent_streams: 10,
+            max_streams_per_namespace: 0,
+            max_key_bytes: 1024,
+            max_namespace_component_bytes: 256,
+            max_namespace_index_ram_mb: None,
             max_open_file_descriptors: 10,
             max_index_ram_mb: 10,
             max_segment_size_mb: 10,
@@ -249,6 +253,10 @@ async fn test_rest_auth_key_challenge_login_lifecycle() {
         },
         limits: LimitsConfig {
             max_concurrent_streams: 10,
+            max_streams_per_namespace: 0,
+            max_key_bytes: 1024,
+            max_namespace_component_bytes: 256,
+            max_namespace_index_ram_mb: None,
             max_open_file_descriptors: 10,
             max_index_ram_mb: 10,
             max_segment_size_mb: 10,
@@ -667,6 +675,10 @@ async fn test_session_role_downgrade_takes_effect_immediately() {
         },
         limits: LimitsConfig {
             max_concurrent_streams: 10,
+            max_streams_per_namespace: 0,
+            max_key_bytes: 1024,
+            max_namespace_component_bytes: 256,
+            max_namespace_index_ram_mb: None,
             max_open_file_descriptors: 10,
             max_index_ram_mb: 10,
             max_segment_size_mb: 10,

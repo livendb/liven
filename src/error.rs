@@ -61,11 +61,12 @@ pub enum LivenError {
     #[error("key already exists: {key} in stream {stream}")]
     KeyAlreadyExists { key: String, stream: String },
 
-    /// A key exceeds the 32-byte maximum.
+    /// A key or namespace component exceeds the configured (or hard encoding)
+    /// maximum length.
     #[error(
-        "Key '{{key}}' is {len} bytes but the maximum is 32 bytes.\n   Shorten the key or use a hash of the original value."
+        "Key '{{key}}' is {len} bytes but the maximum is {max} bytes.\n   Shorten the key or use a hash of the original value."
     )]
-    KeyTooLong { len: usize, key: String },
+    KeyTooLong { len: usize, key: String, max: usize },
 
     /// The server configuration is unsafe or unsupported.
     #[error("configuration error: {0}")]

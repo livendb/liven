@@ -13,8 +13,19 @@ use crate::types::Record;
 /// All fields have sensible defaults for embedded use.
 #[derive(Debug, Clone)]
 pub struct LivenConfig {
-    /// Maximum number of concurrent streams. Default: 32.
+    /// Deprecated alias for [`LivenConfig::max_streams_per_namespace`].
+    /// Default: 1024 (the cap was previously 32).
     pub max_streams: usize,
+    /// Soft cap on distinct streams per namespace. `0` (default) means
+    /// "use `max_streams`". When non-zero it overrides `max_streams`.
+    pub max_streams_per_namespace: usize,
+    /// Maximum caller-key length in bytes. Default: 1024.
+    pub max_key_bytes: usize,
+    /// Maximum length of one namespace path component. Default: 256.
+    pub max_namespace_component_bytes: usize,
+    /// Optional per-namespace index RAM quota in megabytes. `None` (default)
+    /// applies only the global `max_index_ram_mb` budget.
+    pub max_namespace_index_ram_mb: Option<u64>,
     /// Maximum in-memory index size in megabytes. Default: 16.
     pub max_index_ram_mb: usize,
     /// Maximum segment file size in megabytes. Default: 16.
@@ -56,7 +67,12 @@ impl Default for LivenConfig {
         };
 
         Self {
-            max_streams: 32,
+            max_streams: 1024,
+            max_streams_per_namespace: 0,
+            max_key_bytes: crate::storage::key::DEFAULT_MAX_KEY_BYTES,
+            max_namespace_component_bytes:
+                crate::storage::key::DEFAULT_MAX_NAMESPACE_COMPONENT_BYTES,
+            max_namespace_index_ram_mb: None,
             max_index_ram_mb,
             max_segment_mb: 16,
             format_version: 2,
@@ -106,13 +122,21 @@ impl Liven {
         config: LivenConfig,
     ) -> crate::error::Result<Self> {
         let segment_size = config.max_segment_mb as u64 * 1024 * 1024;
+        let streams_per_namespace = if config.max_streams_per_namespace > 0 {
+            config.max_streams_per_namespace
+        } else {
+            config.max_streams
+        };
         // Supplying the limits up front lets recovery honour them, so a database
         // larger than the standalone defaults can be reopened (see
         // StorageEngine::new_with_limits).
         let mut engine = StorageOptions::new(path)
             .segment_size(segment_size)
             .recovery_mode(crate::storage::RecoveryMode::Default)
-            .max_streams(config.max_streams)
+            .max_streams_per_namespace(streams_per_namespace)
+            .max_key_bytes(config.max_key_bytes)
+            .max_namespace_component_bytes(config.max_namespace_component_bytes)
+            .namespace_index_ram_mb(config.max_namespace_index_ram_mb)
             .max_index_ram_bytes(config.max_index_ram_mb as u64 * 1024 * 1024)
             .max_fds(config.max_open_fds)
             .max_connections(10_000)

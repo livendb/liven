@@ -330,6 +330,10 @@ fn start_server(engine: Arc<StorageEngine>, data_dir: &std::path::Path, port: u1
         },
         limits: LimitsConfig {
             max_concurrent_streams: 64,
+            max_streams_per_namespace: 0,
+            max_key_bytes: 1024,
+            max_namespace_component_bytes: 256,
+            max_namespace_index_ram_mb: None,
             max_open_file_descriptors: 64,
             max_index_ram_mb: 1024,
             max_segment_size_mb: 256,

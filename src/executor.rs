@@ -22,12 +22,13 @@ impl Drop for PendingInsertGuard<'_> {
     }
 }
 
-/// Validates that a key does not exceed the 32-byte limit.
-fn validate_key_length(key: &str) -> crate::error::Result<()> {
-    if key.len() > 32 {
+/// Validates that a key does not exceed the engine's configured `max_key_bytes`.
+fn validate_key_length(key: &str, max_bytes: usize) -> crate::error::Result<()> {
+    if key.len() > max_bytes {
         return Err(LivenError::KeyTooLong {
             len: key.len(),
             key: key.to_string(),
+            max: max_bytes,
         });
     }
     Ok(())
@@ -1408,7 +1409,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             value,
         } => {
             // Validate key length at parse layer
-            validate_key_length(key)?;
+            validate_key_length(key, engine.max_key_bytes)?;
 
             let compound_key = format!("{}:{}", stream_name, key);
             // Hold write_lock only for validation, sequencing and enqueue. The
@@ -1446,7 +1447,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
         Query::InsertBatch { stream_name, batch } => {
             // Validate all key lengths at parse layer
             for (key, _) in batch {
-                validate_key_length(key)?;
+                validate_key_length(key, engine.max_key_bytes)?;
             }
 
             // Validate and reserve every key under the lock, enqueue one
@@ -1498,7 +1499,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             value,
         } => {
             // Validate key length at parse layer
-            validate_key_length(key)?;
+            validate_key_length(key, engine.max_key_bytes)?;
 
             // One active frame replaces any previous value atomically. Upsert
             // is last-writer-wins, so it does not need the global write lock.
@@ -1508,7 +1509,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
         Query::UpsertBatch { stream_name, batch } => {
             // Validate all key lengths at parse layer
             for (key, _) in batch {
-                validate_key_length(key)?;
+                validate_key_length(key, engine.max_key_bytes)?;
             }
 
             let mut inserted = Vec::new();
@@ -1524,7 +1525,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             value,
         } => {
             // Validate key length at parse layer
-            validate_key_length(key)?;
+            validate_key_length(key, engine.max_key_bytes)?;
 
             if !engine.list_streams().contains(stream_name) {
                 return Err(LivenError::Query(format!(
@@ -1577,7 +1578,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
         }
         Query::DeleteKey { stream_name, key } => {
             // Validate key length at parse layer
-            validate_key_length(key)?;
+            validate_key_length(key, engine.max_key_bytes)?;
 
             if !engine.list_streams().contains(stream_name) {
                 return Err(LivenError::Query(format!(

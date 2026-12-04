@@ -75,9 +75,12 @@ fn test_scan_limit_not_applied_to_index_lookups() {
 fn test_key_validation_on_all_write_operations() {
     let temp_dir = tempdir().unwrap();
     let data_dir = temp_dir.path();
-    let engine = Arc::new(StorageEngine::new(data_dir, 16 * 1024 * 1024).unwrap());
+    let mut engine = StorageEngine::new(data_dir, 16 * 1024 * 1024).unwrap();
+    // Configure a low cap; the default is now 1024 bytes.
+    engine.set_max_key_bytes(32);
+    let engine = Arc::new(engine);
 
-    let long_key = "a".repeat(33); // 33 bytes - too long
+    let long_key = "a".repeat(33); // 33 bytes - too long for the configured cap
 
     // Test Insert
     let insert_query = Query::Insert {
@@ -145,7 +148,9 @@ fn test_key_validation_on_all_write_operations() {
 fn test_error_message_contains_key_and_limit() {
     let temp_dir = tempdir().unwrap();
     let data_dir = temp_dir.path();
-    let engine = Arc::new(StorageEngine::new(data_dir, 16 * 1024 * 1024).unwrap());
+    let mut engine = StorageEngine::new(data_dir, 16 * 1024 * 1024).unwrap();
+    engine.set_max_key_bytes(32);
+    let engine = Arc::new(engine);
 
     let long_key = "this_is_a_very_long_key_that_exceeds_thirty_two_bytes"; // 50 bytes
 

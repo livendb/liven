@@ -79,7 +79,23 @@ fn default_sync_mode() -> String {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LimitsConfig {
+    /// Deprecated alias for `max_streams_per_namespace`. Kept for one release:
+    /// when `max_streams_per_namespace` is `0`, this value is used.
     pub max_concurrent_streams: usize,
+    /// Soft cap on distinct streams per namespace. `0` means "use
+    /// `max_concurrent_streams`". The global index RAM budget is the hard bound.
+    #[serde(default)]
+    pub max_streams_per_namespace: usize,
+    /// Maximum caller-key length in bytes.
+    #[serde(default = "default_max_key_bytes")]
+    pub max_key_bytes: usize,
+    /// Maximum length of one namespace path component in bytes.
+    #[serde(default = "default_max_namespace_component_bytes")]
+    pub max_namespace_component_bytes: usize,
+    /// Optional per-namespace index RAM quota in megabytes. `None` = no
+    /// per-tenant limit (only the global index budget applies).
+    #[serde(default)]
+    pub max_namespace_index_ram_mb: Option<u64>,
     pub max_open_file_descriptors: usize,
     pub max_index_ram_mb: usize,
     pub max_segment_size_mb: usize,
@@ -92,12 +108,36 @@ pub struct LimitsConfig {
 
 fn default_limits() -> LimitsConfig {
     LimitsConfig {
-        max_concurrent_streams: 32,
+        max_concurrent_streams: 1024,
+        max_streams_per_namespace: 0,
+        max_key_bytes: default_max_key_bytes(),
+        max_namespace_component_bytes: default_max_namespace_component_bytes(),
+        max_namespace_index_ram_mb: None,
         max_open_file_descriptors: 64,
         max_index_ram_mb: 16,
         max_segment_size_mb: 16,
         max_scan_results: 100_000,
         index_high_water_percent: 90,
+    }
+}
+
+fn default_max_key_bytes() -> usize {
+    crate::storage::key::DEFAULT_MAX_KEY_BYTES
+}
+
+fn default_max_namespace_component_bytes() -> usize {
+    crate::storage::key::DEFAULT_MAX_NAMESPACE_COMPONENT_BYTES
+}
+
+impl LimitsConfig {
+    /// Resolve the effective per-namespace stream cap, honouring the deprecated
+    /// `max_concurrent_streams` alias when the new field is unset (`0`).
+    pub fn effective_max_streams_per_namespace(&self) -> usize {
+        if self.max_streams_per_namespace > 0 {
+            self.max_streams_per_namespace
+        } else {
+            self.max_concurrent_streams
+        }
     }
 }
 
@@ -221,7 +261,10 @@ impl AppConfig {
             .set_default("storage.max_segment_size_mb", 10)?
             .set_default("storage.sync_mode", "always")?
             .set_default("storage.format_version", 2)?
-            .set_default("limits.max_concurrent_streams", 32)?
+            .set_default("limits.max_concurrent_streams", 1024)?
+            .set_default("limits.max_streams_per_namespace", 0)?
+            .set_default("limits.max_key_bytes", 1024)?
+            .set_default("limits.max_namespace_component_bytes", 256)?
             .set_default("limits.max_open_file_descriptors", 64)?
             .set_default("limits.max_index_ram_mb", 16)?
             .set_default("limits.max_segment_size_mb", 16)?
@@ -497,6 +540,10 @@ impl AppConfig {
             },
             limits: LimitsConfig {
                 max_concurrent_streams: max_streams,
+                max_streams_per_namespace: 0,
+                max_key_bytes: default_max_key_bytes(),
+                max_namespace_component_bytes: default_max_namespace_component_bytes(),
+                max_namespace_index_ram_mb: None,
                 max_open_file_descriptors: max_open_fds,
                 max_index_ram_mb,
                 max_segment_size_mb: max_segment_mb,
