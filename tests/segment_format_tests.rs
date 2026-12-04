@@ -194,7 +194,8 @@ fn torn_v2_header_is_reset_not_rejected() {
     }
     let seg = only_segment(dir.path());
     let bytes = fs::read(&seg).unwrap();
-    // Keep only the magic prefix: a crash mid-header-write.
+    // Keep only the magic prefix: a crash mid-header-write on the newest
+    // segment.
     fs::write(&seg, &bytes[..16]).unwrap();
 
     let engine = StorageEngine::new(dir.path(), SEG).unwrap();
@@ -205,4 +206,82 @@ fn torn_v2_header_is_reset_not_rejected() {
     let bytes = fs::read(&seg).unwrap();
     assert_v2_header(&bytes, 1);
     assert_eq!(bytes.len() as u64, SEGMENT_HEADER_LEN);
+}
+
+#[test]
+fn torn_header_on_an_older_segment_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let engine = StorageEngine::new(dir.path(), 200).unwrap();
+        for i in 0..8 {
+            engine
+                .append(
+                    "s",
+                    &format!("k{i}"),
+                    DataValue::String("v".to_string()),
+                    false,
+                )
+                .unwrap();
+        }
+    }
+    let mut files: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("liven"))
+        .collect();
+    files.sort();
+    assert!(files.len() >= 2, "need an inactive segment");
+    let older = files.first().unwrap().clone();
+    let bytes = fs::read(&older).unwrap();
+    fs::write(&older, &bytes[..20]).unwrap();
+
+    let err = StorageEngine::new(dir.path(), 200)
+        .err()
+        .expect("a torn header on an older segment must fail closed");
+    assert!(
+        err.to_string().contains("inactive segment") || err.to_string().contains("format"),
+        "got: {err}"
+    );
+    assert_eq!(fs::metadata(&older).unwrap().len(), 20, "must not reset");
+}
+
+#[test]
+fn short_headerless_v1_file_is_not_treated_as_v2() {
+    let dir = tempfile::tempdir().unwrap();
+    // Older segment: 4 bytes that are not a magic prefix and contain no frame.
+    fs::write(dir.path().join("00000000000000000001.liven"), b"BOOM").unwrap();
+    // Newer segment: a valid headerless frame.
+    fs::write(
+        dir.path().join("00000000000000000002.liven"),
+        frame_bytes(1, "k", "v"),
+    )
+    .unwrap();
+
+    let engine = StorageEngine::new(dir.path(), SEG).unwrap();
+    assert!(
+        engine.get("s", "k").unwrap().is_some(),
+        "the valid v1 segment must still be read"
+    );
+}
+
+#[test]
+fn nonzero_header_padding_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let engine = StorageEngine::new(dir.path(), SEG).unwrap();
+        engine
+            .append("s", "k", DataValue::String("v".to_string()), false)
+            .unwrap();
+    }
+    let seg = only_segment(dir.path());
+    let mut bytes = fs::read(&seg).unwrap();
+    // Bytes 56..64 are outside the header CRC; they must be zero.
+    bytes[60] = 0xFF;
+    fs::write(&seg, &bytes).unwrap();
+
+    let err = StorageEngine::new(dir.path(), SEG)
+        .err()
+        .expect("nonzero header padding must be rejected");
+    assert!(err.to_string().contains("corrupt v2 header"), "got: {err}");
 }

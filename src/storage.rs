@@ -192,6 +192,18 @@ fn detect_segment_format(
 ) -> crate::error::Result<(SegmentFormat, u64)> {
     let len = file.metadata().map_err(LivenError::Io)?.len();
     if len < SEGMENT_MAGIC.len() as u64 {
+        // A crash during header creation can leave a prefix of the magic. Only
+        // bytes that match the magic prefix are candidates for a torn v2
+        // header; anything else is an ordinary (short) v1 file.
+        let n = len as usize;
+        if n > 0 {
+            let mut buf = [0u8; 8];
+            file.read_exact_at(&mut buf[..n], 0)
+                .map_err(LivenError::Io)?;
+            if buf[..n] == SEGMENT_MAGIC[..n] {
+                return Ok((SegmentFormat::V2TornHeader, 0));
+            }
+        }
         return Ok((SegmentFormat::V1, 0));
     }
     let mut magic = [0u8; 8];
@@ -201,7 +213,7 @@ fn detect_segment_format(
     }
     if len < SEGMENT_HEADER_LEN {
         // A crash during header creation leaves a prefix of the magic. No
-        // frame can exist yet, so this is recoverable (reset to empty).
+        // frame can exist yet, so the *newest* segment is recoverable (reset).
         return Ok((SegmentFormat::V2TornHeader, 0));
     }
     let mut buf = [0u8; 64];
@@ -226,6 +238,9 @@ fn detect_segment_format(
             // Header-sized file with a torn CRC: no frames exist yet.
             return Ok((SegmentFormat::V2TornHeader, 0));
         }
+        return Err(LivenError::CorruptSegmentHeader { segment_id });
+    }
+    if buf[56..64] != [0u8; 8] {
         return Err(LivenError::CorruptSegmentHeader { segment_id });
     }
     let declared_id = u64::from_be_bytes([
@@ -915,9 +930,15 @@ impl StorageEngine {
 
             let mut file_len = file.metadata().map_err(LivenError::Io)?.len();
             if format == SegmentFormat::V2TornHeader {
-                // A torn header precedes every frame. Nothing was acknowledged
-                // in this file, so reset it and let the active path rewrite the
-                // header. `file` is read-only; use a write handle.
+                // A torn header precedes every frame. Only the newest normal
+                // segment can legitimately hold one (a crash during its
+                // creation); resetting an older segment would discard data.
+                if *segment_id != self.max_normal_segment_id || *segment_id >= COMPACTION_ID_BASE {
+                    return Err(LivenError::UnsupportedFormatVersion {
+                        segment_id: *segment_id,
+                        detail: "torn v2 header on an inactive segment".to_string(),
+                    });
+                }
                 let w = OpenOptions::new()
                     .write(true)
                     .open(path)
@@ -2446,7 +2467,11 @@ impl StorageEngine {
             };
             let (format, frame_start) = detect_segment_format(&file, *segment_id)?;
             if format == SegmentFormat::V2TornHeader {
-                continue;
+                // Recovery resets the newest segment's torn header before any
+                // scan; anything else is unrecoverable data, not an empty file.
+                return Err(LivenError::CorruptSegmentHeader {
+                    segment_id: *segment_id,
+                });
             }
             let file_len = file.metadata().map_err(LivenError::Io)?.len();
             let mut offset = frame_start;
@@ -4574,8 +4599,8 @@ fn segment_is_fully_expired(
         .unwrap_or(0);
     let (format, frame_start) = detect_segment_format(&file, segment_id)?;
     if format == SegmentFormat::V2TornHeader {
-        // Conservative: never expire a segment we cannot parse.
-        return Ok(false);
+        // Never expire a segment we cannot parse; fail closed.
+        return Err(LivenError::CorruptSegmentHeader { segment_id });
     }
     let file_len = file.metadata().map_err(LivenError::Io)?.len();
     let mut offset = frame_start;
