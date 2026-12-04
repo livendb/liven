@@ -142,6 +142,80 @@ pub enum LivenError {
 
 pub type Result<T> = std::result::Result<T, LivenError>;
 
+/// A stable, surface-neutral error payload.
+///
+/// REST, WebSocket and native TCP all derive their response from this type, so
+/// the same failure reports the same `code` everywhere. Wire representations
+/// stay backward compatible: REST keeps its status code and human-readable
+/// body (plus an `x-liven-error-code` header), WebSocket adds an optional
+/// `code` field, and native TCP keeps `LivenFrame::Err(String)`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WireError {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+}
+
+impl WireError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            details: None,
+        }
+    }
+
+    pub fn with_details(mut self, details: impl Into<String>) -> Self {
+        self.details = Some(details.into());
+        self
+    }
+
+    /// Stable machine-readable code for a core error.
+    pub fn code_for(err: &LivenError) -> &'static str {
+        match err {
+            LivenError::Storage(_) => "storage_error",
+            LivenError::PointerOutOfBounds { .. } => "pointer_out_of_bounds",
+            LivenError::PayloadOutOfBounds { .. } => "payload_out_of_bounds",
+            LivenError::CrcMismatch { .. } => "crc_mismatch",
+            LivenError::PayloadTooShort { .. } => "payload_too_short",
+            LivenError::DiskFull => "disk_full",
+            LivenError::StreamLimitExceeded { .. } => "stream_limit_exceeded",
+            LivenError::IndexRamLimitExceeded { .. } => "index_ram_limit_exceeded",
+            LivenError::BatchIndexRamLimitExceeded { .. } => "batch_index_ram_limit_exceeded",
+            LivenError::StreamNotFound { .. } => "stream_not_found",
+            LivenError::KeyAlreadyExists { .. } => "key_already_exists",
+            LivenError::KeyTooLong { .. } => "key_too_long",
+            LivenError::Config(_) => "config_error",
+            LivenError::Parse(_) => "parse_error",
+            LivenError::InvalidPipeline(_) => "invalid_pipeline",
+            LivenError::Query(_) => "query_error",
+            LivenError::Io(_) => "io_error",
+            LivenError::Subscription(_) => "subscription_error",
+            LivenError::AuthFailed { .. } => "auth_failed",
+            LivenError::InsufficientCapabilities => "insufficient_capabilities",
+            LivenError::Serialization(_) => "serialization_error",
+            LivenError::Internal(_) => "internal_error",
+            LivenError::FlusherTerminated => "flusher_terminated",
+            LivenError::SegmentLockTimeout { .. } => "segment_lock_timeout",
+            LivenError::StrictCrcMismatch { .. } => "strict_crc_mismatch",
+            LivenError::RecoveryRequired { .. } => "recovery_required",
+        }
+    }
+
+    pub fn from_liven(err: &LivenError) -> Self {
+        Self::new(Self::code_for(err), err.to_string())
+    }
+
+    /// Flatten to the single string used by `LivenFrame::Err`.
+    pub fn into_message(self) -> String {
+        match self.details {
+            Some(details) => format!("{} ({}): {}", self.code, details, self.message),
+            None => format!("{}: {}", self.code, self.message),
+        }
+    }
+}
+
 impl From<String> for LivenError {
     fn from(s: String) -> Self {
         LivenError::Storage(s)

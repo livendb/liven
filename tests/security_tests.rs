@@ -183,9 +183,17 @@ async fn test_auth_key_handshake_lifecycle() {
 
     let mut client = client_res.unwrap();
 
-    // Perform simple query to verify communication works
-    let query_res = client.query("select 1").await;
+    // A valid read query succeeds over the authenticated native wire.
+    let query_res = client.query("status()").await;
     assert!(query_res.is_ok());
+
+    // A query that fails to parse is reported as a structured Err frame, not a
+    // synthetic record in a fake "error" stream (Phase 0, step 7).
+    let bad_query = client.query("select 1").await;
+    assert!(
+        bad_query.is_err(),
+        "an unparseable query must return an Err frame"
+    );
 
     // Attempt to connect with an invalid key and ensure it gets rejected
     let invalid_client_res = LivenClient::connect_with_auth_mode(

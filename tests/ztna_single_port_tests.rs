@@ -254,7 +254,7 @@ async fn test_ztna_development_mode() {
     );
 
     let mut client = client_res.unwrap();
-    let query_res = client.query("select 1").await;
+    let query_res = client.query("status()").await;
     assert!(query_res.is_ok(), "Failed to execute query in dev mode");
 
     let _ = fs::remove_dir_all(&test_dir);
@@ -335,7 +335,10 @@ async fn test_ztna_production_mode_cleartext_rejected() {
             .await;
 
     if let Ok(mut client) = client_res {
-        let query_res = client.query("select 1").await;
+        // A valid query must still fail because the cleartext transport itself
+        // is rejected; using an unparseable query here would pass for the wrong
+        // reason.
+        let query_res = client.query("status()").await;
         assert!(
             query_res.is_err(),
             "Cleartext raw TCP query must be rejected/fail under production mTLS mode"

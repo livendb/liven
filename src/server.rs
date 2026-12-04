@@ -1,6 +1,6 @@
 // Rebuild trigger for embedded static UI assets
 use crate::codec::{LivenCodec, LivenFrame};
-use crate::error::LivenError;
+use crate::error::{LivenError, WireError};
 use crate::executor::{apply_pipeline_stages_to_vec, execute_query, execute_query_stream};
 use crate::parser::{parse_pipeline, parse_query};
 use crate::storage::StorageEngine;
@@ -820,11 +820,23 @@ pub async fn run_server(
                                                     break;
                                                 }
                                             } else {
-                                                let _ = writer.send(crate::codec::LivenFrame::Err("Authentication failed: Key has been revoked".to_string())).await;
+                                                let err = WireError::new(
+                                                    "auth_revoked",
+                                                    "Authentication failed: key has been revoked",
+                                                );
+                                                let _ = writer
+                                                    .send(crate::codec::LivenFrame::Err(err.into_message()))
+                                                    .await;
                                                 break;
                                             }
                                         } else {
-                                            let _ = writer.send(crate::codec::LivenFrame::Err("Authentication failed".to_string())).await;
+                                            let err = WireError::new(
+                                                "auth_failed",
+                                                "Authentication failed",
+                                            );
+                                            let _ = writer
+                                                .send(crate::codec::LivenFrame::Err(err.into_message()))
+                                                .await;
                                             break;
                                         }
                                     } else if writer.send(LivenFrame::Ok).await.is_err() {
@@ -833,18 +845,13 @@ pub async fn run_server(
                                 }
                                 crate::codec::LivenFrame::Query(query_str) => {
                                     if !check_query_capabilities(&query_str, capabilities) {
-                                        let error_record = Record {
-                                            sequence_id: 0,
-                                            timestamp: 0,
-                                            type_tag: 0,
-                                            flags: 0,
-                                            stream_name: "error".to_string(),
-                                            key: crate::storage::key::StreamKey::from_str_truncated("error"),
-                                            value: DataValue::String(
-                                                "SECURITY ERROR: Insufficient capabilities for this operation".to_string(),
-                                            ),
-                                        };
-                                        let _ = writer.send(crate::codec::LivenFrame::Records(vec![error_record])).await;
+                                        let err = WireError::new(
+                                            "insufficient_capabilities",
+                                            "Insufficient capabilities for this operation",
+                                        );
+                                        let _ = writer
+                                            .send(crate::codec::LivenFrame::Err(err.into_message()))
+                                            .await;
                                         continue;
                                     }
 
@@ -863,7 +870,13 @@ pub async fn run_server(
                                         let pipeline_stages = match parse_pipeline(pipeline_str) {
                                             Ok(stages) => stages,
                                             Err(e) => {
-                                                let _ = writer.send(crate::codec::LivenFrame::Err(format!("Listen query parse error: {}", e))).await;
+                                                let err = WireError::new(
+                                                    "parse_error",
+                                                    format!("Listen query parse error: {}", e),
+                                                );
+                                                let _ = writer
+                                                    .send(crate::codec::LivenFrame::Err(err.into_message()))
+                                                    .await;
                                                 break;
                                             }
                                         };
@@ -944,7 +957,7 @@ pub async fn run_server(
                                             break;
                                         }
                                     } else {
-                                        let result = match parse_query(&query_str) {
+                                        let records = match parse_query(&query_str) {
                                             Ok(query) => match execute_query(&engine_client, &query) {
                                                 Ok(records) => {
                                                     records.into_iter().filter(|rec| {
@@ -952,30 +965,23 @@ pub async fn run_server(
                                                     }).collect()
                                                 }
                                                 Err(e) => {
-                                                    vec![Record {
-                                                        sequence_id: 0,
-                                                        timestamp: 0,
-                                                        type_tag: 0,
-                                                        flags: 0,
-                                                        stream_name: "error".to_string(),
-                                                        key: crate::storage::key::StreamKey::from_str_truncated("error"),
-                                                        value: DataValue::String(format!("Execution error: {}", e)),
-                                                    }]
+                                                    let err = WireError::from_liven(&e);
+                                                    let _ = writer
+                                                        .send(crate::codec::LivenFrame::Err(err.into_message()))
+                                                        .await;
+                                                    continue;
                                                 }
                                             },
                                             Err(e) => {
-                                                vec![Record {
-                                                    sequence_id: 0,
-                                                    timestamp: 0,
-                                                    type_tag: 0,
-                                                    flags: 0,
-                                                    stream_name: "error".to_string(),
-                                                    key: crate::storage::key::StreamKey::from_str_truncated("error"),
-                                                    value: DataValue::String(format!("Parser error: {}", e)),
-                                                }]
+                                                let err =
+                                                    WireError::new("parse_error", format!("Parser error: {}", e));
+                                                let _ = writer
+                                                    .send(crate::codec::LivenFrame::Err(err.into_message()))
+                                                    .await;
+                                                continue;
                                             }
                                         };
-                                        if writer.send(crate::codec::LivenFrame::Records(result)).await.is_err() {
+                                        if writer.send(crate::codec::LivenFrame::Records(records)).await.is_err() {
                                             break;
                                         }
                                     }
@@ -1100,6 +1106,22 @@ pub fn check_query_capabilities(query_str: &str, capabilities: u8) -> bool {
     }
 }
 
+/// Map a `WireError` onto a REST response.
+///
+/// The status code and human-readable body keep the pre-existing shape so
+/// current HTTP clients keep working; the stable machine code travels in
+/// `x-liven-error-code`.
+fn wire_error_response(
+    status: StatusCode,
+    err: WireError,
+    mut headers: HeaderMap,
+) -> axum::response::Response {
+    if let Ok(code) = header::HeaderValue::from_str(&err.code) {
+        headers.insert("x-liven-error-code", code);
+    }
+    (status, headers, err.message).into_response()
+}
+
 /// Validates that the request originates from the same host as the server.
 /// This prevents external access to REST endpoints that are intended only
 /// for the embedded Web UI.
@@ -1222,7 +1244,11 @@ enum WsResponse {
     #[serde(rename = "pong")]
     Pong,
     #[serde(rename = "error")]
-    Error { message: String },
+    Error {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        message: String,
+    },
 }
 
 async fn handle_socket(
@@ -1354,7 +1380,10 @@ async fn handle_socket(
                             }
                         }
                         Err(e) => {
-                            let resp = WsResponse::Error { message: e };
+                            let resp = WsResponse::Error {
+                                code: Some("parse_error".to_string()),
+                                message: e,
+                            };
                             if let Ok(msg_str) = serde_json::to_string(&resp) {
                                 let mut sender_guard = sender_for_query.lock().await;
                                 let _ = sender_guard.send(Message::Text(msg_str)).await;
@@ -1362,7 +1391,10 @@ async fn handle_socket(
                         }
                     },
                     Err(e) => {
-                        let resp = WsResponse::Error { message: e };
+                        let resp = WsResponse::Error {
+                            code: Some("parse_error".to_string()),
+                            message: e,
+                        };
                         if let Ok(msg_str) = serde_json::to_string(&resp) {
                             let mut sender_guard = sender_for_query.lock().await;
                             let _ = sender_guard.send(Message::Text(msg_str)).await;
@@ -1402,6 +1434,7 @@ async fn handle_socket(
 
                                     if !check_query_capabilities(&query, capabilities) {
                                         let resp = WsResponse::Error {
+                                            code: Some("insufficient_capabilities".to_string()),
                                             message: "Insufficient capabilities for this query".to_string(),
                                         };
                                         if let Ok(msg_str) = serde_json::to_string(&resp) {
@@ -2092,12 +2125,14 @@ async fn ingest_handler(
 
     let capabilities = crate::server::capabilities_for_role(&role);
     if capabilities & crate::security::CAP_INSERT == 0 {
-        return (
+        return wire_error_response(
             StatusCode::FORBIDDEN,
+            WireError::new(
+                "insufficient_capabilities",
+                "Insufficient capabilities: write access required",
+            ),
             slide_headers,
-            "Insufficient capabilities: write access required",
-        )
-            .into_response();
+        );
     }
 
     // Server only supports JSONL format for ingest (not MessagePack)
@@ -2105,32 +2140,29 @@ async fn ingest_handler(
         match serde_json::from_slice::<Vec<RawIngestRecord>>(&body) {
             Ok(recs) => rcs_to_batch(recs),
             Err(e) => {
-                return (
+                return wire_error_response(
                     StatusCode::BAD_REQUEST,
+                    WireError::new("invalid_request", format!("JSON error: {}", e)),
                     slide_headers,
-                    format!("JSON error: {}", e),
-                )
-                    .into_response();
+                );
             }
         };
 
     if items.is_empty() {
-        return (
+        return wire_error_response(
             StatusCode::BAD_REQUEST,
+            WireError::new("invalid_request", "Empty ingestion batch"),
             slide_headers,
-            "Empty ingestion batch",
-        )
-            .into_response();
+        );
     }
 
     match state.engine.append_batch(items) {
         Ok(recs) => (StatusCode::OK, slide_headers, Json(recs)).into_response(),
-        Err(e) => (
+        Err(e) => wire_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
+            WireError::from_liven(&e),
             slide_headers,
-            format!("Storage error: {}", e),
-        )
-            .into_response(),
+        ),
     }
 }
 
@@ -2157,12 +2189,14 @@ async fn query_handler(
 
     let capabilities = crate::server::capabilities_for_role(&role);
     if !check_query_capabilities(&payload.query, capabilities) {
-        return (
+        return wire_error_response(
             StatusCode::FORBIDDEN,
+            WireError::new(
+                "insufficient_capabilities",
+                "Insufficient capabilities for this query",
+            ),
             slide_headers,
-            "Insufficient capabilities for this query",
-        )
-            .into_response();
+        );
     }
 
     // Server only supports JSON format (accept header ignored)
@@ -2211,19 +2245,17 @@ async fn query_handler(
 
                 (StatusCode::OK, slide_headers, Json(results)).into_response()
             }
-            Err(e) => (
+            Err(e) => wire_error_response(
                 StatusCode::BAD_REQUEST,
+                WireError::from_liven(&e),
                 slide_headers,
-                format!("Query execution error: {}", e),
-            )
-                .into_response(),
+            ),
         },
-        Err(e) => (
+        Err(e) => wire_error_response(
             StatusCode::BAD_REQUEST,
+            WireError::new("parse_error", format!("Parser error: {}", e)),
             slide_headers,
-            format!("Parser error: {}", e),
-        )
-            .into_response(),
+        ),
     }
 }
 
@@ -2238,12 +2270,14 @@ async fn list_streams_handler(
 
     let capabilities = crate::server::capabilities_for_role(&role);
     if capabilities & crate::security::CAP_READ == 0 {
-        return (
+        return wire_error_response(
             StatusCode::FORBIDDEN,
+            WireError::new(
+                "insufficient_capabilities",
+                "Insufficient capabilities: read access required",
+            ),
             slide_headers,
-            "Insufficient capabilities: read access required",
-        )
-            .into_response();
+        );
     }
 
     let streams = state.engine.list_streams();
