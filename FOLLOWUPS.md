@@ -91,3 +91,44 @@ Follow-up: give `Record` a dedicated `trash: bool` (or a separate in-memory
 envelope) instead of overloading `flags`, so the frame flag space and the
 record's logical state cannot be confused. This is a public-struct change and
 should ride a minor release with the other wire-visible `Record` changes.
+
+## Phase 0, step 2d-2 — namespace plumbing (NOT started)
+
+Step 4 is merged (`DerivedIndex` + `IndexKey`-keyed maps). 2d-2 is the next
+increment and should be its own focused, green-merged change; it is
+recovery/compaction-sensitive. Plan:
+
+1. **Write path** — add `namespace: Vec<String>` to every
+   `storage::ring_buffer::LogEntry` variant (`Single`, `Replace`, `Batch`,
+   `TombstoneBatch`). Thread it through `StorageEngine::{append_async, replace,
+   append_batch_async, append_tombstone_batch}` via `*_ns` variants; the existing
+   methods pass `&[]`. In `execute_batch_append`, replace the hardcoded `&[]` in
+   `serialize_payload_v2_into` and `IndexKey::new` with the entry namespace, and
+   set `Record.namespace` so the ack and derived hooks see it.
+2. **Recovery** — in `recover`, use the decoded namespace (currently
+   `_namespace`) for `IndexKey::new`, the `seq_watermarks` key, and stream
+   registration. Compaction already keys its rewrite maps by `IndexKey`; verify a
+   namespaced record round-trips (payload v2 + `read_record.namespace`).
+3. **Per-namespace stream cap** — change `streams_set` from `HashSet<String>` to
+   a `(namespace, stream)` set (or an `IndexKey` stream-prefix set) so
+   `max_streams_per_namespace` counts per tenant. Update `list_streams` and the
+   executor's `Drop`/`Empty` removal path (executor.rs ~1660).
+4. **Per-namespace timestamp indexes** — key `timestamp_indexes` by
+   namespace+stream (the `IndexKey` stream prefix). Extend the `DerivedIndex`
+   hooks to carry the namespace (or derive it from the `IndexKey`).
+5. **Handles** — `StorageEngine::namespace(&[String]) -> NamespaceHandle
+   { insert, get, upsert, delete, scan }` and the embedded `Liven::namespace`
+   equivalent. Add read helpers `get_ns`, `list_keys_ns`, `scan_live_stream_ns`,
+   `contains_key_ns`, `pointer_ns`.
+6. **Per-namespace RAM (approved design)** — exact and lock-free: a
+   `HashMap<namespace, Arc<AtomicU64>>` looked up once when a handle is created;
+   the handle (and the flusher, per entry) holds its counter so accounting is one
+   atomic add. Exceeding `namespace_index_ram_bytes` is a hard reject
+   (`IndexRamLimitExceeded` naming the namespace). Add per-namespace high-water
+   metrics with a warning at ~90%. Remove the startup warning added in `a153953`
+   once this is enforced.
+
+Tests required: cross-tenant isolation (the same stream/key in two namespaces
+must not collide through write, compaction, recovery or retention) and per-namespace
+quota enforcement. Run the power-loss harness (`tests/power_loss_tests.rs`, a
+namespaced crash point) because the write path changes.
