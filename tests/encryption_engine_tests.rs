@@ -399,6 +399,55 @@ fn compact_salvage_reopen_reads_encrypted_frames() {
 }
 
 #[test]
+fn repair_with_cipher_handles_a_torn_encrypted_tail() {
+    let (_root, data, key) = setup();
+    {
+        let engine = StorageOptions::new(&data)
+            .format_version(2)
+            .segment_size(1024 * 1024)
+            .encryption_mode(EncryptionMode::On)
+            .cipher(Arc::new(open_crypto(&data, &key)))
+            .open()
+            .unwrap();
+        for i in 0..5 {
+            engine
+                .append(
+                    "s",
+                    &format!("k{i}"),
+                    DataValue::String(format!("v{i}")),
+                    false,
+                )
+                .unwrap();
+        }
+    }
+
+    // Tear the final frame's payload.
+    let path = segment_files(&data).pop().unwrap();
+    let len = fs::metadata(&path).unwrap().len();
+    let f = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    f.set_len(len - 5).unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+
+    let report = StorageEngine::repair_with_cipher(
+        &data,
+        1024 * 1024,
+        liven::storage::RecoveryMode::Repair,
+        Some(Arc::new(open_crypto(&data, &key))),
+    )
+    .unwrap();
+    assert!(
+        !report.torn_backups.is_empty() && report.had_issues,
+        "repair should back up and report the torn segment: {report:?}"
+    );
+
+    let engine = encrypted_options(&data, &key, EncryptionMode::On)
+        .open()
+        .unwrap();
+    assert_eq!(string_of(&engine.get("s", "k0").unwrap().unwrap()), "v0");
+}
+
+#[test]
 fn embedded_api_honours_encryption_config() {
     let (_root, data, key) = setup();
     let cfg = liven::embed::LivenConfig {

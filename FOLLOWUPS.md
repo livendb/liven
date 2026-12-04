@@ -168,6 +168,4 @@ gap:
 
 Also deferred: `encrypt_metadata` (namespace/key cleartext by default), the Vault
 Transit provider, and the optional post-quantum suite — all planned for later
-Phase 1 increments. `repair_with_cipher` exists for offline repair; the CLI
-`--repair` path does not yet load a key, so repairing an encrypted directory from
-the CLI still fails closed.
+Phase 1 increments.

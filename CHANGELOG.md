@@ -109,7 +109,9 @@ directories keep opening; new segments use the versioned v2 format.
   tenant remains in any segment. A crash between key destruction and purge is
   resumed automatically on the next open.
 - `StorageEngine::repair_with_cipher(..)` lets offline repair/salvage index and
-  salvage encrypted frames (copied verbatim, never re-encrypted).
+  salvage encrypted frames (copied verbatim, never re-encrypted). `liven start
+  --repair` loads the key using the same rules as `start` (explicit path or
+  `LIVEN_MASTER_KEY`) and calls it.
 - Server config `security.encryption { mode, master_key_path,
   allow_key_in_data_dir }`; server mode requires `LIVEN_MASTER_KEY` or an
   explicit path. Embedded `LivenConfig` gained `encryption_mode`,

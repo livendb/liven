@@ -305,10 +305,47 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 let max_segment_size = config.storage.max_segment_size_mb * 1024 * 1024;
 
                 println!("Running repair on data directory: {}", data_directory);
-                let report = storage::StorageEngine::repair(
+
+                let encryption_mode =
+                    liven::cipher::EncryptionMode::parse(&config.security.encryption.mode)
+                        .unwrap_or(liven::cipher::EncryptionMode::Off);
+                let mut cipher: Option<Arc<dyn liven::cipher::Cipher>> = None;
+                if encryption_mode != liven::cipher::EncryptionMode::Off {
+                    #[cfg(feature = "crypto")]
+                    {
+                        // Same key-source rules as `start`: an explicit path or
+                        // `LIVEN_MASTER_KEY`; never an implicit default in server mode.
+                        let key_cfg = liven::crypto::MasterKeyConfig {
+                            path: config
+                                .security
+                                .encryption
+                                .master_key_path
+                                .as_ref()
+                                .map(PathBuf::from),
+                            allow_master_key_in_data_dir: config
+                                .security
+                                .encryption
+                                .allow_key_in_data_dir,
+                            require_explicit_source: true,
+                        };
+                        let opened = liven::crypto::open(Path::new(data_directory), &key_cfg)
+                            .map_err(|e| format!("encryption key error: {e}"))?;
+                        cipher = Some(Arc::new(opened));
+                    }
+                    #[cfg(not(feature = "crypto"))]
+                    {
+                        return Err(
+                            "security.encryption.mode requires a build with the 'crypto' feature"
+                                .into(),
+                        );
+                    }
+                }
+
+                let report = storage::StorageEngine::repair_with_cipher(
                     data_directory,
                     max_segment_size as u64,
                     storage::RecoveryMode::Repair,
+                    cipher,
                 )?;
 
                 println!("\n=== Repair Report ===");
