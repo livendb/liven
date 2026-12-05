@@ -107,6 +107,75 @@ fn open_configured_cipher(
     }
 }
 
+/// Build the storage options shared by `start` and `backup`.
+#[allow(unused_mut)]
+fn build_storage_options(
+    config: &liven::config::AppConfig,
+    recovery_mode: storage::RecoveryMode,
+    require_external_anchor: bool,
+) -> Result<storage::StorageOptions, Box<dyn std::error::Error>> {
+    let data_directory = &config.storage.data_directory;
+    let max_segment_size = config.storage.max_segment_size_mb * 1024 * 1024;
+    let mut options = storage::StorageOptions::new(data_directory)
+        .segment_size(max_segment_size as u64)
+        .recovery_mode(recovery_mode)
+        .max_streams_per_namespace(config.limits.effective_max_streams_per_namespace())
+        .max_key_bytes(config.limits.max_key_bytes)
+        .max_namespace_component_bytes(config.limits.max_namespace_component_bytes)
+        .namespace_index_ram_mb(config.limits.max_namespace_index_ram_mb)
+        .max_index_ram_bytes(config.limits.max_index_ram_mb as u64 * 1024 * 1024)
+        .max_fds(config.limits.max_open_file_descriptors)
+        .max_connections(config.server.max_connections)
+        .broadcast_capacity(config.server.broadcast_capacity)
+        .commit_drain_window_us(5_000)
+        .commit_max_batch_size(2_048)
+        .format_version(config.storage.format_version)
+        .scan_threads(config.limits.scan_threads);
+
+    let encryption_mode = liven::cipher::EncryptionMode::parse(&config.security.encryption.mode)
+        .unwrap_or(liven::cipher::EncryptionMode::Off);
+    if encryption_mode.encrypts_writes() {
+        #[cfg(feature = "crypto")]
+        {
+            let cipher = open_configured_cipher(config, data_directory)?;
+            options = options
+                .encryption_mode(encryption_mode)
+                .encrypt_metadata(config.security.encryption.encrypt_metadata)
+                .cipher(cipher);
+        }
+        #[cfg(not(feature = "crypto"))]
+        {
+            return Err(
+                "security.encryption.mode requires a build with the 'crypto' feature".into(),
+            );
+        }
+    }
+
+    let mut integrity_options = config
+        .integrity_options()
+        .map_err(|e| format!("integrity: {e}"))?;
+    if require_external_anchor && config.integrity.enabled {
+        let Some(anchor) = config.integrity.external_anchor_path.as_ref() else {
+            return Err(
+                "server mode requires an external integrity anchor. Add this to liven.toml:\n\n[integrity]\nexternal_anchor_path = \"/var/lib/liven/latest.anchor\"\n\nThe path must be outside the data directory."
+                    .into(),
+            );
+        };
+        let data = Path::new(data_directory)
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from(data_directory));
+        let anchor_path = Path::new(anchor)
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from(anchor));
+        if anchor_path.starts_with(&data) {
+            return Err("integrity.external_anchor_path must be outside the data directory".into());
+        }
+        integrity_options.require_external_anchor = true;
+    }
+    options = options.integrity(integrity_options);
+    Ok(options)
+}
+
 fn get_data_dir() -> String {
     if let Ok(config) = liven::config::AppConfig::load_from(configured_path()) {
         config.storage.data_directory
@@ -151,6 +220,7 @@ fn print_usage() {
     println!(
         "  liven reset-key         Reset and remove all administrative credentials, generating a new root key"
     );
+    println!("  liven backup            Offline hot backup. Options: --to <dir> [--config <path>]");
     println!();
     println!("Options:");
     println!("  --no-ui                Disable starting the Web UI");
@@ -622,6 +692,46 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             );
             exit(1);
         }
+        "backup" => {
+            let config = load_config(&args)?;
+            // The CLI opens the data directory directly (its own locks are
+            // process-local). Use the embedded `Liven::backup_to` for a truly hot
+            // backup of a live engine.
+            if is_server_running() {
+                return Err(
+                    "liven backup opens the data directory directly; stop the running server first, or call Liven::backup_to on the live engine"
+                        .into(),
+                );
+            }
+            let mut target: Option<PathBuf> = None;
+            let mut i = 2;
+            while i < args.len() {
+                if args[i] == "--to" && i + 1 < args.len() {
+                    target = Some(PathBuf::from(&args[i + 1]));
+                    i += 2;
+                } else if let Some(value) = args[i].strip_prefix("--to=") {
+                    target = Some(PathBuf::from(value));
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            let Some(target) = target else {
+                eprintln!("usage: liven backup --to <dir> [--config <path>]");
+                exit(2);
+            };
+            let engine =
+                build_storage_options(&config, storage::RecoveryMode::Default, false)?.open()?;
+            let report = engine.backup_to(&target, liven::backup::BackupOptions::default())?;
+            println!("Backup complete: {}", report.backup_id);
+            println!("  target:          {}", report.target.display());
+            println!("  cut seq:         {}", report.cut_seq);
+            println!("  sealed segments: {}", report.sealed_segments);
+            println!("  active prefix:   {} bytes", report.active_prefix_bytes);
+            println!("  bytes copied:    {}", report.bytes_copied);
+            println!("  manifest:        {}", report.manifest_path.display());
+            println!("  signed:          {}", report.signed);
+        }
         #[cfg(feature = "server")]
         "start" => {
             let is_repair = args.contains(&"--repair".to_string());
@@ -781,7 +891,6 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             let _pid_cleanup = PidCleanup;
 
             // Initialize StorageEngine with threshold from config
-            let max_segment_size = config.storage.max_segment_size_mb * 1024 * 1024;
             let recovery_mode = if is_strict {
                 storage::RecoveryMode::Strict
             } else {
@@ -789,70 +898,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             };
             // Pass the configured limits into construction so *recovery* honours
             // them; otherwise a DB with >32 streams or a >16 MB index fails to open.
-            #[cfg_attr(not(feature = "crypto"), allow(unused_mut))]
-            let mut options = storage::StorageOptions::new(data_directory)
-                .segment_size(max_segment_size as u64)
-                .recovery_mode(recovery_mode)
-                .max_streams_per_namespace(config.limits.effective_max_streams_per_namespace())
-                .max_key_bytes(config.limits.max_key_bytes)
-                .max_namespace_component_bytes(config.limits.max_namespace_component_bytes)
-                .namespace_index_ram_mb(config.limits.max_namespace_index_ram_mb)
-                .max_index_ram_bytes(config.limits.max_index_ram_mb as u64 * 1024 * 1024)
-                .max_fds(config.limits.max_open_file_descriptors)
-                .max_connections(config.server.max_connections)
-                .broadcast_capacity(config.server.broadcast_capacity)
-                .commit_drain_window_us(5_000)
-                .commit_max_batch_size(2_048)
-                .format_version(config.storage.format_version)
-                .scan_threads(config.limits.scan_threads);
-
-            let encryption_mode =
-                liven::cipher::EncryptionMode::parse(&config.security.encryption.mode)
-                    .unwrap_or(liven::cipher::EncryptionMode::Off);
-            if encryption_mode.encrypts_writes() {
-                #[cfg(feature = "crypto")]
-                {
-                    let cipher = open_configured_cipher(&config, data_directory)?;
-                    options = options
-                        .encryption_mode(encryption_mode)
-                        .encrypt_metadata(config.security.encryption.encrypt_metadata)
-                        .cipher(cipher);
-                }
-                #[cfg(not(feature = "crypto"))]
-                {
-                    return Err(
-                        "security.encryption.mode requires a build with the 'crypto' feature"
-                            .into(),
-                    );
-                }
-            }
-
-            let mut integrity_options = config
-                .integrity_options()
-                .map_err(|e| format!("integrity: {e}"))?;
-            if config.integrity.enabled {
-                let Some(anchor) = config.integrity.external_anchor_path.as_ref() else {
-                    return Err(
-                        "server mode requires an external integrity anchor. Add this to liven.toml:\n\n[integrity]\nexternal_anchor_path = \"/var/lib/liven/latest.anchor\"\n\nThe path must be outside the data directory."
-                            .into(),
-                    );
-                };
-                let data = Path::new(data_directory)
-                    .canonicalize()
-                    .unwrap_or_else(|_| PathBuf::from(data_directory));
-                let anchor = Path::new(anchor)
-                    .canonicalize()
-                    .unwrap_or_else(|_| PathBuf::from(anchor));
-                if anchor.starts_with(&data) {
-                    return Err(
-                        "integrity.external_anchor_path must be outside the data directory".into(),
-                    );
-                }
-                integrity_options.require_external_anchor = true;
-            }
-            options = options.integrity(integrity_options);
-
-            let mut engine = options.open()?;
+            let mut engine = build_storage_options(&config, recovery_mode, true)?.open()?;
 
             // max_scan_results is a query-time limit, not a recovery limit.
             engine.set_max_scan_results(config.limits.max_scan_results);

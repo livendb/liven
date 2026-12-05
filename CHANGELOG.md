@@ -198,6 +198,38 @@ defer the migration.
   v3, partial-footer truncation, sealed-v3-missing-footer, and the footer/seal
   crash states).
 
+### Phase 2 — hot backup (increment 4)
+
+- **`StorageEngine::backup_to` / `Liven::backup_to` / `liven backup --to <dir>`.**
+  Takes a brief barrier to fix a cut (`cut_seq`, active-segment prefix length,
+  sealed segment set, key-registry and integrity-log prefixes, newest snapshot
+  at or below the cut), then copies while ordinary writes continue.
+- **Target layout:** `segments/<id>-<content-hash>.liven` (sealed) and
+  `segments/<id>-prefix-<hash>.liven` (active prefix), `snapshots/<watermark>.snap`,
+  `keys/` (wrapped DEKs and `manifest.log` only — never the master key, KEK or
+  Vault token), `integrity.log`, `anchors/` (only anchors at or below the cut),
+  `shred.log`, and a signed `backups/<backup_id>.manifest`.
+- **Manifest:** versioned (`LIVBAK1`), records every copied file's length and
+  BLAKE3 hash, the cut sequence number, key-registry hashes, integrity head and
+  snapshot watermark. Signed with the integrity signer when one is configured
+  (Ed25519); unsigned at corruption level. Every copied file is re-hashed and
+  the target directory is fsynced before success is reported.
+- **`liven::backup::verify_backup`** re-verifies a manifest (self-contained for
+  Ed25519), every file hash/length, and rejects tampering. Vault-signed
+  manifests cannot be verified offline (explicit error).
+- **Lock ordering** is `backup_lock → maintenance_lock` everywhere: a backup
+  holds the read side for the whole copy, compaction and retention hold the
+  write side for their critical section before unlinking. This is tested for
+  deadlocks and for crash consistency.
+- **`shred.log`** is created empty at open (even before increment 5 defines its
+  semantics) and is copied into every backup, so every backup carries one.
+- A `Backup` event is appended to `integrity.log` after a successful backup.
+- Tests: `tests/backup_tests.rs` (openable/restorable copy, concurrent writes,
+  backup vs compaction deadlock, Ed25519 signing + tamper detection, and crash
+  points `backup_after_enumerate`, `backup_mid_copy`,
+  `backup_after_manifest_sign`, `backup_after_target_fsync`). Bench:
+  `write_path_bench --with-backup` reports max latency.
+
 ### Changed
 
 - **Compaction copies frames verbatim** (header + payload) instead of decoding

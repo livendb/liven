@@ -589,6 +589,18 @@ pub struct Integrity {
     manifest_existed: bool,
 }
 
+/// A consistent prefix of the integrity manifest, captured under the manifest
+/// lock. Used to copy an exact prefix into a backup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntegrityCut {
+    /// Last manifest event sequence number included in the prefix.
+    pub seq: u64,
+    /// Byte length of `integrity.log` covered by `seq`.
+    pub log_len: u64,
+    /// Hash-chain head after event `seq`.
+    pub head: [u8; 32],
+}
+
 impl Integrity {
     /// Open or create the manifest. This validates the hash chain and all
     /// anchors, including the external anchor when configured.
@@ -697,6 +709,51 @@ impl Integrity {
     pub fn head(&self) -> (u64, [u8; 32]) {
         let guard = self.state.lock().unwrap();
         (guard.events.last().map_or(0, |entry| entry.seq), guard.head)
+    }
+
+    /// A consistent prefix of the manifest for a backup: the last event sequence
+    /// number, the exact byte length of `integrity.log`, and the chain head. The
+    /// length is captured under the same lock that serializes appends, so the
+    /// bytes `[0, log_len)` are exactly the events up to (and including) `seq`.
+    pub fn cut(&self) -> IntegrityCut {
+        let guard = self.state.lock().unwrap();
+        IntegrityCut {
+            seq: guard.events.last().map_or(0, |entry| entry.seq),
+            log_len: guard.file.metadata().map(|m| m.len()).unwrap_or(0),
+            head: guard.head,
+        }
+    }
+
+    /// Sign arbitrary bytes with the configured integrity signer, if any.
+    /// Returns `(suite, signer_id, signature)`; `None` at corruption level or
+    /// when integrity is disabled.
+    pub fn sign_message(
+        &self,
+        message: &[u8],
+    ) -> crate::error::Result<Option<(u8, String, Vec<u8>)>> {
+        match &self.signer {
+            Some(signer) => Ok(Some((
+                signer.suite(),
+                signer.signer_id(),
+                signer.sign(message)?,
+            ))),
+            None => Ok(None),
+        }
+    }
+
+    /// Record a hot backup in the manifest (increment 4). `manifest_hash` is the
+    /// BLAKE3 hash of the signed backup manifest file.
+    pub fn append_backup(
+        &self,
+        backup_id: &str,
+        cut_seq: u64,
+        manifest_hash: [u8; 32],
+    ) -> crate::error::Result<()> {
+        self.append_event(IntegrityEvent::Backup {
+            backup_id: backup_id.to_string(),
+            cut_seq,
+            manifest_hash: hex(&manifest_hash),
+        })
     }
 
     pub fn level(&self) -> IntegrityLevel {

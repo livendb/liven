@@ -664,6 +664,21 @@ impl Liven {
         self.engine.compact()
     }
 
+    /// Write a consistent hot backup into `target` while writes continue.
+    ///
+    /// The backup takes a brief write barrier, then copies sealed segments, the
+    /// current active-segment prefix, the wrapped key registry, the integrity
+    /// manifest prefix, the newest snapshot at or below the cut and the shred
+    /// journal. Every copied file is re-hashed and the manifest is signed before
+    /// success is reported. See [`crate::backup`].
+    pub fn backup_to(
+        &self,
+        target: impl AsRef<Path>,
+        options: crate::backup::BackupOptions,
+    ) -> crate::error::Result<crate::backup::BackupReport> {
+        self.engine.backup_to(target, options)
+    }
+
     /// Sets or clears a per-stream retention max-age (milliseconds).
     pub fn set_stream_retention(&self, stream_name: &str, max_age_ms: Option<u64>) {
         self.engine.set_stream_retention(stream_name, max_age_ms);

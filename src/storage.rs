@@ -182,6 +182,11 @@ pub const SEGMENT_VERSION_V3: u16 = 3;
 /// Header flag: this segment will carry a footer when it seals.
 pub const SEGMENT_FLAG_FOOTER_PLANNED: u32 = 0x0000_0001;
 
+/// Append-only shred journal in the data directory. It is created on open (empty
+/// until the first shred) and copied into every backup from increment 4 onward.
+/// Journal semantics land in increment 5.
+pub const SHRED_LOG: &str = "shred.log";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SegmentFormat {
     /// Headerless 0.1.x file; frames start at offset 0.
@@ -444,6 +449,12 @@ pub struct StorageEngine {
     /// Serializes compaction and retention, which both rewrite/delete inactive
     /// segments and move index pointers.
     maintenance_lock: Arc<Mutex<()>>,
+    /// Hot-backup reader/writer lock. A backup holds the read side for the whole
+    /// copy; compaction and retention hold the write side for their whole
+    /// critical section, **before** `maintenance_lock`. This ordering (backup →
+    /// maintenance) is what prevents a deadlock: a backup never waits on
+    /// `maintenance_lock` while a compactor waits on `backup_lock`.
+    backup_lock: Arc<RwLock<()>>,
     retention: Arc<Mutex<RetentionPolicy>>,
     pub max_connections: usize,
     pub broadcast_capacity: usize,
@@ -1092,6 +1103,7 @@ impl StorageEngine {
         }
         let path = data_dir.as_ref().to_path_buf();
         ensure_data_dir(&path)?;
+        ensure_shred_log(&path)?;
         let integrity_open = Integrity::open(&path, &integrity_options)?;
         let integrity = integrity_open.manager;
         let integrity_status = Arc::new(RwLock::new(integrity_open.status));
@@ -1122,6 +1134,7 @@ impl StorageEngine {
         let streams_set = Arc::new(Mutex::new(HashSet::new()));
         let pending_inserts = Arc::new(Mutex::new(HashSet::new()));
         let maintenance_lock = Arc::new(Mutex::new(()));
+        let backup_lock = Arc::new(RwLock::new(()));
         let retention = Arc::new(Mutex::new(RetentionPolicy::default()));
         let compaction_counter = Arc::new(AtomicU64::new(u64::MAX / 2));
         let write_lock = Arc::new(Mutex::new(()));
@@ -1166,6 +1179,7 @@ impl StorageEngine {
             streams_set: streams_set.clone(),
             pending_inserts: pending_inserts.clone(),
             maintenance_lock: maintenance_lock.clone(),
+            backup_lock: backup_lock.clone(),
             retention: retention.clone(),
             max_connections,
             broadcast_capacity,
@@ -1535,6 +1549,7 @@ impl StorageEngine {
     ) -> crate::error::Result<RecoveryReport> {
         let path = data_dir.as_ref().to_path_buf();
         ensure_data_dir(&path)?;
+        ensure_shred_log(&path)?;
         let integrity_open = Integrity::open(&path, &options.integrity)?;
         let integrity = integrity_open.manager;
         let integrity_status = Arc::new(RwLock::new(integrity_open.status));
@@ -1584,6 +1599,7 @@ impl StorageEngine {
             streams_set: streams_set.clone(),
             pending_inserts: Arc::new(Mutex::new(HashSet::new())),
             maintenance_lock: Arc::new(Mutex::new(())),
+            backup_lock: Arc::new(RwLock::new(())),
             retention: Arc::new(Mutex::new(RetentionPolicy::default())),
             max_connections: 1,
             broadcast_capacity: 4096,
@@ -5062,6 +5078,10 @@ impl StorageEngine {
                     .to_string(),
             ));
         }
+        // Lock order is backup → maintenance everywhere. Compaction holds the
+        // backup write lock so no backup can enumerate a segment set that this
+        // pass is about to unlink.
+        let _backup = self.backup_lock.write().unwrap();
         let _maintenance = self.maintenance_lock.lock().unwrap();
         info!("Starting log compaction...");
         let active_id = self.active_segment_id.load(Ordering::SeqCst);
@@ -5420,6 +5440,7 @@ impl StorageEngine {
             compacted_segment_id, offset
         );
         drop(_maintenance);
+        drop(_backup);
         if let Err(e) = self.write_snapshot() {
             warn!("post-compaction snapshot failed: {e}");
         }
@@ -5495,7 +5516,7 @@ fn test_should_fail_sync() -> bool {
 }
 
 #[inline]
-fn test_crash_point(point: &str) {
+pub(crate) fn test_crash_point(point: &str) {
     #[cfg(feature = "test-hooks")]
     {
         if let Ok(value) = std::env::var("LIVEN_TEST_CRASH_POINT")
@@ -5612,9 +5633,27 @@ fn ensure_data_dir(path: &Path) -> crate::error::Result<()> {
     Ok(())
 }
 
+/// Create the empty `shred.log` journal if it does not exist yet. It is copied
+/// into every backup so a restore can always reason about shred state.
+fn ensure_shred_log(data_dir: &Path) -> crate::error::Result<()> {
+    let path = data_dir.join(SHRED_LOG);
+    if path.exists() {
+        return Ok(());
+    }
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .map_err(LivenError::Io)?;
+    file.sync_all().map_err(LivenError::Io)?;
+    pl_create(&path);
+    sync_data_dir(data_dir).map_err(LivenError::Io)?;
+    Ok(())
+}
+
 /// Flushes a directory entry so freshly created or removed segment files are
 /// durable. No-op on platforms where directories cannot be opened as files.
-fn sync_data_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_data_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(feature = "test-hooks")]
     if std::env::var_os("LIVEN_TEST_SKIP_DIR_SYNC").is_some() {
         return Ok(());
@@ -7841,6 +7880,8 @@ impl StorageEngine {
                     .to_string(),
             ));
         }
+        // Lock order is backup → maintenance everywhere (see `compact`).
+        let _backup = self.backup_lock.write().unwrap();
         let _maintenance = self.maintenance_lock.lock().unwrap();
         let policy = self.retention.lock().unwrap().clone();
         if policy.default_max_age_ms == 0 && policy.streams.is_empty() {
@@ -7935,6 +7976,7 @@ impl StorageEngine {
             );
         }
         drop(_maintenance);
+        drop(_backup);
         if let Err(e) = self.write_snapshot() {
             warn!("post-retention snapshot failed: {e}");
         }
@@ -8094,6 +8136,144 @@ impl NamespaceHandle<'_> {
     pub fn contains_key(&self, stream_name: &str, key: &str) -> bool {
         self.engine
             .contains_key_ns(&self.namespace, stream_name, key)
+    }
+}
+
+impl StorageEngine {
+    /// Take the backup read lock. The caller must hold it for the whole copy so
+    /// compaction/retention cannot unlink an enumerated segment.
+    pub(crate) fn backup_read_lock(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.backup_lock.read().unwrap()
+    }
+
+    pub(crate) fn data_dir_ref(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub(crate) fn integrity_ref(&self) -> Option<&Arc<Integrity>> {
+        self.integrity.as_ref()
+    }
+
+    /// Write a consistent hot backup of this engine into `target`. Ordinary
+    /// writes continue; the copy holds the backup read lock for its duration.
+    pub fn backup_to(
+        &self,
+        target: impl AsRef<Path>,
+        options: crate::backup::BackupOptions,
+    ) -> crate::error::Result<crate::backup::BackupReport> {
+        crate::backup::backup_engine(self, target.as_ref(), &options)
+    }
+
+    /// Capture a consistent cut under the brief write barrier. The caller holds
+    /// the backup read lock; this acquires `maintenance_lock` then `active_file`
+    /// so no rollover, compaction pointer swap or manifest append can interleave.
+    pub(crate) fn backup_barrier(&self) -> crate::error::Result<crate::backup::BackupCut> {
+        let _maintenance = self.maintenance_lock.lock().unwrap();
+        let _active = self.active_file.lock().unwrap();
+        let active_segment_id = self.active_segment_id.load(Ordering::SeqCst);
+        let cut_seq = self
+            .current_sequence_id
+            .load(Ordering::SeqCst)
+            .saturating_sub(1);
+        let active_offset = *self.active_size.lock().unwrap();
+
+        let mut sealed = Vec::new();
+        for entry in fs::read_dir(&self.data_dir).map_err(LivenError::Io)? {
+            let entry = entry.map_err(LivenError::Io)?;
+            let path = entry.path();
+            if path.is_file()
+                && path.extension().and_then(|s| s.to_str()) == Some("liven")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && let Ok(segment_id) = stem.parse::<u64>()
+                && segment_id != active_segment_id
+            {
+                let len = entry.metadata().map_err(LivenError::Io)?.len();
+                sealed.push((segment_id, len));
+            }
+        }
+        sealed.sort_by_key(|(id, _)| *id);
+
+        let mut key_files = Vec::new();
+        if let Ok(entries) = fs::read_dir(self.data_dir.join("keys")) {
+            for entry in entries.filter_map(|e| e.ok()) {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !path.is_file() || name.starts_with('.') || name.ends_with(".tmp") {
+                    continue;
+                }
+                let len = entry.metadata().map_err(LivenError::Io)?.len();
+                key_files.push((name.to_string(), len));
+            }
+        }
+        key_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let integrity = self.integrity.as_ref().map(|i| i.cut());
+        let mut anchors = Vec::new();
+        if let Some(cut) = &integrity {
+            let anchors_dir = self.data_dir.join(crate::integrity::ANCHORS_DIR);
+            if let Ok(entries) = fs::read_dir(&anchors_dir) {
+                for entry in entries.filter_map(|e| e.ok()) {
+                    let path = entry.path();
+                    if path.extension().and_then(|s| s.to_str()) != Some("anchor") {
+                        continue;
+                    }
+                    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    let Ok(seq) = stem.parse::<u64>() else {
+                        continue;
+                    };
+                    if seq > cut.seq {
+                        continue;
+                    }
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        let len = entry.metadata().map_err(LivenError::Io)?.len();
+                        anchors.push((name.to_string(), len));
+                    }
+                }
+            }
+            anchors.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+
+        let snapshot = self.newest_snapshot_at_or_before(cut_seq);
+        Ok(crate::backup::BackupCut {
+            cut_seq,
+            active_segment_id,
+            active_offset,
+            sealed,
+            key_files,
+            integrity,
+            snapshot,
+            anchors,
+            format_version: self.format_version,
+        })
+    }
+
+    fn newest_snapshot_at_or_before(&self, cut_seq: u64) -> Option<(u64, PathBuf)> {
+        let dir = self.snapshots_dir();
+        let entries = fs::read_dir(&dir).ok()?;
+        let mut best: Option<(u64, PathBuf)> = None;
+        for entry in entries.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("snap") {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(header) = snapshot::SnapshotHeader::decode(&bytes) else {
+                continue;
+            };
+            if header.watermark > cut_seq {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(w, _)| header.watermark > *w) {
+                best = Some((header.watermark, path));
+            }
+        }
+        best
     }
 }
 

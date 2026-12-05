@@ -14,6 +14,7 @@ use hdrhistogram::Histogram;
 use liven::executor::execute_query;
 use liven::storage::{RecoveryMode, StorageEngine, StorageOptions};
 use liven::types::{DataValue, Query};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,7 @@ struct Args {
     max_index_ram_mb: usize,
     encrypted: bool,
     sync: String,
+    with_backup: bool,
 }
 
 impl Default for Args {
@@ -56,6 +58,7 @@ impl Default for Args {
             max_index_ram_mb: 1024,
             encrypted: false,
             sync: "always".to_string(),
+            with_backup: false,
         }
     }
 }
@@ -133,13 +136,14 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|e: std::num::ParseIntError| e.to_string())?
             }
             "--encrypted" => args.encrypted = true,
+            "--with-backup" => args.with_backup = true,
             "--sync" => {
                 args.sync = iter.next().ok_or("--sync needs a value")?;
             }
             "--bench" => {}
             "--help" | "-h" => {
                 println!(
-                    "write_path_bench --writers 1,8,32,128 --ops 200 --modes embedded,executor-hold,executor-narrow,tcp [--encrypted] [--sync always|off]"
+                    "write_path_bench --writers 1,8,32,128 --ops 200 --modes embedded,executor-hold,executor-narrow,tcp [--encrypted] [--with-backup] [--sync always|off]"
                 );
                 std::process::exit(0);
             }
@@ -226,6 +230,26 @@ fn run_embedded(
     args: &Args,
     writers: usize,
 ) -> (Histogram<u64>, Duration) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let backup_thread = if args.with_backup {
+        let engine = engine.clone();
+        let stop = stop.clone();
+        let dir = tempfile::tempdir().expect("backup tempdir");
+        Some(std::thread::spawn(move || {
+            let _keep = dir;
+            while !stop.load(Ordering::Relaxed) {
+                let target = _keep.path().join("bk");
+                if let Err(e) = engine.backup_to(&target, liven::backup::BackupOptions::default()) {
+                    eprintln!("backup failed during bench: {e}");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }))
+    } else {
+        None
+    };
+
     let barrier = Arc::new(Barrier::new(writers + 1));
     let mut handles = Vec::with_capacity(writers);
     for writer in 0..writers {
@@ -256,7 +280,12 @@ fn run_embedded(
         }));
     }
     barrier.wait();
-    merge_histograms(handles)
+    let result = merge_histograms(handles);
+    stop.store(true, Ordering::Relaxed);
+    if let Some(thread) = backup_thread {
+        let _ = thread.join();
+    }
+    result
 }
 
 fn run_executor_hold(
@@ -536,6 +565,12 @@ fn main() {
                 Mode::Tcp => "tcp",
             };
             print_row(label, writers, &hist, wall, metrics, args.ops);
+            if args.with_backup && *mode == Mode::Embedded {
+                println!(
+                    "  with-backup max latency: {:.2} µs",
+                    hist.max() as f64 / 1000.0
+                );
+            }
             if *mode == Mode::Tcp {
                 // The server thread owns the engine; keep the data dir alive.
                 std::mem::forget(dir);
