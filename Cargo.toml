@@ -93,7 +93,7 @@ tracing = "0.1.40"
 tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
 rand = "0.8.5"
 config = { version = "0.14.0", features = ["toml"] }
-blake3 = "1.5"
+blake3 = { version = "1.5", features = ["pure"] }
 base64 = "0.22.0"
 rayon = "1.10"
 
@@ -156,6 +156,10 @@ harness = false
 
 [[bench]]
 name = "crypto_bench"
+harness = false
+
+[[bench]]
+name = "integrity_bench"
 harness = false
 
 [package.metadata.deb]

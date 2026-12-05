@@ -48,9 +48,14 @@ are unlinked.
 
 ## Recovery and bootstrap
 
-- A valid manifest/anchors is verified before the engine serves writes. Sealed
-  segment lengths and content hashes are verified on open by default
-  (`integrity.verify_on_open`). A mismatch fails closed.
+- A valid manifest/anchors is verified before the engine serves writes. The
+  default `verify_on_open = "cheap"` checks segment existence and recorded
+  length. `"full"` hashes every sealed segment synchronously; `"off"` skips
+  segment checks. A concrete mismatch fails closed.
+- Unless `verify_on_open = "full"`, a background scrub verifies every sealed
+  segment's content hash (`integrity.scrub = true`). A mismatch logs an alert,
+  sets status `degraded`, and makes reads/writes/compaction/retention touching
+  that segment fail closed.
 - Existing directories created before Phase 2 have no manifest. Liven opens
   immediately with status `bootstrapping` and hashes inactive segments in a
   background thread, then writes an anchor. Set `integrity.bootstrap = false`
@@ -59,9 +64,10 @@ are unlinked.
 - At `level = tamper`, only the **first** bootstrap may adopt pre-existing
   segments. Once a signed manifest exists, a segment that is not covered by it
   fails closed: an attacker cannot add a segment and have it signed on open.
-- Offline `--repair` re-hashes every segment after truncation/salvage and
-  appends fresh `segment_sealed` records (`reason: "repair"`), so the manifest
-  describes the repaired state.
+- Offline `--repair` re-hashes every segment after truncation/salvage. A
+  changed segment gets a `repair_rebaseline` record containing both the old and
+  new length/hash; a new segment gets `segment_sealed`. At `level = tamper` the
+  repair path requires the signing key, otherwise it refuses.
 
 ## Configuration
 
@@ -75,9 +81,13 @@ external_anchor_path = "/var/lib/liven/latest.anchor"
 # signing_key_env = "LIVEN_INTEGRITY_KEY"
 # vault_signing_key = "liven-integrity"   # uses security.encryption.vault
 bootstrap = true
-verify_on_open = true
+verify_on_open = "cheap"  # cheap | full | off
+scrub = true
 warn_only_read_only = true
 ```
+
+An anchor (and the external anchor) is written at every segment seal and on a
+clean shutdown, in addition to `anchor_interval`.
 
 `liven keys integrity-init [--path <file>] [--pub <file>]` creates a local
 Ed25519 signing key (0600) and its public-key sidecar. The key must be outside

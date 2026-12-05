@@ -8,6 +8,20 @@ All notable changes to LivenDB are recorded here. The format follows
 Foundations release for the memory-layer work (phase 0). Existing 0.1.x data
 directories keep opening; new segments use the versioned v2 format.
 
+### Upgrade note — server-mode integrity anchor
+
+Server mode now requires an external integrity anchor. Add this to `liven.toml`
+before upgrading a server deployment:
+
+```toml
+[integrity]
+external_anchor_path = "/var/lib/liven/latest.anchor"
+```
+
+The path must be outside `storage.data_directory`. Existing directories are
+bootstrapped in the background on first open; set `integrity.enabled = false` to
+defer the migration.
+
 ### Breaking changes (library / server API)
 
 - **`LivenError::KeyTooLong` gained a `max` field** so the message reports the
@@ -59,18 +73,27 @@ directories keep opening; new segments use the versioned v2 format.
   `integrity.external_anchor_path`; the external anchor detects rollback.
 - **Incremental hashing:** the active segment's BLAKE3 state is updated during
   appends and finalized at seal; seals never re-read or decrypt a segment.
-  Compaction records the output hash before unlinking inputs.
+  Compaction records the output hash before unlinking inputs. An anchor (and the
+  external anchor) is written at every seal and on clean shutdown, in addition
+  to `anchor_interval`.
+- **Cheap open by default, background scrub.** `verify_on_open = "cheap"`
+  checks the chain/anchors plus segment existence and recorded length. A
+  background scrub verifies every sealed content hash; a mismatch switches the
+  affected segments to fail-closed. `verify_on_open = "full"` hashes
+  synchronously; `"off"` skips segment checks.
 - **Existing directories bootstrap in the background.** Open returns
   immediately with status `bootstrapping`; inactive segments are hashed and
   recorded. `integrity.enabled = false` opts out; read-only directories are
   warn-only (`warn_only_read_only`).
-- **Repair rebaselines:** `--repair` re-hashes truncated/salvaged segments and
-  appends fresh `segment_sealed` records so the manifest matches the repaired
-  state. `StorageEngine::repair_with_cipher_and_integrity` passes the configured
-  signing/anchor options; the old entry point remains for corruption-level
-  manifests.
+- **Repair rebaselines:** `--repair` re-hashes truncated/salvaged segments. A
+  changed segment gets a `repair_rebaseline` event with the old and new
+  length/hash. At `level = tamper` repair requires the signing key and refuses
+  otherwise. `StorageEngine::repair_with_cipher_and_integrity` passes the
+  configured signing/anchor options; the old entry point remains for
+  corruption-level manifests.
 - **New API/config:** `integrity::{IntegrityLevel, IntegrityOptions,
-  IntegrityStatus, VaultSigningConfig, SegmentHashState}`;
+  IntegrityStatus, VerifyOnOpen, VaultSigningConfig, SegmentHashState}`;
+  `IntegrityEvent::RepairRebaseline`;
   `StorageOptions::integrity()`, `StorageEngine::{integrity_status,
   integrity_head}`; `LivenConfig::integrity`; server `[integrity]` config;
   `liven keys integrity-init`. New `LivenError::Integrity` (wire code

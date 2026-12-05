@@ -469,6 +469,11 @@ pub struct StorageEngine {
     active_hash: Arc<Mutex<SegmentHashState>>,
     /// Background bootstrap thread for pre-existing directories.
     bootstrap_handle: Option<std::thread::JoinHandle<()>>,
+    /// Segments whose background-scrub content hash did not match. Reads and
+    /// writes that touch these segments fail closed.
+    bad_segments: Arc<RwLock<HashSet<u64>>>,
+    /// Background content-hash scrub thread.
+    scrub_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 use std::cell::RefCell;
@@ -1116,6 +1121,8 @@ impl StorageEngine {
             integrity_status,
             active_hash: Arc::new(Mutex::new(SegmentHashState::empty(format_version))),
             bootstrap_handle: None,
+            bad_segments: Arc::new(RwLock::new(HashSet::new())),
+            scrub_handle: None,
         };
 
         engine.recover()?;
@@ -1294,6 +1301,22 @@ impl StorageEngine {
             .is_ok_and(|k| self.skipmap.contains_key(&k))
     }
 
+    fn ensure_key_segment_healthy(&self, index_key: &IndexKey) -> crate::error::Result<()> {
+        if let Some(pointer) = self.skipmap.get(index_key).map(|e| *e.value())
+            && self
+                .bad_segments
+                .read()
+                .unwrap()
+                .contains(&pointer.segment_id)
+        {
+            return Err(LivenError::Integrity(format!(
+                "segment {} failed the background integrity scrub; refusing to read or write through it",
+                pointer.segment_id
+            )));
+        }
+        Ok(())
+    }
+
     /// Number of live keys across all streams.
     pub fn live_key_count(&self) -> usize {
         self.skipmap.len()
@@ -1372,7 +1395,7 @@ impl StorageEngine {
             IntegrityOptions {
                 enabled: true,
                 bootstrap: false,
-                verify_on_open: false,
+                verify_on_open: crate::integrity::VerifyOnOpen::Cheap,
                 ..IntegrityOptions::default()
             }
         } else {
@@ -1485,6 +1508,8 @@ impl StorageEngine {
             integrity_status,
             active_hash: Arc::new(Mutex::new(SegmentHashState::empty(2))),
             bootstrap_handle: None,
+            bad_segments: Arc::new(RwLock::new(HashSet::new())),
+            scrub_handle: None,
         };
 
         engine.recover()?;
@@ -2022,6 +2047,20 @@ impl StorageEngine {
                 }
             }
         }
+        if let Some(integrity) = self.integrity.clone()
+            && self.recovery_mode != RecoveryMode::Repair
+            && integrity.scrub_enabled()
+            && !matches!(
+                integrity.verify_on_open(),
+                crate::integrity::VerifyOnOpen::Full | crate::integrity::VerifyOnOpen::Off
+            )
+        {
+            self.scrub_handle = Some(integrity.spawn_scrub(
+                self.data_dir.clone(),
+                active_id,
+                self.bad_segments.clone(),
+            ));
+        }
 
         // Log recovery summary if any issues were found
         if report.had_issues {
@@ -2120,15 +2159,28 @@ impl StorageEngine {
                 segments.push((id, path));
             }
         }
+        if integrity.level() == crate::integrity::IntegrityLevel::TamperEvidence
+            && !integrity.has_signer()
+        {
+            return Err(LivenError::Integrity(
+                "repair rebaselining at tamper level requires the integrity signing key"
+                    .to_string(),
+            ));
+        }
         segments.sort_by_key(|(id, _)| *id);
         for (id, path) in segments {
             let sealed = hash_segment_file(&path, id)?;
-            let unchanged = integrity
-                .latest_sealed(id)
-                .is_some_and(|(len, hash)| len == sealed.file_len && hash == sealed.content_hash);
-            if !unchanged {
-                info!("integrity: rebaselining repaired segment {id}");
-                integrity.append_segment_sealed(&sealed, "repair")?;
+            match integrity.latest_sealed(id) {
+                Some((old_len, old_hash))
+                    if old_len == sealed.file_len && old_hash == sealed.content_hash => {}
+                Some((old_len, old_hash)) => {
+                    info!("integrity: rebaselining repaired segment {id}");
+                    integrity.append_repair_rebaseline(id, old_len, old_hash, &sealed, "repair")?;
+                }
+                None => {
+                    info!("integrity: recording repaired segment {id}");
+                    integrity.append_segment_sealed(&sealed, "repair")?;
+                }
             }
         }
         integrity.anchor_now()?;
@@ -2766,6 +2818,7 @@ impl StorageEngine {
     {
         self.ensure_writable()?;
         let index_key = self.index_key_ns(namespace, stream_name, key)?;
+        self.ensure_key_segment_healthy(&index_key)?;
         self.register_stream(namespace, stream_name)?;
         let ns_ram = self.namespace_counter(namespace);
 
@@ -2860,6 +2913,7 @@ impl StorageEngine {
     ) -> crate::error::Result<Record> {
         self.ensure_writable()?;
         let index_key = self.index_key_ns(namespace, stream_name, key)?;
+        self.ensure_key_segment_healthy(&index_key)?;
         self.register_stream(namespace, stream_name)?;
         let ns_ram = self.namespace_counter(namespace);
 
@@ -3249,6 +3303,17 @@ impl StorageEngine {
         file: &File,
         pointer: LogPointer,
     ) -> crate::error::Result<Record> {
+        if self
+            .bad_segments
+            .read()
+            .unwrap()
+            .contains(&pointer.segment_id)
+        {
+            return Err(LivenError::Integrity(format!(
+                "segment {} failed the background integrity scrub; refusing to read it",
+                pointer.segment_id
+            )));
+        }
         let offset = pointer.file_offset;
 
         const HEADER_LEN: usize = 26;
@@ -3545,6 +3610,15 @@ impl StorageEngine {
             }
             entries.push((entry.key().clone(), *entry.value()));
         }
+        if let Some((_, pointer)) = entries
+            .iter()
+            .find(|(_, p)| self.bad_segments.read().unwrap().contains(&p.segment_id))
+        {
+            return Err(LivenError::Integrity(format!(
+                "segment {} failed the background integrity scrub; refusing to scan it",
+                pointer.segment_id
+            )));
+        }
 
         // Resolve each referenced segment's handle once; the per-record path
         // otherwise locks the handle cache for every read.
@@ -3824,6 +3898,12 @@ impl StorageEngine {
 
     /// Performs background compaction of historical files
     pub fn compact(&self) -> crate::error::Result<()> {
+        if !self.bad_segments.read().unwrap().is_empty() {
+            return Err(LivenError::Integrity(
+                "compaction refused: one or more segments failed the background integrity scrub"
+                    .to_string(),
+            ));
+        }
         let _maintenance = self.maintenance_lock.lock().unwrap();
         info!("Starting log compaction...");
         let active_id = self.active_segment_id.load(Ordering::SeqCst);
@@ -4901,6 +4981,9 @@ impl StorageEngine {
                             records.push(rec);
                         }
                     }
+                }
+                Err(LivenError::Integrity(message)) => {
+                    return Err(LivenError::Integrity(message));
                 }
                 Err(e) => {
                     warn!(
@@ -6368,6 +6451,12 @@ impl StorageEngine {
     /// stream's max-age. This is segment-level expiry: a segment containing any
     /// unexpired record (or a stream with retention disabled) is kept.
     pub fn enforce_retention(&self) -> crate::error::Result<RetentionReport> {
+        if !self.bad_segments.read().unwrap().is_empty() {
+            return Err(LivenError::Integrity(
+                "retention refused: one or more segments failed the background integrity scrub"
+                    .to_string(),
+            ));
+        }
         let _maintenance = self.maintenance_lock.lock().unwrap();
         let policy = self.retention.lock().unwrap().clone();
         if policy.default_max_age_ms == 0 && policy.streams.is_empty() {
@@ -6713,6 +6802,14 @@ impl Drop for StorageEngine {
         }
         if let Some(handle) = self.bootstrap_handle.take() {
             let _ = handle.join();
+        }
+        if let Some(handle) = self.scrub_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(integrity) = &self.integrity
+            && let Err(e) = integrity.anchor_now()
+        {
+            error!("final integrity anchor on shutdown failed: {e}");
         }
 
         // Clean up active file. A failure here cannot be returned from Drop,

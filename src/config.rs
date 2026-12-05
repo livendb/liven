@@ -293,9 +293,13 @@ pub struct IntegrityConfig {
     /// Bootstrap existing directories in the background. Default: true.
     #[serde(default = "default_integrity_bootstrap")]
     pub bootstrap: bool,
-    /// Verify sealed segment hashes on open. Default: true.
+    /// `cheap` (chain, anchors, segment existence/length), `full` (also verify
+    /// every sealed content hash synchronously), or `off`.
     #[serde(default = "default_integrity_verify_on_open")]
-    pub verify_on_open: bool,
+    pub verify_on_open: String,
+    /// Run a background content-hash scrub. Default: true.
+    #[serde(default = "default_integrity_scrub")]
+    pub scrub: bool,
     /// Warn and continue when the data directory is read-only. Default: true.
     #[serde(default = "default_integrity_warn_read_only")]
     pub warn_only_read_only: bool,
@@ -317,7 +321,11 @@ fn default_integrity_bootstrap() -> bool {
     true
 }
 
-fn default_integrity_verify_on_open() -> bool {
+fn default_integrity_verify_on_open() -> String {
+    "cheap".to_string()
+}
+
+fn default_integrity_scrub() -> bool {
     true
 }
 
@@ -337,7 +345,8 @@ impl Default for IntegrityConfig {
             signing_key_env: None,
             vault_signing_key: None,
             bootstrap: true,
-            verify_on_open: true,
+            verify_on_open: "cheap".to_string(),
+            scrub: true,
             warn_only_read_only: true,
         }
     }
@@ -364,6 +373,13 @@ impl IntegrityConfig {
         if self.anchor_interval == 0 {
             return Err("integrity.anchor_interval must be greater than zero".to_string());
         }
+        let verify_on_open = crate::integrity::VerifyOnOpen::parse(&self.verify_on_open)
+            .ok_or_else(|| {
+                format!(
+                    "integrity.verify_on_open = '{}': use cheap, full or off",
+                    self.verify_on_open
+                )
+            })?;
         if self.require_external_anchor && self.external_anchor_path.is_none() {
             return Err(
                 "integrity.require_external_anchor requires integrity.external_anchor_path"
@@ -380,7 +396,8 @@ impl IntegrityConfig {
             signing_key_env: self.signing_key_env.clone(),
             vault_signing: None,
             bootstrap: self.bootstrap,
-            verify_on_open: self.verify_on_open,
+            verify_on_open,
+            scrub: self.scrub,
             warn_only_read_only: self.warn_only_read_only,
         })
     }
@@ -500,7 +517,8 @@ impl AppConfig {
             .set_default("integrity.level", "corruption")?
             .set_default("integrity.anchor_interval", 1024)?
             .set_default("integrity.bootstrap", true)?
-            .set_default("integrity.verify_on_open", true)?
+            .set_default("integrity.verify_on_open", "cheap")?
+            .set_default("integrity.scrub", true)?
             .set_default("integrity.warn_only_read_only", true)?
             // Layer 2: Read and parse local configurations
             .add_source(

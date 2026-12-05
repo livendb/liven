@@ -39,6 +39,11 @@ enabled = true
 level = "corruption"
 anchor_interval = 1024
 external_anchor_path = "./liven.integrity.anchor"
+# cheap = manifest/anchors + segment existence/length (default); full = also
+# verify every sealed content hash synchronously; off = skip segment checks.
+# verify_on_open = "cheap"
+# Background content-hash scrub; a mismatch makes affected segments fail closed.
+scrub = true
 # signing_key_path = "/etc/liven/integrity.key"
 # signing_key_env = "LIVEN_INTEGRITY_KEY"
 # vault_signing_key = "liven-integrity"

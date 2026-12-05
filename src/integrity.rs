@@ -62,6 +62,37 @@ impl IntegrityLevel {
     }
 }
 
+/// When sealed segment content hashes are verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyOnOpen {
+    /// Verify the manifest chain, anchors, segment existence and recorded
+    /// length. Content hashes are checked by the background scrub.
+    Cheap,
+    /// Verify every sealed segment's content hash synchronously during open.
+    Full,
+    /// Do not inspect sealed segments during open.
+    Off,
+}
+
+impl VerifyOnOpen {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cheap" | "length" | "true" => Some(Self::Cheap),
+            "full" | "hash" => Some(Self::Full),
+            "off" | "none" | "false" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cheap => "cheap",
+            Self::Full => "full",
+            Self::Off => "off",
+        }
+    }
+}
+
 /// Runtime integrity state, exposed for status reporting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntegrityStatus {
@@ -107,7 +138,8 @@ pub struct IntegrityOptions {
     pub signing_key_env: Option<String>,
     pub vault_signing: Option<VaultSigningConfig>,
     pub bootstrap: bool,
-    pub verify_on_open: bool,
+    pub verify_on_open: VerifyOnOpen,
+    pub scrub: bool,
     pub warn_only_read_only: bool,
 }
 
@@ -123,7 +155,8 @@ impl Default for IntegrityOptions {
             signing_key_env: None,
             vault_signing: None,
             bootstrap: true,
-            verify_on_open: true,
+            verify_on_open: VerifyOnOpen::Cheap,
+            scrub: true,
             warn_only_read_only: true,
         }
     }
@@ -155,8 +188,13 @@ impl IntegrityOptions {
         self
     }
 
-    pub fn verify_on_open(mut self, verify: bool) -> Self {
+    pub fn verify_on_open(mut self, verify: VerifyOnOpen) -> Self {
         self.verify_on_open = verify;
+        self
+    }
+
+    pub fn scrub(mut self, scrub: bool) -> Self {
+        self.scrub = scrub;
         self
     }
 }
@@ -186,6 +224,16 @@ pub enum IntegrityEvent {
         last_seq: u64,
         frame_count: u64,
         format_version: u8,
+        reason: String,
+    },
+    /// Offline repair changed a segment. The event records both sides so an
+    /// operator can audit exactly what repair rewrote.
+    RepairRebaseline {
+        segment_id: u64,
+        old_file_len: u64,
+        old_content_hash: String,
+        new_file_len: u64,
+        new_content_hash: String,
         reason: String,
     },
     Compacted {
@@ -224,6 +272,7 @@ impl IntegrityEvent {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::SegmentSealed { .. } => "segment_sealed",
+            Self::RepairRebaseline { .. } => "repair_rebaseline",
             Self::Compacted { .. } => "compacted",
             Self::RetentionDeleted { .. } => "retention_deleted",
             Self::ShredPurged { .. } => "shred_purged",
@@ -638,6 +687,12 @@ impl Integrity {
                     file_len,
                     content_hash,
                     ..
+                }
+                | IntegrityEvent::RepairRebaseline {
+                    segment_id: id,
+                    new_file_len: file_len,
+                    new_content_hash: content_hash,
+                    ..
                 } if *id == segment_id => decode_hash(content_hash).ok().map(|h| (*file_len, h)),
                 _ => None,
             })
@@ -647,7 +702,9 @@ impl Integrity {
         self.state.lock().unwrap().events.iter().any(|entry| {
             matches!(
                 entry.event,
-                IntegrityEvent::SegmentSealed { segment_id: id, .. } if id == segment_id
+                IntegrityEvent::SegmentSealed { segment_id: id, .. }
+                    | IntegrityEvent::RepairRebaseline { segment_id: id, .. }
+                    if id == segment_id
             )
         })
     }
@@ -713,7 +770,28 @@ impl Integrity {
             frame_count: sealed.frame_count,
             format_version: sealed.format_version,
             reason: reason.to_string(),
-        })
+        })?;
+        // Every seal gets an anchor, independently of the event interval.
+        self.anchor_now()
+    }
+
+    pub fn append_repair_rebaseline(
+        &self,
+        segment_id: u64,
+        old_file_len: u64,
+        old_content_hash: [u8; 32],
+        new: &SealedSegment,
+        reason: &str,
+    ) -> crate::error::Result<()> {
+        self.append_event(IntegrityEvent::RepairRebaseline {
+            segment_id,
+            old_file_len,
+            old_content_hash: hex(&old_content_hash),
+            new_file_len: new.file_len,
+            new_content_hash: hex(&new.content_hash),
+            reason: reason.to_string(),
+        })?;
+        self.anchor_now()
     }
 
     pub fn append_compacted(
@@ -929,6 +1007,9 @@ impl Integrity {
         data_dir: &Path,
         active_id: u64,
     ) -> crate::error::Result<Vec<u64>> {
+        if self.options.verify_on_open == VerifyOnOpen::Off {
+            return Ok(Vec::new());
+        }
         let events = self.events();
         let mut sealed: std::collections::HashMap<u64, (u64, [u8; 32])> =
             std::collections::HashMap::new();
@@ -941,6 +1022,12 @@ impl Integrity {
                     segment_id,
                     file_len,
                     content_hash,
+                    ..
+                }
+                | IntegrityEvent::RepairRebaseline {
+                    segment_id,
+                    new_file_len: file_len,
+                    new_content_hash: content_hash,
                     ..
                 } => {
                     sealed.insert(*segment_id, (*file_len, decode_hash(content_hash)?));
@@ -979,21 +1066,22 @@ impl Integrity {
                 continue;
             }
             match sealed.get(id) {
-                Some((len, hash)) if self.options.verify_on_open => {
-                    let bytes = fs::read(path).map_err(LivenError::Io)?;
-                    if bytes.len() as u64 != *len {
+                Some((len, hash)) => {
+                    let actual_len = fs::metadata(path).map_err(LivenError::Io)?.len();
+                    if actual_len != *len {
                         return Err(LivenError::Integrity(format!(
-                            "segment {id} length changed: manifest has {len}, file has {}",
-                            bytes.len()
+                            "segment {id} length changed: manifest has {len}, file has {actual_len}"
                         )));
                     }
-                    if blake3::hash(&bytes).as_bytes() != hash {
-                        return Err(LivenError::Integrity(format!(
-                            "segment {id} content hash does not match the integrity manifest"
-                        )));
+                    if self.options.verify_on_open == VerifyOnOpen::Full {
+                        let bytes = fs::read(path).map_err(LivenError::Io)?;
+                        if blake3::hash(&bytes).as_bytes() != hash {
+                            return Err(LivenError::Integrity(format!(
+                                "segment {id} content hash does not match the integrity manifest"
+                            )));
+                        }
                     }
                 }
-                Some(_) => {}
                 None => missing.push(*id),
             }
         }
@@ -1022,11 +1110,136 @@ impl Integrity {
         self.options.bootstrap
     }
 
+    pub fn scrub_enabled(&self) -> bool {
+        self.options.scrub
+    }
+
+    pub fn verify_on_open(&self) -> VerifyOnOpen {
+        self.options.verify_on_open
+    }
+
+    pub fn has_signer(&self) -> bool {
+        self.signer.is_some()
+    }
+
     /// Signed manifests may adopt pre-existing segments only on their very
     /// first bootstrap. Once a signed manifest exists, an unknown segment is a
     /// fail-closed condition rather than something to bless and sign.
     pub fn allows_bootstrap(&self) -> bool {
         self.options.level == IntegrityLevel::Corruption || !self.manifest_existed
+    }
+
+    /// Verify every sealed segment's content hash without failing the open.
+    /// Mismatches are recorded in `bad_segments` and switch the status to
+    /// `degraded`; the engine refuses reads/writes that touch those segments.
+    pub fn scrub_segments(
+        &self,
+        data_dir: &Path,
+        active_id: u64,
+        bad_segments: &Arc<RwLock<std::collections::HashSet<u64>>>,
+    ) -> crate::error::Result<Vec<(u64, String)>> {
+        let events = self.events();
+        let mut sealed: std::collections::HashMap<u64, (u64, [u8; 32])> =
+            std::collections::HashMap::new();
+        let mut deleted: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        for entry in &events {
+            match &entry.event {
+                IntegrityEvent::SegmentSealed {
+                    segment_id,
+                    file_len,
+                    content_hash,
+                    ..
+                }
+                | IntegrityEvent::RepairRebaseline {
+                    segment_id,
+                    new_file_len: file_len,
+                    new_content_hash: content_hash,
+                    ..
+                } => {
+                    sealed.insert(*segment_id, (*file_len, decode_hash(content_hash)?));
+                }
+                IntegrityEvent::Compacted { inputs, .. } => {
+                    deleted.extend(inputs.iter().copied());
+                }
+                IntegrityEvent::RetentionDeleted { ids, .. } => {
+                    deleted.extend(ids.iter().copied());
+                }
+                _ => {}
+            }
+        }
+
+        let mut mismatches = Vec::new();
+        for entry in fs::read_dir(data_dir).map_err(LivenError::Io)? {
+            let entry = entry.map_err(LivenError::Io)?;
+            let path = entry.path();
+            if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("liven") {
+                continue;
+            }
+            let Some(id) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            if id == active_id || deleted.contains(&id) {
+                continue;
+            }
+            let Some((len, expected)) = sealed.get(&id) else {
+                continue;
+            };
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    mismatches.push((id, format!("read failed: {e}")));
+                    bad_segments.write().unwrap().insert(id);
+                    continue;
+                }
+            };
+            let actual = *blake3::hash(&bytes).as_bytes();
+            if bytes.len() as u64 != *len || actual != *expected {
+                mismatches.push((
+                    id,
+                    format!(
+                        "content mismatch: manifest len {len}, file len {}; expected {}, got {}",
+                        bytes.len(),
+                        hex(expected),
+                        hex(&actual)
+                    ),
+                ));
+                bad_segments.write().unwrap().insert(id);
+            }
+        }
+        if !mismatches.is_empty() {
+            let summary = format!(
+                "integrity scrub found {} mismatched segment(s)",
+                mismatches.len()
+            );
+            for (id, detail) in &mismatches {
+                tracing::error!("integrity scrub: segment {id}: {detail}");
+            }
+            self.update_status(IntegrityStatus::Degraded(summary));
+        }
+        Ok(mismatches)
+    }
+
+    /// Wait for any bootstrap pass, then scrub in the background.
+    pub fn spawn_scrub(
+        self: &Arc<Self>,
+        data_dir: PathBuf,
+        active_id: u64,
+        bad_segments: Arc<RwLock<std::collections::HashSet<u64>>>,
+    ) -> std::thread::JoinHandle<()> {
+        let integrity = Arc::clone(self);
+        std::thread::spawn(move || {
+            while integrity.status() == IntegrityStatus::Bootstrapping {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if let Err(e) = integrity.scrub_segments(&data_dir, active_id, &bad_segments) {
+                tracing::error!("integrity scrub failed: {e}");
+                integrity.update_status(IntegrityStatus::Degraded(e.to_string()));
+            }
+        })
     }
 
     /// Start the background bootstrap pass for segments that existed before the
@@ -1041,6 +1254,12 @@ impl Integrity {
         std::thread::spawn(move || {
             let mut degraded = None;
             for id in segment_ids {
+                #[cfg(feature = "test-hooks")]
+                if let Ok(ms) = std::env::var("LIVEN_TEST_BOOTSTRAP_DELAY_MS")
+                    && let Ok(ms) = ms.parse::<u64>()
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
                 if integrity.has_sealed(id) {
                     continue;
                 }
@@ -1054,6 +1273,11 @@ impl Integrity {
                             degraded = Some(format!("segment {id}: {e}"));
                             break;
                         }
+                    }
+                    Err(LivenError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                        // Compaction or retention removed the segment while the
+                        // bootstrap pass was running. Its deletion event covers it.
+                        continue;
                     }
                     Err(e) => {
                         degraded = Some(format!("segment {id}: {e}"));

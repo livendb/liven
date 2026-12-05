@@ -827,7 +827,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             if config.integrity.enabled {
                 let Some(anchor) = config.integrity.external_anchor_path.as_ref() else {
                     return Err(
-                        "server mode requires integrity.external_anchor_path (outside the data directory)"
+                        "server mode requires an external integrity anchor. Add this to liven.toml:\n\n[integrity]\nexternal_anchor_path = \"/var/lib/liven/latest.anchor\"\n\nThe path must be outside the data directory."
                             .into(),
                     );
                 };
