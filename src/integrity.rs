@@ -343,28 +343,40 @@ impl SegmentHashState {
     /// bootstrap, never on the append hot path.
     pub fn from_file(path: &Path, segment_id: u64) -> crate::error::Result<Self> {
         let bytes = fs::read(path).map_err(LivenError::Io)?;
-        let format_version = if bytes.len() >= 8 && bytes[..8] == crate::storage::SEGMENT_MAGIC {
+        let header_version = if bytes.len() >= 10 && bytes[..8] == crate::storage::SEGMENT_MAGIC {
+            u16::from_be_bytes([bytes[8], bytes[9]])
+        } else {
+            0
+        };
+        let footer = crate::storage::footer::Footer::find(&bytes);
+        let format_version = if footer.is_some() || header_version == 3 {
+            3
+        } else if header_version == 2 {
             2
         } else {
             1
         };
-        let header_len = if format_version == 2 && bytes.len() >= 64 {
+        let header_len = if format_version >= 2 && bytes.len() >= 64 {
             64
         } else {
             0
         };
+        // The manifest hash covers the whole file, including the footer.
         let mut hasher = blake3::Hasher::new();
         hasher.update(&bytes);
+        let frame_end = footer
+            .as_ref()
+            .map_or(bytes.len(), |(_, start)| *start as usize);
         let mut offset = header_len;
         let mut first_seq: Option<u64> = None;
         let mut last_seq = 0u64;
         let mut frame_count = 0u64;
-        while offset + 26 <= bytes.len() {
+        while offset + 26 <= frame_end {
             let h = &bytes[offset..offset + 26];
             let seq = u64::from_be_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]);
             let payload_len = u32::from_be_bytes([h[18], h[19], h[20], h[21]]) as usize;
             let frame_len = 26usize.saturating_add(payload_len);
-            if offset + frame_len > bytes.len() {
+            if offset + frame_len > frame_end {
                 break;
             }
             first_seq = Some(first_seq.map_or(seq, |v| v.min(seq)));
@@ -393,6 +405,27 @@ impl SegmentHashState {
             self.last_seq = self.last_seq.max(last_seq);
             self.frame_count += frame_count;
         }
+    }
+
+    /// Hash of the bytes fed so far (header + frames), without consuming the
+    /// state. Used to build the footer before the footer bytes are hashed in.
+    pub fn content_hash_so_far(&self) -> Option<[u8; 32]> {
+        self.hasher
+            .as_ref()
+            .map(|hasher| *hasher.clone().finalize().as_bytes())
+    }
+
+    /// Append bytes to the content hash without extracting frame metadata.
+    /// Used for the footer, so the manifest hash covers it.
+    pub fn update_bytes(&mut self, bytes: &[u8]) {
+        if let Some(hasher) = &mut self.hasher {
+            hasher.update(bytes);
+        }
+        self.file_len += bytes.len() as u64;
+    }
+
+    pub fn frame_count(&self) -> u64 {
+        self.frame_count
     }
 
     pub fn seal(&mut self) -> Option<SealedSegment> {

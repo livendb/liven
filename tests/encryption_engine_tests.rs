@@ -631,15 +631,23 @@ fn repair_refuses_unidentifiable_encrypted_metadata_without_opt_in() {
     } else {
         0
     };
+    // A sealed v3 segment ends with a footer; stop the frame scan before it.
+    let frame_end = if bytes.len() >= 8 && &bytes[bytes.len() - 4..] == b"LFTR" {
+        let total = u32::from_be_bytes(bytes[bytes.len() - 8..bytes.len() - 4].try_into().unwrap())
+            as usize;
+        bytes.len() - total
+    } else {
+        bytes.len()
+    };
     let mut last = off;
-    while off + 26 <= bytes.len() {
+    while off + 26 <= frame_end {
         let payload_len = u32::from_be_bytes([
             bytes[off + 18],
             bytes[off + 19],
             bytes[off + 20],
             bytes[off + 21],
         ]) as usize;
-        if off + 26 + payload_len > bytes.len() {
+        if off + 26 + payload_len > frame_end {
             break;
         }
         last = off;

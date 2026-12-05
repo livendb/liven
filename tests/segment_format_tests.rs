@@ -142,7 +142,7 @@ fn unsupported_v2_version_fails_closed_without_truncating() {
     }
     let seg = only_segment(dir.path());
     let mut bytes = fs::read(&seg).unwrap();
-    bytes[8..10].copy_from_slice(&3u16.to_be_bytes());
+    bytes[8..10].copy_from_slice(&9u16.to_be_bytes());
     let crc = crc32fast::hash(&bytes[..52]);
     bytes[52..56].copy_from_slice(&crc.to_be_bytes());
     fs::write(&seg, &bytes).unwrap();

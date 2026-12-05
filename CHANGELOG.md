@@ -152,6 +152,32 @@ defer the migration.
   and the background scrub flags the segment. Use `verify_on_open = "full"` for
   synchronous detection. See `docs/integrity.md`.
 
+### Phase 2 — sealed-segment footer (increment 3a)
+
+- **v3 segments for encrypted metadata.** When `encrypt_metadata` is on
+  (`format_version = 2`), new segments use segment header version 3 and seal
+  with a footer. Layout: `LIVFOOT1` body (segment id, frame count, BLAKE3 of
+  header+frames, one `(seq_id, key_index, token[16])` per frame, CRC32) plus an
+  8-byte `LFTR` trailer. The manifest content hash covers the footer.
+- **Tokens:** `token = BLAKE3_keyed(HKDF(DEK, "liven/footer/v1"), IndexKey)`,
+  computed with the DEK at the entry's `key_index` (rotation-safe). Every frame
+  gets an entry, including tombstones; shredded frames are skipped.
+- **Seal ordering:** footer write+fsync -> `segment_sealed` -> create/fsync the
+  new active segment. The new active id is `max_normal + 1` when every existing
+  normal segment is closed (including empty files).
+- **Recovery:** a footer without a `segment_sealed` event is adopted via a
+  `recovery_seal` event (validates the trailer, CRC, frames hash and first-seq
+  continuity; at tamper level it signs with the runtime key and fails closed if
+  unavailable). A partial footer on the newest `FOOTER_PLANNED` segment is
+  truncated at the last frame boundary and never parsed as frames. A sealed
+  (non-newest) v3 segment without a footer fails closed.
+- **Back-compat:** `format_version = 1` and non-`encrypt_metadata` segments keep
+  writing v1/v2 without a footer; footer-less v2 segments remain readable.
+- Repair rebaselining now skips the active segment (it has no stable seal).
+- Tests: `tests/footer_tests.rs` (v3 round-trip, no-footer back-compat, active
+  v3, partial-footer truncation, sealed-v3-missing-footer, and the footer/seal
+  crash states).
+
 ### Changed
 
 - **Compaction copies frames verbatim** (header + payload) instead of decoding

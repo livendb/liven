@@ -100,6 +100,16 @@ pub trait Cipher: sealed::Sealed + Send + Sync {
     /// True when the envelope's key has been shredded (recovery skips it).
     fn key_shredded(&self, envelope: &[u8]) -> bool;
 
+    /// Key-identity token for the sealed-segment footer, computed with the DEK
+    /// at `key_index`. Returns `None` when that key is unavailable (for example
+    /// after shredding). Implementations derive the token with
+    /// `HKDF(DEK, "liven/footer/v1")` so repair can match it to a key by trying
+    /// the same DEK. The default is `None` (no footer tokens).
+    fn footer_token(&self, key_index: u32, index_key: &[u8]) -> Option<[u8; 16]> {
+        let _ = (key_index, index_key);
+        None
+    }
+
     /// Destroy the tenant's key material (crypto-shredding). Callers should
     /// drop the tenant's index entries and compact to purge its frames.
     fn shred_tenant(&self, tenant: &str) -> crate::error::Result<()>;

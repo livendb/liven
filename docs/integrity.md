@@ -150,6 +150,35 @@ address, token/token-file, mount and namespace come from
 `security.encryption.vault`. The client remains restricted to loopback `http://`
 or Unix sockets, and the Vault sign/verify endpoints are mock-tested only.
 
+## Sealed-segment footer (segment header v3)
+
+Segments written with `encrypt_metadata` use header version 3 and seal with a
+footer. The footer exists so `--repair` can identify the key of an unreadable
+frame without decrypting metadata.
+
+- **Layout:** `LIVFOOT1` body (segment id, frame count, BLAKE3 of header+frames,
+  one `(seq_id, key_index, token[16])` per frame, CRC32) plus an 8-byte `LFTR`
+  trailer. The integrity manifest's content hash covers the whole file,
+  including the footer, so the footer is tamper-evident through the manifest and
+  anchors.
+- **Tokens:** `BLAKE3_keyed(HKDF(DEK, "liven/footer/v1"), IndexKey)`, using the
+  DEK at the entry's `key_index` (rotation-safe). Every frame gets an entry,
+  including tombstones. Tokens reveal which frames are versions of the same key;
+  they do not reveal the key itself.
+- **Seal ordering:** write and fsync the footer, append `segment_sealed`, then
+  create and fsync the next active segment. The active segment is never sealed
+  in the manifest (it has no stable length).
+- **Recovery:** a valid footer with no `segment_sealed` event is adopted with a
+  `recovery_seal` event after validating the trailer, CRC, frames hash and
+  first-sequence continuity; at `level = tamper` the event is signed with the
+  runtime key and the open fails closed if the key is unavailable. A partial
+  footer on the newest `FOOTER_PLANNED` segment is truncated at the last frame
+  boundary and never parsed as frames. A sealed (non-newest) v3 segment without
+  a footer fails closed. If every normal segment is sealed, the next active id
+  is `max_normal + 1`.
+- **Back-compat:** `format_version = 1` and non-`encrypt_metadata` segments keep
+  writing v1/v2 with no footer; footer-less v2 segments remain readable.
+
 ## Status
 
 `StorageEngine::integrity_status()` returns `disabled`, `bootstrapping`, `ready`

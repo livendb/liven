@@ -100,6 +100,7 @@ pub struct RecoveryReport {
 }
 
 pub(crate) mod derived_index;
+pub(crate) mod footer;
 #[allow(unsafe_code)]
 pub mod key;
 pub mod ring_buffer;
@@ -165,6 +166,10 @@ pub const SEGMENT_MAGIC: [u8; 8] = *b"LIVENv2\0";
 pub const SEGMENT_HEADER_LEN: u64 = 64;
 /// On-disk segment format version written by this build.
 pub const SEGMENT_VERSION: u16 = 2;
+/// Version used for footer-bearing segments (encrypted metadata).
+pub const SEGMENT_VERSION_V3: u16 = 3;
+/// Header flag: this segment will carry a footer when it seals.
+pub const SEGMENT_FLAG_FOOTER_PLANNED: u32 = 0x0000_0001;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SegmentFormat {
@@ -172,6 +177,8 @@ enum SegmentFormat {
     V1,
     /// Versioned file; frames start after the 64-byte header.
     V2,
+    /// Versioned file that carries a sealed-segment footer at the end.
+    V3,
     /// A v2 file whose header was torn by a crash before any frame could be
     /// written. Safe to reset: no frame can exist before the fixed header.
     V2TornHeader,
@@ -183,6 +190,7 @@ enum SegmentFormat {
 ///  | header_crc32[u32] | pad[8]`.
 #[derive(Debug, Clone, Copy)]
 struct SegmentHeaderV2 {
+    version: u16,
     flags: u32,
     segment_id: u64,
     created_ms: i64,
@@ -192,12 +200,17 @@ struct SegmentHeaderV2 {
 
 impl SegmentHeaderV2 {
     fn new(segment_id: u64) -> Self {
+        Self::versioned(segment_id, SEGMENT_VERSION, 0)
+    }
+
+    fn versioned(segment_id: u64, version: u16, flags: u32) -> Self {
         let created_ms = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as i64;
         Self {
-            flags: 0,
+            version,
+            flags,
             segment_id,
             created_ms,
             key_id: [0u8; 16],
@@ -208,7 +221,7 @@ impl SegmentHeaderV2 {
     fn encode(&self) -> [u8; 64] {
         let mut buf = [0u8; 64];
         buf[0..8].copy_from_slice(&SEGMENT_MAGIC);
-        buf[8..10].copy_from_slice(&SEGMENT_VERSION.to_be_bytes());
+        buf[8..10].copy_from_slice(&self.version.to_be_bytes());
         buf[10..12].copy_from_slice(&(SEGMENT_HEADER_LEN as u16).to_be_bytes());
         buf[12..16].copy_from_slice(&self.flags.to_be_bytes());
         buf[16..24].copy_from_slice(&self.segment_id.to_be_bytes());
@@ -261,7 +274,7 @@ fn detect_segment_format(
     let mut buf = [0u8; 64];
     file.read_exact_at(&mut buf, 0).map_err(LivenError::Io)?;
     let version = u16::from_be_bytes([buf[8], buf[9]]);
-    if version != SEGMENT_VERSION {
+    if version != SEGMENT_VERSION && version != SEGMENT_VERSION_V3 {
         return Err(LivenError::UnsupportedFormatVersion {
             segment_id,
             detail: format!("version {version}"),
@@ -294,7 +307,42 @@ fn detect_segment_format(
             declared_id,
         });
     }
-    Ok((SegmentFormat::V2, SEGMENT_HEADER_LEN))
+    let format = if version == SEGMENT_VERSION_V3 {
+        SegmentFormat::V3
+    } else {
+        SegmentFormat::V2
+    };
+    Ok((format, SEGMENT_HEADER_LEN))
+}
+
+/// Read a sealed-segment footer from the end of a file. `Ok(None)` means the
+/// last bytes are not a footer trailer (an active segment before seal, or a
+/// file that never had a footer).
+fn read_segment_footer(
+    file: &File,
+    file_len: u64,
+) -> crate::error::Result<Option<(footer::Footer, u64)>> {
+    if file_len < footer::TRAILER_LEN as u64 {
+        return Ok(None);
+    }
+    let mut trailer = [0u8; footer::TRAILER_LEN];
+    file.read_exact_at(&mut trailer, file_len - footer::TRAILER_LEN as u64)
+        .map_err(LivenError::Io)?;
+    if trailer[4..8] != footer::TRAILER_MAGIC {
+        return Ok(None);
+    }
+    let total = u32::from_be_bytes(trailer[..4].try_into().unwrap()) as u64;
+    if total <= footer::TRAILER_LEN as u64 || total > file_len {
+        return Err(LivenError::Serialization(
+            "segment footer length is invalid".to_string(),
+        ));
+    }
+    let start = file_len - total;
+    let mut body = vec![0u8; (total - footer::TRAILER_LEN as u64) as usize];
+    file.read_exact_at(&mut body, start)
+        .map_err(LivenError::Io)?;
+    let parsed = footer::Footer::decode(&body)?;
+    Ok(Some((parsed, start)))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -470,6 +518,8 @@ pub struct StorageEngine {
     integrity_status: Arc<RwLock<IntegrityStatus>>,
     /// Incremental BLAKE3 state for the active segment.
     active_hash: Arc<Mutex<SegmentHashState>>,
+    /// Footer tokens accumulated for the active segment (encrypted metadata).
+    active_footer: Arc<Mutex<FooterState>>,
     /// Background bootstrap thread for pre-existing directories.
     bootstrap_handle: Option<std::thread::JoinHandle<()>>,
     /// Segments whose background-scrub content hash did not match. Reads and
@@ -484,6 +534,15 @@ pub struct StorageEngine {
 }
 
 use std::cell::RefCell;
+
+/// Footer entries accumulated for the active segment. Written at seal (before
+/// the manifest `segment_sealed` event) when the segment carries encrypted
+/// metadata. Reset after each seal and rebuilt during recovery.
+#[derive(Default)]
+struct FooterState {
+    enabled: bool,
+    entries: Vec<footer::FooterEntry>,
+}
 
 thread_local! {
     static SERIALIZATION_BUFFER: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(4096));
@@ -1129,6 +1188,7 @@ impl StorageEngine {
             integrity,
             integrity_status,
             active_hash: Arc::new(Mutex::new(SegmentHashState::empty(format_version))),
+            active_footer: Arc::new(Mutex::new(FooterState::default())),
             bootstrap_handle: None,
             bad_segments: Arc::new(RwLock::new(HashSet::new())),
             scrub_handle: None,
@@ -1204,6 +1264,7 @@ impl StorageEngine {
         let flusher_encrypt_metadata = engine.encrypt_metadata;
         let flusher_integrity = engine.integrity.clone();
         let flusher_active_hash = engine.active_hash.clone();
+        let flusher_active_footer = engine.active_footer.clone();
         let flusher_snapshot_requested = engine.snapshot_requested.clone();
 
         let flusher_handle = std::thread::spawn(move || {
@@ -1241,6 +1302,7 @@ impl StorageEngine {
                 flusher_encrypt_metadata,
                 flusher_integrity,
                 flusher_active_hash,
+                flusher_active_footer,
                 flusher_snapshot_requested,
             );
         });
@@ -1524,6 +1586,7 @@ impl StorageEngine {
             integrity,
             integrity_status,
             active_hash: Arc::new(Mutex::new(SegmentHashState::empty(2))),
+            active_footer: Arc::new(Mutex::new(FooterState::default())),
             bootstrap_handle: None,
             bad_segments: Arc::new(RwLock::new(HashSet::new())),
             scrub_handle: None,
@@ -1645,20 +1708,35 @@ impl StorageEngine {
             .filter(|id| *id < COMPACTION_ID_BASE)
             .collect();
         normal_ids.sort_unstable();
+        let max_normal = normal_ids.last().copied().unwrap_or(0);
         let unsealed: Vec<u64> = normal_ids
             .iter()
             .copied()
             .filter(|id| !sealed.contains_key(id))
             .collect();
-        // Exactly one normal segment should be unsealed. Anything else means
-        // an incomplete manifest or an unusual directory: use the full scan.
-        if unsealed.len() != 1 {
-            return None;
-        }
-        let active_id = unsealed[0];
-        if normal_ids.last().copied() != Some(active_id) {
-            return None;
-        }
+        let active_id = match unsealed.len() {
+            // Every normal segment is sealed (a crash between `segment_sealed`
+            // and creating the next active): start a fresh segment above them.
+            0 => max_normal + 1,
+            1 => {
+                let candidate = unsealed[0];
+                if candidate != max_normal {
+                    return None;
+                }
+                // A footer can close a segment before the manifest records its
+                // seal (crash between the two). Use the full scan, which
+                // validates the footer and completes the seal.
+                let path = self.segment_path(candidate);
+                let file = File::open(&path).ok()?;
+                let len = file.metadata().ok()?.len();
+                if read_segment_footer(&file, len).ok().flatten().is_some() {
+                    return None;
+                }
+                candidate
+            }
+            // An incomplete manifest or an unusual directory: use the full scan.
+            _ => return None,
+        };
         let mut replay = HashSet::new();
         replay.insert(active_id);
         for (id, _) in segments {
@@ -1753,6 +1831,19 @@ impl StorageEngine {
         self.max_normal_segment_id = max_normal_segment_id;
         self.max_segment_id = max_segment_id;
 
+        // Segments the manifest already considers sealed (never appended to).
+        let manifest_sealed: HashSet<u64> = self
+            .integrity
+            .as_ref()
+            .map(|integrity| integrity.sealed_ranges().into_keys().collect())
+            .unwrap_or_default();
+        let mut closed_normals: HashSet<u64> = manifest_sealed.clone();
+        // Footer-bearing segments with no manifest seal yet; the seal is
+        // completed after the replay pass (`recovery_seal`).
+        let mut recovered_footers: Vec<(u64, footer::Footer, u64, u64)> = Vec::new();
+        // Tokens rebuilt for the active v3 segment so its seal has a full footer.
+        let mut footer_entries_by_segment: HashMap<u64, Vec<footer::FooterEntry>> = HashMap::new();
+
         // Per-normal-segment summary collected during the single replay pass:
         // (segment_id, highest complete seq, has at least one complete frame).
         let mut normal_summaries: Vec<(u64, u64, bool)> = Vec::new();
@@ -1787,6 +1878,45 @@ impl StorageEngine {
             let (format, frame_start) = detect_segment_format(&file, *segment_id)?;
 
             let mut file_len = file.metadata().map_err(LivenError::Io)?.len();
+            let mut scan_end = file_len;
+            let mut has_footer = false;
+            if format == SegmentFormat::V3 {
+                match read_segment_footer(&file, file_len)? {
+                    Some((parsed, start)) => {
+                        if parsed.segment_id != *segment_id {
+                            return Err(LivenError::Integrity(format!(
+                                "segment {segment_id} footer names segment {}",
+                                parsed.segment_id
+                            )));
+                        }
+                        if parsed.entries.len() as u64 > parsed.frame_count {
+                            return Err(LivenError::Integrity(format!(
+                                "segment {segment_id} footer has more tokens than frames"
+                            )));
+                        }
+                        scan_end = start;
+                        has_footer = true;
+                        closed_normals.insert(*segment_id);
+                        if !manifest_sealed.contains(segment_id) {
+                            recovered_footers.push((*segment_id, parsed, file_len, start));
+                        }
+                    }
+                    None => {
+                        // Only the newest normal segment may be an as-yet-unsealed
+                        // v3 active segment. A sealed one without a footer fails
+                        // closed.
+                        if *segment_id != self.max_normal_segment_id
+                            || manifest_sealed.contains(segment_id)
+                            || *segment_id >= COMPACTION_ID_BASE
+                        {
+                            return Err(LivenError::Integrity(format!(
+                                "sealed v3 segment {segment_id} has no footer"
+                            )));
+                        }
+                    }
+                }
+            }
+            let allow_partial_footer = format == SegmentFormat::V3 && !has_footer;
             if format == SegmentFormat::V2TornHeader {
                 // A torn header precedes every frame. Only the newest normal
                 // segment can legitimately hold one (a crash during its
@@ -1826,11 +1956,11 @@ impl StorageEngine {
             // trailing-byte check and prevents a second tear being recorded.
             let mut segment_torn = false;
 
-            while offset + 26 <= file_len {
+            while offset + 26 <= scan_end {
                 file.seek(SeekFrom::Start(offset)).map_err(LivenError::Io)?;
                 if file.read_exact(&mut header_buf).is_err() {
                     // Partial header at end of file — torn write.
-                    if offset < file_len {
+                    if offset < scan_end {
                         deferred_tears.push(DeferredTear {
                             segment_id: *segment_id,
                             file_len,
@@ -1842,6 +1972,23 @@ impl StorageEngine {
                         });
                         segment_torn = true;
                     }
+                    break;
+                }
+
+                // A torn footer write leaves the footer magic at a frame
+                // boundary. Never parse it as a frame: truncate here and keep
+                // appending to this (active, unsealed) segment.
+                if allow_partial_footer && header_buf[..8] == footer::FOOTER_MAGIC {
+                    deferred_tears.push(DeferredTear {
+                        segment_id: *segment_id,
+                        file_len,
+                        offset,
+                        max_seq_in_prefix,
+                        kind: TearKind::Trailing,
+                        declared_payload_len: 0,
+                        parse_error: None,
+                    });
+                    segment_torn = true;
                     break;
                 }
 
@@ -1881,7 +2028,7 @@ impl StorageEngine {
                 ]);
 
                 // Incomplete payload — torn write.
-                if offset + 26 + payload_len > file_len {
+                if offset + 26 + payload_len > scan_end {
                     deferred_tears.push(DeferredTear {
                         segment_id: *segment_id,
                         file_len,
@@ -1974,6 +2121,25 @@ impl StorageEngine {
                         let index_key = IndexKey::new(&namespace, stream_name, key.as_bytes())?;
                         let stream_prefix = IndexKey::stream_prefix(&namespace, stream_name)?;
                         let ns_ram = self.namespace_counter(&namespace);
+                        // Rebuild the active v3 segment's footer as we replay it,
+                        // so its eventual seal carries a full token list.
+                        if format == SegmentFormat::V3
+                            && !has_footer
+                            && flags & FLAG_ENCRYPTED_METADATA != 0
+                            && let Some(cipher) = self.cipher.as_deref()
+                            && let Some(key_index) = cipher.key_index(&payload_buf)
+                            && let Some(token) =
+                                cipher.footer_token(key_index, index_key.as_bytes())
+                        {
+                            footer_entries_by_segment
+                                .entry(*segment_id)
+                                .or_default()
+                                .push(footer::FooterEntry {
+                                    seq_id,
+                                    key_index,
+                                    token,
+                                });
+                        }
                         if seq_id > highest_seq {
                             highest_seq = seq_id;
                         }
@@ -2098,7 +2264,7 @@ impl StorageEngine {
             // Detect trailing bytes after the last complete frame (a torn write
             // that leaves a partial header between frame boundaries). Only the
             // active segment is truncated; the decision is deferred below.
-            if !segment_torn && offset < file_len {
+            if !segment_torn && offset < scan_end {
                 deferred_tears.push(DeferredTear {
                     segment_id: *segment_id,
                     file_len,
@@ -2125,6 +2291,54 @@ impl StorageEngine {
             );
         }
 
+        // Complete a seal whose footer was fsynced but whose `segment_sealed`
+        // event was not recorded (a crash between the two). Validate the footer
+        // and the sequence continuity before adopting it; at tamper level the
+        // append signs with the runtime signing key and fails closed if it is
+        // unavailable.
+        let manifest_last_seq = self
+            .integrity
+            .as_ref()
+            .map(|integrity| {
+                integrity
+                    .sealed_ranges()
+                    .values()
+                    .filter_map(|v| *v)
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        for (segment_id, parsed, physical_len, footer_start) in recovered_footers.drain(..) {
+            let path = self.segment_path(segment_id);
+            let bytes = fs::read(&path).map_err(LivenError::Io)?;
+            let computed = *blake3::hash(&bytes[..footer_start as usize]).as_bytes();
+            if computed != parsed.frames_hash {
+                return Err(LivenError::Integrity(format!(
+                    "recovery seal for segment {segment_id}: footer frames hash mismatch"
+                )));
+            }
+            let first_seq = parsed.entries.iter().map(|e| e.seq_id).min().unwrap_or(0);
+            let last_seq = parsed.entries.iter().map(|e| e.seq_id).max().unwrap_or(0);
+            if first_seq > 0 && manifest_last_seq > 0 && first_seq <= manifest_last_seq {
+                return Err(LivenError::Integrity(format!(
+                    "recovery seal for segment {segment_id}: first seq {first_seq} does not continue after manifest seq {manifest_last_seq}"
+                )));
+            }
+            if let Some(integrity) = self.integrity.clone() {
+                let sealed = SealedSegment {
+                    segment_id,
+                    file_len: physical_len,
+                    content_hash: *blake3::hash(&bytes).as_bytes(),
+                    first_seq,
+                    last_seq,
+                    frame_count: parsed.frame_count,
+                    format_version: 3,
+                };
+                integrity.append_segment_sealed(&sealed, "recovery_seal")?;
+            }
+            closed_normals.insert(segment_id);
+        }
+
         // With a snapshot plan the active segment is known without scanning the
         // sealed prefix. Otherwise choose it with the pre-pass rules: the
         // newest normal file wins when it holds no complete frame (a crash
@@ -2147,6 +2361,24 @@ impl StorageEngine {
                 }
             }
         };
+        // A sealed segment (footer or manifest) is never appended to. If the
+        // chosen id is closed, start a fresh segment above every existing file
+        // (including empty ones).
+        let mut active_id = active_id;
+        if closed_normals.contains(&active_id) {
+            // A salvaged/sealed segment can hold newer sequence ids than the
+            // still-active segment. Prefer the highest-id unsealed normal
+            // segment; only start a new one when every normal segment is closed.
+            active_id = normal_summaries
+                .iter()
+                .filter(|(id, _, _)| !closed_normals.contains(id))
+                .max_by_key(|(id, _, _)| *id)
+                .map(|(id, _, _)| *id)
+                .unwrap_or(max_normal_segment_id + 1);
+        }
+        if active_id > max_normal_segment_id {
+            self.max_normal_segment_id = active_id;
+        }
 
         self.process_deferred_tears(deferred_tears, active_id, &mut report)?;
 
@@ -2172,10 +2404,20 @@ impl StorageEngine {
         }
 
         let mut active_len = file.metadata().map_err(LivenError::Io)?.len();
+        let use_footer = self.format_version == 2 && self.encrypt_metadata && self.cipher.is_some();
         if active_len == 0 && self.format_version == 2 {
-            // Fresh (or header-only-crash) active segment: write the v2 header
+            // Fresh (or header-only-crash) active segment: write the header
             // before any frame can be acknowledged.
-            let header = SegmentHeaderV2::new(active_id).encode();
+            let header = if use_footer {
+                SegmentHeaderV2::versioned(
+                    active_id,
+                    SEGMENT_VERSION_V3,
+                    SEGMENT_FLAG_FOOTER_PLANNED,
+                )
+            } else {
+                SegmentHeaderV2::new(active_id)
+            }
+            .encode();
             let mut writer = &file;
             writer.write_all(&header).map_err(LivenError::Io)?;
             file.sync_data().map_err(LivenError::Io)?;
@@ -2184,10 +2426,20 @@ impl StorageEngine {
         }
 
         // Track the active segment's payload layout. A v1 active file keeps
-        // receiving v1 payloads until it rolls over into a v2 segment.
+        // receiving v1 payloads until it rolls over into a v2 segment; v3 is a
+        // versioned (v2-style) segment that seals with a footer.
         let (active_format, _) = detect_segment_format(&file, active_id)?;
-        self.active_segment_v2
-            .store(active_format == SegmentFormat::V2, Ordering::SeqCst);
+        self.active_segment_v2.store(
+            matches!(active_format, SegmentFormat::V2 | SegmentFormat::V3),
+            Ordering::SeqCst,
+        );
+        {
+            let mut footer_guard = self.active_footer.lock().unwrap();
+            footer_guard.enabled = active_format == SegmentFormat::V3;
+            footer_guard.entries = footer_entries_by_segment
+                .remove(&active_id)
+                .unwrap_or_default();
+        }
 
         let mut active_file_guard = self.active_file.lock().unwrap();
         let mut active_size_guard = self.active_size.lock().unwrap();
@@ -2701,7 +2953,7 @@ impl StorageEngine {
     /// `RecoveryMode::Repair`.
     fn rebaseline_integrity_after_repair(
         &self,
-        _active_id: u64,
+        active_id: u64,
         integrity: &Integrity,
     ) -> crate::error::Result<()> {
         let mut segments = Vec::new();
@@ -2726,6 +2978,12 @@ impl StorageEngine {
         }
         segments.sort_by_key(|(id, _)| *id);
         for (id, path) in segments {
+            // The active segment keeps accepting appends; it has no stable seal.
+            // Recording it as sealed would make the next open treat it as a
+            // closed segment and start a new active unnecessarily.
+            if id == active_id {
+                continue;
+            }
             let sealed = hash_segment_file(&path, id)?;
             match integrity.latest_sealed(id) {
                 Some((old_len, old_hash))
@@ -3783,12 +4041,27 @@ impl StorageEngine {
 
         let old_segment_id = self.active_segment_id.load(Ordering::SeqCst);
         let old_path = self.segment_path(old_segment_id);
-        let old_size = *active_size_guard;
-        if let Some(old_file) = active_file_guard.take() {
+        if let Some(old_file) = active_file_guard.as_mut() {
             old_file.sync_all().map_err(LivenError::Io)?;
         }
-        pl_sync(&old_path, old_size);
+        pl_sync(&old_path, *active_size_guard);
 
+        // Footer fsync -> segment_sealed -> create/fsync the new active.
+        seal_active_segment(
+            &mut active_file_guard,
+            &mut active_size_guard,
+            &old_path,
+            &self.active_hash,
+            &self.active_footer,
+            self.integrity.as_deref(),
+            "rollover",
+        )?;
+        test_crash_point("rollover_after_seal");
+        if let Some(old_file) = active_file_guard.take() {
+            drop(old_file);
+        }
+
+        let use_footer = self.format_version == 2 && self.encrypt_metadata && self.cipher.is_some();
         let new_active_id = self.segment_id_counter.fetch_add(1, Ordering::SeqCst);
         if new_active_id >= COMPACTION_ID_BASE {
             return Err(LivenError::Internal(
@@ -3806,7 +4079,16 @@ impl StorageEngine {
             .map_err(LivenError::Io)?;
         pl_create(&new_path);
         let header_bytes = if self.format_version == 2 {
-            let header = SegmentHeaderV2::new(new_active_id).encode();
+            let header = if use_footer {
+                SegmentHeaderV2::versioned(
+                    new_active_id,
+                    SEGMENT_VERSION_V3,
+                    SEGMENT_FLAG_FOOTER_PLANNED,
+                )
+            } else {
+                SegmentHeaderV2::new(new_active_id)
+            }
+            .encode();
             let mut writer = &file;
             writer.write_all(&header).map_err(LivenError::Io)?;
             pl_write(&new_path, 0, SEGMENT_HEADER_LEN);
@@ -3815,8 +4097,8 @@ impl StorageEngine {
             Vec::new()
         };
         sync_data_dir(&self.data_dir).map_err(LivenError::Io)?;
+        test_crash_point("rollover_after_create");
 
-        seal_active_hash(&self.active_hash, self.integrity.as_deref(), "rollover")?;
         *active_file_guard = Some(file);
         self.active_segment_v2
             .store(self.format_version == 2, Ordering::SeqCst);
@@ -3825,8 +4107,12 @@ impl StorageEngine {
         } else {
             0
         };
-        *self.active_hash.lock().unwrap() =
-            SegmentHashState::new(new_active_id, self.format_version, &header_bytes);
+        *self.active_hash.lock().unwrap() = SegmentHashState::new(
+            new_active_id,
+            if use_footer { 3 } else { self.format_version },
+            &header_bytes,
+        );
+        self.active_footer.lock().unwrap().enabled = use_footer;
         self.snapshot_requested.store(true, Ordering::SeqCst);
         info!("Rolled over to new active segment {new_active_id} (purge)");
         Ok(())
@@ -4303,13 +4589,19 @@ impl StorageEngine {
                 });
             }
             let file_len = file.metadata().map_err(LivenError::Io)?.len();
+            let mut scan_end = file_len;
+            if format == SegmentFormat::V3
+                && let Some((_, start)) = read_segment_footer(&file, file_len)?
+            {
+                scan_end = start;
+            }
             let mut offset = frame_start;
 
-            while offset + 26 <= file_len && records.len() < effective_limit {
+            while offset + 26 <= scan_end && records.len() < effective_limit {
                 // Read the fixed header. When scoping, read a payload prefix in the
                 // same positional read so the stream can be identified cheaply.
                 let (payload_prefix_avail, header_bytes): (usize, [u8; 26]) = if scoping {
-                    let n1 = std::cmp::min(peek_buf.len() as u64, file_len - offset) as usize;
+                    let n1 = std::cmp::min(peek_buf.len() as u64, scan_end - offset) as usize;
                     if file.read_exact_at(&mut peek_buf[..n1], offset).is_err() {
                         break;
                     }
@@ -4334,7 +4626,7 @@ impl StorageEngine {
                     continue;
                 }
 
-                if offset + 26 + (payload_len as u64) > file_len {
+                if offset + 26 + (payload_len as u64) > scan_end {
                     break;
                 }
 
@@ -4775,15 +5067,52 @@ impl StorageEngine {
     }
 }
 
-/// Finalize the active segment's incremental content hash and record a
-/// `SegmentSealed` manifest event. The caller must already have fsynced the
-/// segment and must hold `active_file` so no append can race the seal.
-fn seal_active_hash(
+/// Finalize the active segment: write and fsync its footer (when the segment
+/// carries encrypted metadata), then append a `SegmentSealed` manifest event.
+/// The caller must hold `active_file` and must create/fsync the next active
+/// segment **after** this returns, so a crash never leaves an appendable window
+/// in a sealed segment.
+fn seal_active_segment(
+    file: &mut Option<File>,
+    size: &mut u64,
+    path: &Path,
     active_hash: &Arc<Mutex<SegmentHashState>>,
+    footer_state: &Arc<Mutex<FooterState>>,
     integrity: Option<&Integrity>,
     reason: &str,
 ) -> crate::error::Result<()> {
-    let sealed: Option<SealedSegment> = active_hash.lock().unwrap().seal();
+    let mut footer_guard = footer_state.lock().unwrap();
+    let mut hash = active_hash.lock().unwrap();
+    if footer_guard.enabled {
+        let segment_id = hash.segment_id();
+        let frames_hash = hash.content_hash_so_far().unwrap_or([0u8; 32]);
+        let entries = std::mem::take(&mut footer_guard.entries);
+        let footer = footer::Footer {
+            segment_id,
+            frame_count: hash.frame_count(),
+            frames_hash,
+            entries,
+        };
+        let bytes = footer.encode();
+        let Some(file) = file.as_mut() else {
+            return Err(LivenError::Internal(
+                "no active file while sealing a footer-bearing segment".to_string(),
+            ));
+        };
+        file.write_all(&bytes).map_err(LivenError::Io)?;
+        file.sync_data().map_err(LivenError::Io)?;
+        *size += bytes.len() as u64;
+        pl_sync(path, *size);
+        test_crash_point("rollover_after_footer");
+        // Fold the footer into the manifest content hash. The footer itself
+        // stores the hash of the header + frames only.
+        hash.update_bytes(&bytes);
+    }
+    // The next segment must opt in explicitly; never inherit a stale flag.
+    footer_guard.enabled = false;
+    let sealed: Option<SealedSegment> = hash.seal();
+    drop(hash);
+    drop(footer_guard);
     if let (Some(integrity), Some(sealed)) = (integrity, sealed) {
         integrity.append_segment_sealed(&sealed, reason)?;
     }
@@ -5601,6 +5930,7 @@ fn run_flusher_loop(
     encrypt_metadata: bool,
     integrity: Option<Arc<Integrity>>,
     active_hash: Arc<Mutex<SegmentHashState>>,
+    active_footer: Arc<Mutex<FooterState>>,
     snapshot_requested: Arc<AtomicBool>,
 ) {
     // Solo-caller fast path: if the channel is empty after a short check,
@@ -5684,6 +6014,7 @@ fn run_flusher_loop(
             encrypt_metadata,
             integrity.as_deref(),
             &active_hash,
+            &active_footer,
             &snapshot_requested,
         ) {
             // Notify all waiting entries of the failure
@@ -5748,6 +6079,7 @@ fn execute_batch_append(
     encrypt_metadata: bool,
     integrity: Option<&Integrity>,
     active_hash: &Arc<Mutex<SegmentHashState>>,
+    footer_state: &Arc<Mutex<FooterState>>,
     snapshot_requested: &Arc<AtomicBool>,
 ) -> crate::error::Result<()> {
     let mut active_file_guard = active_file.lock().unwrap();
@@ -5761,15 +6093,28 @@ fn execute_batch_append(
     if format_version == 2 && !active_segment_v2.load(Ordering::Relaxed) && !batch.is_empty() {
         let old_segment_id = active_segment_id.load(Ordering::SeqCst);
         let old_path = data_dir.join(format!("{:020}.liven", old_segment_id));
-        let old_size = *active_size_guard;
-        if let Some(old_file) = active_file_guard.take() {
+        if let Some(old_file) = active_file_guard.as_mut() {
             old_file.sync_all().map_err(|e| {
                 failed.store(true, Ordering::SeqCst);
                 LivenError::Io(e)
             })?;
         }
-        pl_sync(&old_path, old_size);
+        pl_sync(&old_path, *active_size_guard);
+        seal_active_segment(
+            &mut active_file_guard,
+            &mut active_size_guard,
+            &old_path,
+            active_hash,
+            footer_state,
+            integrity,
+            "rollover",
+        )?;
+        test_crash_point("rollover_after_seal");
+        if let Some(old_file) = active_file_guard.take() {
+            drop(old_file);
+        }
 
+        let use_footer = format_version == 2 && encrypt_metadata && cipher.is_some();
         let new_active_id = segment_id_counter.fetch_add(1, Ordering::SeqCst);
         if new_active_id >= COMPACTION_ID_BASE {
             return Err(LivenError::Internal(
@@ -5788,7 +6133,16 @@ fn execute_batch_append(
                 LivenError::Io(e)
             })?;
         pl_create(&new_path);
-        let header = SegmentHeaderV2::new(new_active_id).encode();
+        let header = if use_footer {
+            SegmentHeaderV2::versioned(
+                new_active_id,
+                SEGMENT_VERSION_V3,
+                SEGMENT_FLAG_FOOTER_PLANNED,
+            )
+        } else {
+            SegmentHeaderV2::new(new_active_id)
+        }
+        .encode();
         let mut writer = &file;
         writer.write_all(&header).map_err(|e| {
             failed.store(true, Ordering::SeqCst);
@@ -5799,12 +6153,16 @@ fn execute_batch_append(
             failed.store(true, Ordering::SeqCst);
             LivenError::Io(e)
         })?;
+        test_crash_point("rollover_after_create");
 
-        seal_active_hash(active_hash, integrity, "rollover")?;
         *active_file_guard = Some(file);
         *active_size_guard = SEGMENT_HEADER_LEN;
-        *active_hash.lock().unwrap() =
-            SegmentHashState::new(new_active_id, format_version, &header);
+        *active_hash.lock().unwrap() = SegmentHashState::new(
+            new_active_id,
+            if use_footer { 3 } else { format_version },
+            &header,
+        );
+        footer_state.lock().unwrap().enabled = use_footer;
         active_segment_v2.store(true, Ordering::SeqCst);
         snapshot_requested.store(true, Ordering::SeqCst);
     }
@@ -6277,16 +6635,31 @@ fn execute_batch_append(
         rolled_over = true;
         let old_segment_id = active_segment_id.load(Ordering::SeqCst);
         let old_path = data_dir.join(format!("{:020}.liven", old_segment_id));
-        let old_size = *active_size_guard;
-        if let Some(old_file) = active_file_guard.take() {
+        if let Some(old_file) = active_file_guard.as_mut() {
             if let Err(e) = old_file.sync_all() {
                 failed.store(true, Ordering::SeqCst);
                 return Err(LivenError::Io(e));
             }
         }
-        pl_sync(&old_path, old_size);
+        pl_sync(&old_path, *active_size_guard);
         test_crash_point("rollover_after_old_sync");
 
+        // Footer fsync -> segment_sealed -> create/fsync the new active.
+        seal_active_segment(
+            &mut active_file_guard,
+            &mut active_size_guard,
+            &old_path,
+            active_hash,
+            footer_state,
+            integrity,
+            "rollover",
+        )?;
+        test_crash_point("rollover_after_seal");
+        if let Some(old_file) = active_file_guard.take() {
+            drop(old_file);
+        }
+
+        let use_footer = format_version == 2 && encrypt_metadata && cipher.is_some();
         let new_active_id = segment_id_counter.fetch_add(1, Ordering::SeqCst);
         if new_active_id >= COMPACTION_ID_BASE {
             return Err(LivenError::Internal(
@@ -6309,7 +6682,16 @@ fn execute_batch_append(
         test_crash_point("rollover_after_create");
         let mut header_bytes = Vec::new();
         if format_version == 2 {
-            let header = SegmentHeaderV2::new(new_active_id).encode();
+            let header = if use_footer {
+                SegmentHeaderV2::versioned(
+                    new_active_id,
+                    SEGMENT_VERSION_V3,
+                    SEGMENT_FLAG_FOOTER_PLANNED,
+                )
+            } else {
+                SegmentHeaderV2::new(new_active_id)
+            }
+            .encode();
             header_bytes.extend_from_slice(&header);
             let mut writer = &file;
             writer.write_all(&header).map_err(|e| {
@@ -6326,15 +6708,18 @@ fn execute_batch_append(
         })?;
         test_crash_point("rollover_after_dir_sync");
 
-        seal_active_hash(active_hash, integrity, "rollover")?;
         *active_file_guard = Some(file);
         *active_size_guard = if format_version == 2 {
             SEGMENT_HEADER_LEN
         } else {
             0
         };
-        *active_hash.lock().unwrap() =
-            SegmentHashState::new(new_active_id, format_version, &header_bytes);
+        *active_hash.lock().unwrap() = SegmentHashState::new(
+            new_active_id,
+            if use_footer { 3 } else { format_version },
+            &header_bytes,
+        );
+        footer_state.lock().unwrap().enabled = use_footer;
         active_segment_v2.store(format_version == 2, Ordering::SeqCst);
         snapshot_requested.store(true, Ordering::SeqCst);
         info!("Rolled over to new active segment: {}", new_active_id);
@@ -6411,6 +6796,40 @@ fn execute_batch_append(
             batch_last_seq,
             batch_frame_count,
         );
+    }
+
+    // Record a key-identity token for every frame (including tombstones) so the
+    // footer written at seal can identify keys without decrypting metadata.
+    if footer_state.lock().unwrap().enabled {
+        let mut entries = Vec::with_capacity(batch_records_to_add.len());
+        let mut off = current_offset;
+        for (record, frame_len, ..) in &batch_records_to_add {
+            let start = (off - current_offset) as usize;
+            let end = start.saturating_add(*frame_len as usize);
+            if end <= frame_buf.len() {
+                let frame = &frame_buf[start..end];
+                let flags = frame[17];
+                if flags & FLAG_ENCRYPTED_METADATA != 0
+                    && let Some(cipher) = cipher
+                    && let Some(key_index) = cipher.key_index(&frame[26..])
+                {
+                    let index_key = IndexKey::new(
+                        &record.namespace,
+                        &record.stream_name,
+                        record.key.as_bytes(),
+                    )?;
+                    if let Some(token) = cipher.footer_token(key_index, index_key.as_bytes()) {
+                        entries.push(footer::FooterEntry {
+                            seq_id: record.sequence_id,
+                            key_index,
+                            token,
+                        });
+                    }
+                }
+            }
+            off += *frame_len;
+        }
+        footer_state.lock().unwrap().entries.extend(entries);
     }
 
     let mut offset_acc = current_offset;
@@ -7364,6 +7783,7 @@ mod ack_tests {
             false,
             None,
             &Arc::new(Mutex::new(SegmentHashState::empty(2))),
+            &Arc::new(Mutex::new(FooterState::default())),
             &Arc::new(AtomicBool::new(false)),
         )
         .unwrap();

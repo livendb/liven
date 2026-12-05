@@ -1587,6 +1587,18 @@ impl Cipher for OpenedCrypto {
         }
     }
 
+    fn footer_token(&self, key_index: u32, index_key: &[u8]) -> Option<[u8; 16]> {
+        let dek = self.dek_by_index(key_index).ok()?;
+        let mut okm = [0u8; 32];
+        hkdf::Hkdf::<sha2::Sha256>::new(None, dek.dek.as_ref())
+            .expand(b"liven/footer/v1", &mut okm)
+            .ok()?;
+        let hash = blake3::keyed_hash(&okm, index_key);
+        let mut token = [0u8; 16];
+        token.copy_from_slice(&hash.as_bytes()[..16]);
+        Some(token)
+    }
+
     fn shred_tenant(&self, tenant: &str) -> crate::error::Result<()> {
         self.registry
             .shred(tenant)
