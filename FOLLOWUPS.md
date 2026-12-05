@@ -224,10 +224,11 @@ Integrity increment 1 ships `segment_sealed`, `compacted` and
 
 ## Phase 2, increment 3 — footer follow-ups
 
-- **Salvage segments do not carry footer tokens yet.** `write_salvage_segment`
-  writes a v2 segment even when the salvaged frames have encrypted metadata, so
-  a later `--repair` on that segment falls back to `--accept-stale-risk`. Copy
-  the source footer entries for the salvaged sequence ids and write a v3 footer.
+- **Footer-gap enforcement is count-based.** When `entries == frame_count`, the
+  set of sequence ids is trusted; a swap that keeps the count equal is caught by
+  the manifest content hash / background scrub, not at open. A strict
+  per-frame check would require scanning every v3 segment on open and defeat
+  the snapshot fast path; revisit if the threat model changes.
 - **Footer rewrite rescans the truncated segment** to enumerate surviving frames
   and hashes it again. `--repair` is offline, so this is acceptable; a streaming
   frame index would avoid the second read.

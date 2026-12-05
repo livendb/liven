@@ -36,6 +36,11 @@ const ENTRY_LEN: usize = 8 + 4 + TOKEN_LEN;
 const CRC_LEN: usize = 4;
 const MIN_BODY_LEN: usize = HEADER_LEN + CRC_LEN;
 
+/// Encoded footer length for `entry_count` tokens (body + trailer).
+pub fn encoded_len(entry_count: usize) -> usize {
+    HEADER_LEN + entry_count * ENTRY_LEN + CRC_LEN + TRAILER_LEN
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FooterEntry {
     pub seq_id: u64,

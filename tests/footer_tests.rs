@@ -1,8 +1,9 @@
 //! Sealed-segment footer tests (Phase 2, increment 3a).
-#![cfg(all(feature = "crypto", feature = "test-hooks"))]
+#![cfg(all(feature = "crypto", feature = "test-hooks", feature = "integrity"))]
 
 use liven::cipher::EncryptionMode;
 use liven::crypto::{MasterKey, MasterKeyConfig, open};
+use liven::integrity::{IntegrityLevel, IntegrityOptions, VerifyOnOpen, init_signing_key};
 use liven::storage::{RecoveryMode, StorageEngine, StorageOptions};
 use liven::types::DataValue;
 use std::collections::HashMap;
@@ -40,6 +41,35 @@ fn open_meta(dir: &Path, key: &Path, segment_size: u64) -> StorageEngine {
     options(dir, key, segment_size, true)
         .open()
         .expect("open metadata-encrypted database")
+}
+
+fn tamper_options(anchor: &Path, signing: Option<&Path>) -> IntegrityOptions {
+    IntegrityOptions {
+        enabled: true,
+        level: IntegrityLevel::TamperEvidence,
+        anchor_interval: 100,
+        external_anchor_path: Some(anchor.to_path_buf()),
+        require_external_anchor: true,
+        signing_key_path: signing.map(Path::to_path_buf),
+        signing_key_env: None,
+        vault_signing: None,
+        bootstrap: true,
+        verify_on_open: VerifyOnOpen::Cheap,
+        scrub: true,
+        warn_only_read_only: true,
+    }
+}
+
+fn open_meta_tamper(
+    dir: &Path,
+    key: &Path,
+    signing: Option<&Path>,
+    anchor: &Path,
+    segment_size: u64,
+) -> Result<StorageEngine, liven::error::LivenError> {
+    options(dir, key, segment_size, true)
+        .integrity(tamper_options(anchor, signing))
+        .open()
 }
 
 fn segment_files(dir: &Path) -> Vec<PathBuf> {
@@ -401,6 +431,254 @@ fn repair_rewrites_footer_for_surviving_frames_and_rebaselines() {
         }
     }
     assert!(present >= 29, "too many keys lost after repair: {present}");
+}
+
+fn footer_entry_count(path: &Path) -> u64 {
+    let bytes = fs::read(path).unwrap();
+    if !has_footer(path) {
+        return 0;
+    }
+    let start = frame_end(&bytes);
+    // Body: magic[8] version[2] flags[2] token_len[1] reserved[3] segment[8]
+    // frame_count[8] frames_hash[32] entry_count[8].
+    u64::from_be_bytes(bytes[start + 64..start + 72].try_into().unwrap())
+}
+
+#[test]
+fn salvage_output_carries_footer_tokens() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let key = root.path().join("master.key");
+    MasterKey::generate().save(&key).unwrap();
+
+    {
+        let engine = open_meta(&data, &key, 512);
+        write_keys(&engine, "k", 16);
+    }
+    let first = segment_files(&data).into_iter().next().unwrap();
+    assert!(has_footer(&first));
+
+    // Corrupt the first frame's payload: the valid frames after it are stranded
+    // and must be salvaged into a new segment.
+    let mut bytes = fs::read(&first).unwrap();
+    let payload_len = u32::from_be_bytes(bytes[82..86].try_into().unwrap()) as usize;
+    bytes[64 + 26 + payload_len / 2] ^= 0xff;
+    fs::write(&first, &bytes).unwrap();
+
+    let cipher = open(
+        &data,
+        &MasterKeyConfig {
+            path: Some(key.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let report = StorageEngine::repair_with_options(
+        &data,
+        512,
+        liven::storage::RepairOptions {
+            recovery_mode: RecoveryMode::Repair,
+            cipher: Some(Arc::new(cipher)),
+            accept_stale_risk: false,
+            encrypt_metadata: true,
+            integrity: liven::integrity::IntegrityOptions::default(),
+        },
+    )
+    .expect("repair should salvage the stranded frames");
+    assert!(
+        !report.salvage_segments.is_empty(),
+        "expected a salvage segment"
+    );
+    assert!(report.salvaged_frames > 0);
+
+    let mut total_entries = 0u64;
+    for (_, path) in &report.salvage_segments {
+        assert_eq!(header_version(path), 3, "salvage output must be v3");
+        assert!(has_footer(path), "salvage output must carry a footer");
+        total_entries += footer_entry_count(path);
+    }
+    assert_eq!(
+        total_entries as usize, report.salvaged_frames,
+        "salvage footer must cover the salvaged frames"
+    );
+}
+
+fn footer_tamper_child() {
+    let Ok(dir) = std::env::var("FOOTER_DIR") else {
+        return;
+    };
+    let key = std::env::var("FOOTER_KEY").expect("FOOTER_KEY");
+    let signing = std::env::var("FOOTER_SIGNING").expect("FOOTER_SIGNING");
+    let anchor = std::env::var("FOOTER_ANCHOR").expect("FOOTER_ANCHOR");
+    let engine = open_meta_tamper(
+        Path::new(&dir),
+        Path::new(&key),
+        Some(Path::new(&signing)),
+        Path::new(&anchor),
+        512,
+    )
+    .expect("open tamper-level encrypted database");
+    engine
+        .append(STREAM, "before", DataValue::String("v".into()), false)
+        .unwrap();
+    write_keys(&engine, "pad", 40);
+}
+
+#[test]
+fn footer_tamper_child_entrypoint() {
+    footer_tamper_child();
+}
+
+fn spawn_footer_tamper_child(
+    dir: &Path,
+    key: &Path,
+    signing: &Path,
+    anchor: &Path,
+    point: &str,
+) -> std::process::ExitStatus {
+    let exe = std::env::current_exe().unwrap();
+    Command::new(exe)
+        .arg("--exact")
+        .arg("footer_tamper_child_entrypoint")
+        .arg("--nocapture")
+        .env("FOOTER_DIR", dir)
+        .env("FOOTER_KEY", key)
+        .env("FOOTER_SIGNING", signing)
+        .env("FOOTER_ANCHOR", anchor)
+        .env("LIVEN_TEST_CRASH_POINT", point)
+        .output()
+        .expect("spawn tamper footer crash child")
+        .status
+}
+
+fn tamper_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let master = root.path().join("master.key");
+    MasterKey::generate().save(&master).unwrap();
+    let signing = root.path().join("integrity.key");
+    init_signing_key(&signing, None).unwrap();
+    let anchor = root.path().join("latest.anchor");
+    (root, data, master, signing, anchor)
+}
+
+#[test]
+fn tamper_recovery_seal_completes_and_is_signed() {
+    let (_root, data, master, signing, anchor) = tamper_fixture();
+    let status =
+        spawn_footer_tamper_child(&data, &master, &signing, &anchor, "rollover_after_footer");
+    assert!(!status.success(), "crash point not reached");
+
+    // Reopening with the signing key completes the seal and verifies the anchor
+    // signature chain.
+    let engine = open_meta_tamper(&data, &master, Some(&signing), &anchor, 512)
+        .expect("recovery_seal must succeed with the signing key");
+    assert!(engine.get(STREAM, "before").unwrap().is_some());
+    drop(engine);
+
+    let manifest = fs::read_to_string(data.join("integrity.log")).unwrap();
+    assert!(
+        manifest.contains("\"recovery_seal\""),
+        "recovery_seal event missing: {manifest}"
+    );
+    let anchor_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&anchor).unwrap()).unwrap();
+    assert!(
+        anchor_json["signature"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "external anchor is not signed: {anchor_json}"
+    );
+}
+
+#[test]
+fn tamper_recovery_seal_without_signing_key_fails_closed() {
+    let (_root, data, master, signing, anchor) = tamper_fixture();
+    let status =
+        spawn_footer_tamper_child(&data, &master, &signing, &anchor, "rollover_after_footer");
+    assert!(!status.success(), "crash point not reached");
+
+    let err = match open_meta_tamper(&data, &master, None, &anchor, 512) {
+        Ok(_) => panic!("tamper-level recovery_seal must fail without the signing key"),
+        Err(e) => e,
+    };
+    let message = err.to_string().to_lowercase();
+    assert!(
+        message.contains("sign"),
+        "error must explain the missing signing key: {err}"
+    );
+}
+
+#[test]
+fn footer_gap_for_a_live_key_fails_closed_on_open_and_repair() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let key = root.path().join("master.key");
+    MasterKey::generate().save(&key).unwrap();
+
+    {
+        let engine = open_meta(&data, &key, 512);
+        write_keys(&engine, "k", 16);
+    }
+    let first = segment_files(&data).into_iter().next().unwrap();
+    assert!(has_footer(&first));
+
+    // Drop the last footer entry without dropping its frame: a genuine gap.
+    let bytes = fs::read(&first).unwrap();
+    let start = frame_end(&bytes);
+    let body_end = bytes.len() - 8;
+    let body = &bytes[start..body_end];
+    let entry_count = u64::from_be_bytes(body[64..72].try_into().unwrap()) as usize;
+    assert!(entry_count > 0);
+    let mut new_body = Vec::new();
+    new_body.extend_from_slice(&body[..64]);
+    new_body.extend_from_slice(&((entry_count as u64 - 1).to_be_bytes()));
+    new_body.extend_from_slice(&body[72..72 + (entry_count - 1) * 28]);
+    let crc = crc32fast::hash(&new_body);
+    new_body.extend_from_slice(&crc.to_be_bytes());
+    let total = new_body.len() + 8;
+    let mut out = bytes[..start].to_vec();
+    out.extend_from_slice(&new_body);
+    out.extend_from_slice(&(total as u32).to_be_bytes());
+    out.extend_from_slice(TRAILER);
+    fs::write(&first, &out).unwrap();
+
+    let err = match options(&data, &key, 512, true).open() {
+        Ok(_) => panic!("a footer gap for a live key must fail closed on open"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("missing an entry"),
+        "open error must name the gap: {err}"
+    );
+
+    let cipher = open(
+        &data,
+        &MasterKeyConfig {
+            path: Some(key.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let err = StorageEngine::repair_with_options(
+        &data,
+        512,
+        liven::storage::RepairOptions {
+            recovery_mode: RecoveryMode::Repair,
+            cipher: Some(Arc::new(cipher)),
+            accept_stale_risk: false,
+            encrypt_metadata: true,
+            integrity: liven::integrity::IntegrityOptions::default(),
+        },
+    )
+    .expect_err("repair must report the footer gap");
+    assert!(
+        err.to_string().contains("missing an entry"),
+        "repair error must name the gap: {err}"
+    );
 }
 
 fn footer_crash_child() {

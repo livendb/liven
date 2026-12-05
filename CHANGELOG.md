@@ -182,6 +182,17 @@ defer the migration.
   Footer-bearing segments no longer require `--accept-stale-risk`. Truncating a
   sealed v3 segment rewrites the footer for the surviving frames, and the
   rebaseline pass records the new length and content hash.
+- **Salvage** copies footer entries from the source footer for the salvaged
+  frames and writes a v3 footer. It writes through a temp file + rename and
+  falls back to a v2 output when the source footer did not survive, so it never
+  exposes a `FOOTER_PLANNED` header without a footer. `RepairOptions` lets
+  offline repair know `encrypt_metadata` (CLI uses the configured value).
+  Encrypted-metadata frames are now valid resync points (CRC still verifies the
+  boundary).
+- **Footer invariant:** a frame without a footer entry must belong to a shredded
+  key index; any other gap fails closed on open and is reported by repair.
+  (The check runs whenever `entries < frame_count`; a same-count sequence swap
+  is caught by the manifest content hash / background scrub instead.)
 - Repair rebaselining now skips the active segment (it has no stable seal).
 - Tests: `tests/footer_tests.rs` (v3 round-trip, no-footer back-compat, active
   v3, partial-footer truncation, sealed-v3-missing-footer, and the footer/seal

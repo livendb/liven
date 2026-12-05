@@ -99,6 +99,17 @@ pub struct RecoveryReport {
     pub had_issues: bool,
 }
 
+/// Options for an offline repair pass.
+#[derive(Clone)]
+pub struct RepairOptions {
+    pub recovery_mode: RecoveryMode,
+    pub cipher: Option<Arc<dyn Cipher>>,
+    pub accept_stale_risk: bool,
+    /// Encrypt metadata in salvaged/rewritten segments, matching the data.
+    pub encrypt_metadata: bool,
+    pub integrity: IntegrityOptions,
+}
+
 pub(crate) mod derived_index;
 pub(crate) mod footer;
 #[allow(unsafe_code)]
@@ -1502,9 +1513,29 @@ impl StorageEngine {
         accept_stale_risk: bool,
         integrity_options: IntegrityOptions,
     ) -> crate::error::Result<RecoveryReport> {
+        Self::repair_with_options(
+            data_dir,
+            max_segment_size,
+            RepairOptions {
+                recovery_mode: mode,
+                cipher,
+                accept_stale_risk,
+                encrypt_metadata: false,
+                integrity: integrity_options,
+            },
+        )
+    }
+
+    /// Offline repair with full options, including `encrypt_metadata` so
+    /// salvage and footer rewrites use the same format as the data.
+    pub fn repair_with_options<P: AsRef<Path>>(
+        data_dir: P,
+        max_segment_size: u64,
+        options: RepairOptions,
+    ) -> crate::error::Result<RecoveryReport> {
         let path = data_dir.as_ref().to_path_buf();
         ensure_data_dir(&path)?;
-        let integrity_open = Integrity::open(&path, &integrity_options)?;
+        let integrity_open = Integrity::open(&path, &options.integrity)?;
         let integrity = integrity_open.manager;
         let integrity_status = Arc::new(RwLock::new(integrity_open.status));
 
@@ -1571,13 +1602,17 @@ impl StorageEngine {
             frames_read: AtomicU64::new(0),
             commit_drain_window_us: 5000,
             commit_max_batch_size: 2048,
-            recovery_mode: mode,
+            recovery_mode: options.recovery_mode,
             format_version: 2,
-            encryption_mode: EncryptionMode::Off,
-            encrypt_metadata: false,
-            accept_stale_risk,
+            encryption_mode: if options.cipher.is_some() {
+                EncryptionMode::On
+            } else {
+                EncryptionMode::Off
+            },
+            encrypt_metadata: options.encrypt_metadata,
+            accept_stale_risk: options.accept_stale_risk,
             scan_pool: None,
-            cipher,
+            cipher: options.cipher,
             active_segment_v2: Arc::new(AtomicBool::new(false)),
             lock_timeout_secs: 5,
             recovery_report: None,
@@ -1754,6 +1789,24 @@ impl StorageEngine {
                 }
             }
         }
+        // A footer gap needs frame-level validation, which the fast path skips.
+        // Fall back to the full scan so `validate_footer_gap` can run.
+        for (id, path) in segments {
+            if replay.contains(id) {
+                continue;
+            }
+            let Ok(file) = File::open(path) else {
+                return None;
+            };
+            let Ok(len) = file.metadata().map(|m| m.len()) else {
+                return None;
+            };
+            if let Ok(Some((parsed, _))) = read_segment_footer(&file, len)
+                && (parsed.entries.len() as u64) < parsed.frame_count
+            {
+                return None;
+            }
+        }
         Some(SnapshotReplayPlan { active_id, replay })
     }
 
@@ -1894,6 +1947,7 @@ impl StorageEngine {
                                 "segment {segment_id} footer has more tokens than frames"
                             )));
                         }
+                        self.validate_footer_gap(&file, *segment_id, start, &parsed)?;
                         scan_end = start;
                         has_footer = true;
                         closed_normals.insert(*segment_id);
@@ -3039,6 +3093,60 @@ impl StorageEngine {
         FooterKeyLookup::NotIndexed
     }
 
+    /// A footer may omit an entry only when the frame's key was shredded. Any
+    /// other gap is corruption: fail closed (repair surfaces the same error).
+    fn validate_footer_gap(
+        &self,
+        file: &File,
+        segment_id: u64,
+        footer_start: u64,
+        footer: &footer::Footer,
+    ) -> crate::error::Result<()> {
+        if footer.entries.len() as u64 >= footer.frame_count {
+            return Ok(());
+        }
+        let entry_seqs: HashSet<u64> = footer.entries.iter().map(|e| e.seq_id).collect();
+        let Some(cipher) = self.cipher.as_deref() else {
+            return Err(LivenError::Integrity(format!(
+                "segment {segment_id}: footer has missing entries and no cipher is configured"
+            )));
+        };
+        let mut offset = SEGMENT_HEADER_LEN;
+        let mut header = [0u8; 26];
+        while offset + 26 <= footer_start {
+            if file.read_exact_at(&mut header, offset).is_err() {
+                break;
+            }
+            let seq_id = u64::from_be_bytes(header[..8].try_into().unwrap());
+            let flags = header[17];
+            let payload_len = u32::from_be_bytes(header[18..22].try_into().unwrap()) as u64;
+            let frame_len = 26 + payload_len;
+            if offset + frame_len > footer_start {
+                break;
+            }
+            if !entry_seqs.contains(&seq_id) {
+                if flags & FLAG_ENCRYPTED_METADATA == 0 {
+                    return Err(LivenError::Integrity(format!(
+                        "segment {segment_id}: footer is missing an entry for live frame {seq_id}"
+                    )));
+                }
+                let mut payload = vec![0u8; payload_len as usize];
+                if file.read_exact_at(&mut payload, offset + 26).is_err() {
+                    return Err(LivenError::Integrity(format!(
+                        "segment {segment_id}: could not read frame {seq_id} to check its footer entry"
+                    )));
+                }
+                if !cipher.key_shredded(&payload) {
+                    return Err(LivenError::Integrity(format!(
+                        "segment {segment_id}: footer is missing an entry for live frame {seq_id} (key is not shredded)"
+                    )));
+                }
+            }
+            offset += frame_len;
+        }
+        Ok(())
+    }
+
     /// After truncating a sealed v3 segment, write a fresh footer for the
     /// surviving frames. Tokens are copied from the original footer (never
     /// recomputed or decrypted); `frames_hash` covers the new header+frames.
@@ -3187,12 +3295,17 @@ impl StorageEngine {
 
             let mut truncate_to: Option<u64> = None;
             let mut truncate_marker: Option<PathBuf> = None;
+            // Frame scanning must stop at the footer; the physical length still
+            // drives truncation/backup accounting below.
+            let frame_end = original_footer
+                .as_ref()
+                .map_or(tear.file_len, |(_, start)| *start);
 
             match self.handle_tear(
                 tear.segment_id,
                 &path,
                 &file,
-                tear.file_len,
+                frame_end,
                 tear.offset,
                 tear.max_seq_in_prefix,
                 is_active,
@@ -3530,12 +3643,44 @@ impl StorageEngine {
         frames: &[StrandedFrame],
         report: &mut RecoveryReport,
     ) -> crate::error::Result<(u64, PathBuf)> {
+        // Salvage carries footer tokens only when the source footer survived. If
+        // it did not, the output is a plain v2 segment: a v3 header without a
+        // footer (or with an unverifiable gap) is never written.
+        let source_len = file.metadata().map_err(LivenError::Io)?.len();
+        let source_footer = read_segment_footer(file, source_len).ok().flatten();
+        let use_footer = self.format_version == 2
+            && self.encrypt_metadata
+            && self.cipher.is_some()
+            && source_footer.is_some();
         let header_len = if self.format_version == 2 {
             SEGMENT_HEADER_LEN
         } else {
             0
         };
-        let total_len: u64 = header_len + frames.iter().map(|f| f.len).sum::<u64>();
+
+        // Pair each salvaged frame with the token from the source footer, keyed
+        // by sequence id. Tokens are copied verbatim, never recomputed.
+        let mut entries: Vec<footer::FooterEntry> = Vec::new();
+        if use_footer && let Some((parsed, _)) = &source_footer {
+            let mut header = [0u8; 26];
+            for frame in frames {
+                if file.read_exact_at(&mut header, frame.offset).is_err() {
+                    continue;
+                }
+                let seq_id = u64::from_be_bytes(header[..8].try_into().unwrap());
+                if let Some(entry) = parsed.entries.iter().find(|e| e.seq_id == seq_id) {
+                    entries.push(*entry);
+                }
+            }
+        }
+
+        let frames_len: u64 = frames.iter().map(|f| f.len).sum();
+        let footer_len = if use_footer {
+            footer::encoded_len(entries.len()) as u64
+        } else {
+            0
+        };
+        let total_len = header_len + frames_len + footer_len;
         let marker = salvage_marker_path(source, tear_offset);
         let existing = read_salvage_marker(&marker);
 
@@ -3551,15 +3696,31 @@ impl StorageEngine {
 
         write_salvage_marker(&marker, target_id, total_len)?;
         if !reuse {
+            // Write to a non-segment temp file and rename after the footer is
+            // fsynced, so a crash can never expose a v3 header without a footer.
+            let tmp_path = self
+                .data_dir
+                .join(format!("{:020}.liven.salvage-tmp", target_id));
             let mut out = OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(true)
-                .open(&target_path)
+                .open(&tmp_path)
                 .map_err(LivenError::Io)?;
-            pl_create(&target_path);
+            pl_create(&tmp_path);
+            let mut hasher = blake3::Hasher::new();
             if self.format_version == 2 {
-                let header = SegmentHeaderV2::new(target_id).encode();
+                let header = if use_footer {
+                    SegmentHeaderV2::versioned(
+                        target_id,
+                        SEGMENT_VERSION_V3,
+                        SEGMENT_FLAG_FOOTER_PLANNED,
+                    )
+                } else {
+                    SegmentHeaderV2::new(target_id)
+                }
+                .encode();
+                hasher.update(&header);
                 out.write_all(&header).map_err(LivenError::Io)?;
             }
             let mut buf = vec![0u8; 64 * 1024];
@@ -3569,11 +3730,25 @@ impl StorageEngine {
                     let n = std::cmp::min(buf.len() as u64, frame.len - read) as usize;
                     file.read_exact_at(&mut buf[..n], frame.offset + read)
                         .map_err(LivenError::Io)?;
+                    hasher.update(&buf[..n]);
                     out.write_all(&buf[..n]).map_err(LivenError::Io)?;
                     read += n as u64;
                 }
             }
+            if use_footer {
+                let parsed = footer::Footer {
+                    segment_id: target_id,
+                    frame_count: frames.len() as u64,
+                    frames_hash: *hasher.finalize().as_bytes(),
+                    entries,
+                };
+                let bytes = parsed.encode();
+                debug_assert_eq!(bytes.len() as u64, footer_len);
+                out.write_all(&bytes).map_err(LivenError::Io)?;
+            }
             out.sync_all().map_err(LivenError::Io)?;
+            fs::rename(&tmp_path, &target_path).map_err(LivenError::Io)?;
+            pl_write(&target_path, 0, total_len);
             pl_sync(&target_path, total_len);
             test_crash_point("repair_after_salvage_write");
             sync_data_dir(&self.data_dir).map_err(LivenError::Io)?;
@@ -5537,8 +5712,11 @@ fn header_shape_plausible(header: &[u8; 26], now_ms: i64) -> Option<(u64, i64, u
     // Flags that may legitimately appear on disk. 0x04 (FLAG_TRASH_MARKER) is
     // an executor-only in-memory bit and is deliberately excluded so a resync
     // never mistakes garbage for a frame.
-    const WRITTEN_FLAGS: u8 =
-        FLAG_ACTIVE | FLAG_TOMBSTONE | FLAG_ENCRYPTED_PAYLOAD | FLAG_PAYLOAD_V2;
+    const WRITTEN_FLAGS: u8 = FLAG_ACTIVE
+        | FLAG_TOMBSTONE
+        | FLAG_ENCRYPTED_PAYLOAD
+        | FLAG_ENCRYPTED_METADATA
+        | FLAG_PAYLOAD_V2;
     let has_state = flags & (FLAG_ACTIVE | FLAG_TOMBSTONE);
     if seq_id == 0
         || !is_plausible_timestamp(timestamp, now_ms)
@@ -5581,48 +5759,56 @@ fn validate_frame_at(
     if file.read_exact_at(&mut header, offset).is_err() {
         return Ok(None);
     }
-    let Some((seq_id, _ts, _tag, _flags, payload_len, declared_crc)) =
+    let Some((seq_id, _ts, _tag, flags, payload_len, declared_crc)) =
         plausible_header(&header, offset, file_len, now_ms)
     else {
         return Ok(None);
     };
 
-    // Read only the structural prefix: stream_len, stream, key_len.
-    let mut len_buf = [0u8; 2];
-    if file.read_exact_at(&mut len_buf, offset + 26).is_err() {
-        return Ok(None);
-    }
-    let stream_len = u16::from_be_bytes(len_buf) as u64;
-    if 4 + stream_len > payload_len {
-        return Ok(None);
-    }
-    let mut prefix = vec![0u8; (4 + stream_len) as usize];
-    if file.read_exact_at(&mut prefix, offset + 26).is_err() {
-        return Ok(None);
-    }
-    let key_len = u16::from_be_bytes([
-        prefix[(2 + stream_len) as usize],
-        prefix[(3 + stream_len) as usize],
-    ]) as u64;
-    if 4 + stream_len + key_len > payload_len {
-        return Ok(None);
-    }
-    let stream_bytes = &prefix[2..(2 + stream_len) as usize];
-    if std::str::from_utf8(stream_bytes).is_err() {
-        return Ok(None);
-    }
-    let mut key = vec![0u8; key_len as usize];
-    if file
-        .read_exact_at(&mut key, offset + 26 + 4 + stream_len)
-        .is_err()
-    {
-        return Ok(None);
-    }
-    let Ok(key_str) = std::str::from_utf8(&key) else {
-        return Ok(None);
-    };
-    if crate::storage::key::StreamKey::from_str(key_str).is_err() {
-        return Ok(None);
+    if flags & FLAG_ENCRYPTED_METADATA != 0 {
+        // The payload is an envelope whose metadata cannot be parsed without the
+        // key. Its length and CRC still identify a valid frame boundary.
+        if payload_len < (ENVELOPE_PREFIX_LEN + AEAD_TAG_LEN) as u64 {
+            return Ok(None);
+        }
+    } else {
+        // Read only the structural prefix: stream_len, stream, key_len.
+        let mut len_buf = [0u8; 2];
+        if file.read_exact_at(&mut len_buf, offset + 26).is_err() {
+            return Ok(None);
+        }
+        let stream_len = u16::from_be_bytes(len_buf) as u64;
+        if 4 + stream_len > payload_len {
+            return Ok(None);
+        }
+        let mut prefix = vec![0u8; (4 + stream_len) as usize];
+        if file.read_exact_at(&mut prefix, offset + 26).is_err() {
+            return Ok(None);
+        }
+        let key_len = u16::from_be_bytes([
+            prefix[(2 + stream_len) as usize],
+            prefix[(3 + stream_len) as usize],
+        ]) as u64;
+        if 4 + stream_len + key_len > payload_len {
+            return Ok(None);
+        }
+        let stream_bytes = &prefix[2..(2 + stream_len) as usize];
+        if std::str::from_utf8(stream_bytes).is_err() {
+            return Ok(None);
+        }
+        let mut key = vec![0u8; key_len as usize];
+        if file
+            .read_exact_at(&mut key, offset + 26 + 4 + stream_len)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let Ok(key_str) = std::str::from_utf8(&key) else {
+            return Ok(None);
+        };
+        if crate::storage::key::StreamKey::from_str(key_str).is_err() {
+            return Ok(None);
+        }
     }
 
     // CRC the whole payload in chunks without materializing it.

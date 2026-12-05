@@ -659,13 +659,16 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 let integrity_options = config
                     .integrity_options()
                     .map_err(|e| format!("integrity: {e}"))?;
-                let report = storage::StorageEngine::repair_with_cipher_and_integrity(
+                let report = storage::StorageEngine::repair_with_options(
                     data_directory,
                     max_segment_size as u64,
-                    storage::RecoveryMode::Repair,
-                    cipher,
-                    args.contains(&"--accept-stale-risk".to_string()),
-                    integrity_options,
+                    storage::RepairOptions {
+                        recovery_mode: storage::RecoveryMode::Repair,
+                        cipher,
+                        accept_stale_risk: args.contains(&"--accept-stale-risk".to_string()),
+                        encrypt_metadata: config.security.encryption.encrypt_metadata,
+                        integrity: integrity_options,
+                    },
                 )?;
 
                 println!("\n=== Repair Report ===");
