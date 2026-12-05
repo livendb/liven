@@ -67,6 +67,15 @@ pub struct StorageConfig {
     /// hatch that keeps writing headerless segments. Both are always readable.
     #[serde(default = "default_format_version")]
     pub format_version: u8,
+    /// How often to write an index snapshot, in seconds. `0` disables the
+    /// periodic snapshot thread (snapshots are still written after rollover,
+    /// compaction and retention). Default: 600.
+    #[serde(default = "default_snapshot_interval_secs")]
+    pub snapshot_interval_secs: u64,
+}
+
+fn default_snapshot_interval_secs() -> u64 {
+    600
 }
 
 fn default_format_version() -> u8 {
@@ -848,6 +857,7 @@ impl AppConfig {
                 max_segment_size_mb: max_segment_mb,
                 sync_mode: "always".to_string(),
                 format_version: 2,
+                snapshot_interval_secs: 600,
             },
             limits: LimitsConfig {
                 max_concurrent_streams: max_streams,
@@ -1185,5 +1195,23 @@ mod path_resolution_tests {
         );
 
         assert!(!data.join("liven.key").exists());
+    }
+}
+
+#[cfg(test)]
+mod snapshot_config_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_interval_defaults_to_600_and_zero_disables() {
+        let cfg: StorageConfig =
+            serde_json::from_str(r#"{"data_directory":"./d","max_segment_size_mb":16}"#).unwrap();
+        assert_eq!(cfg.snapshot_interval_secs, 600);
+
+        let cfg: StorageConfig = serde_json::from_str(
+            r#"{"data_directory":"./d","max_segment_size_mb":16,"snapshot_interval_secs":0}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.snapshot_interval_secs, 0);
     }
 }

@@ -224,8 +224,9 @@ Integrity increment 1 ships `segment_sealed`, `compacted` and
 
 ## Phase 2, increment 2 — snapshot follow-ups
 
-Index snapshots shipped as sealed-prefix snapshots (`snapshots/index-*.snap`).
-Deferred:
+Index snapshots ship as **cut-based** snapshots (`snapshots/index-*.snap`,
+format version 2). Open skips sealed segments whose manifest `last_seq` is at or
+below the watermark. Deferred / notes:
 
 1. **Snapshot restore does not yet go through `DerivedIndex::watermark()` /
    `rebuild_from()`.** `install_snapshot` writes the skipmap and timestamp
@@ -234,12 +235,18 @@ Deferred:
    `watermark()` the single source of truth for the cut.
 2. **`DerivedIndex::{watermark, rebuild_from}` are `#[allow(dead_code)]`.**
    They have no callers until (1); remove the attribute then.
-3. **Snapshot cadence is hardcoded** to 600 s in `embed.rs` and `cli.rs` (and
-   once per rollover/compaction/retention). Add `storage.snapshot_interval` to
-   config before release.
-4. **Snapshots are not yet tied to the integrity manifest's segment-set cut**
-   beyond the `segment_set_hash` and the `snapshot` event. Backup/restore will
-   need the snapshot watermark and the manifest cut to agree.
-5. **Large-snapshot write cost** is not benchmarked; `write_snapshot` holds
-   `maintenance_lock` then `active_file` while cloning the index. Measure and
-   consider streaming the payload at 1M+ live keys.
+3. **Fast open needs integrity.** `snapshot_replay_plan` requires an integrity
+   manifest and `verify_on_open != off`, and is disabled in `EncryptionMode::Required`
+   (which audits remaining plaintext frames). Otherwise recovery uses the
+   scan-and-skip path (correct, slower). Documented in `docs/integrity.md`.
+4. **Snapshots are not yet tied to the backup/PITR manifests** beyond the
+   `segment_set_hash` and the `snapshot` event. Backup/restore will need the
+   snapshot watermark and the manifest cut to agree.
+5. **Snapshot write now takes only a brief barrier**, but still holds
+   `maintenance_lock` (so compaction/retention wait) and clones the index while
+   writing. Measured at 1M keys: concurrent snapshots add no write tail (max
+   23.7 ms vs 25.7 ms control). Streaming the payload for multi-million-key
+   snapshots is still future work.
+6. **`snapshot_interval_secs` is now configurable** (`[storage]` and
+   `LivenConfig`; `0` disables the periodic thread). Rollover/compaction/retention
+   snapshots are unaffected.

@@ -73,35 +73,46 @@ are unlinked.
 
 ## Index snapshots
 
-A snapshot stores the primary index entries and per-stream timestamp-index
-entries whose `LogPointer` lives in a **sealed** segment. The active segment is
-deliberately omitted, so recovery installs the snapshot and then replays the
-active tail. This keeps a snapshot independent of the in-flight segment and
-means a snapshot never has to reason about frames that can still be appended.
+A snapshot records the live primary index and the matching per-stream timestamp
+entries as of a **cut**: the highest sequence id already applied to the index.
+The cut is taken under a brief `active_file` barrier; the index is then iterated
+without blocking writes, keeping entries with `seq_id <= cut`. Entries written
+after the cut are excluded and replayed from the log.
 
-- **Format:** `LIVSNAP1`, a 112-byte header (magic, version, flags, suite,
-  watermark, created time, highest timestamp, segment-set hash, payload
-  length/CRC32/BLAKE3, header CRC) followed by the payload. A snapshot is
-  rejected (and recovery falls back to a full replay) if the CRC, BLAKE3, magic,
-  version or required source segments do not check out. A bad snapshot never
-  prevents the engine from opening.
+- **Format:** `LIVSNAP1`, header version 2, 112-byte header (magic, version,
+  flags, suite, watermark, created time, highest timestamp, segment-set hash,
+  payload length/CRC32/BLAKE3, header CRC) plus a payload that begins with the
+  active segment id. Version-1 snapshots are discarded and rebuilt.
+- **Active segment:** the segment that was active at the cut keeps accepting
+  appends, so its length is **excluded** from the segment-set hash; only its
+  existence is checked. Every other referenced segment is immutable and is
+  covered by the hash (existence + recorded length + manifest content hash).
 - **Encryption:** when the engine encrypts writes, the payload is encrypted with
   the frame cipher under the purpose string `liven/snapshot`; the segment-set
   hash is the associated data. The header stays cleartext so an invalid
   snapshot can be detected without a key.
-- **Triggers:** after a segment rollover (requested by the flusher), after
-  compaction and retention, and periodically. `StorageEngine::write_snapshot()`
-  is public for an explicit cut; `start_snapshot_thread(interval)` enables the
-  periodic/rollover path (the embedded `Liven` and the server use 600 s).
+- **Triggers:** segment rollover, compaction, retention, and a periodic thread
+  (`storage.snapshot_interval_secs`, default 600; `0` disables the periodic
+  thread). `StorageEngine::write_snapshot()` writes an explicit cut, and
+  `start_snapshot_thread(interval)` enables the periodic/rollover path.
   Snapshots are **not** written on shutdown: a shutdown snapshot would let a
   later open skip replaying sealed segments and therefore miss corruption
   introduced after sealing.
-- **Recovery:** in `RecoveryMode::Default`, the newest valid snapshot is loaded
-  and frames with `seq <= watermark` are skipped; everything after the watermark
-  is replayed. `RecoveryMode::Strict` and `RecoveryMode::Repair` ignore
-  snapshots and inspect every frame, so repair still sees corruption that a
-  snapshot would have skipped. `StorageEngine::loaded_snapshot_watermark()`
-  reports the watermark used for the current open.
+- **Fast open:** in `RecoveryMode::Default`, the newest valid snapshot is
+  installed. Sealed segments whose manifest `last_seq` is at or below the
+  snapshot watermark are **not opened**; `verify_segments` validates their
+  existence and recorded length (and content hash under `verify_on_open =
+  "full"`). The active segment and any segment that sealed after the cut are
+  replayed, skipping frames at or below the watermark. Open time therefore
+  scales with the index size and the active segment, not total data.
+  `RecoveryMode::Strict` and `RecoveryMode::Repair` ignore snapshots and inspect
+  every frame, so repair still sees corruption that a snapshot would have
+  skipped. `StorageEngine::loaded_snapshot_watermark()` reports the watermark
+  used for the current open.
+- **Validation and fallback:** a snapshot is discarded (and recovery falls back
+  to a full replay) if the header CRC, payload CRC/BLAKE3, magic, version,
+  segment-set hash or a referenced segment's existence check fails. A bad
+  snapshot never prevents the engine from opening.
 - **Deferred corruption detection:** because a snapshot lets recovery skip the
   sealed prefix, corruption that appears in a sealed segment *after* the
   snapshot was taken is not seen at open. Reads that touch the bad frame still

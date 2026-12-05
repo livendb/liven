@@ -52,7 +52,7 @@ fn snapshot_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
-fn snapshot_covers_sealed_prefix_and_replays_active_tail() {
+fn snapshot_covers_cut_and_replays_tail() {
     let dir = TempDir::new().unwrap();
     {
         let engine = options(dir.path()).open().unwrap();
@@ -155,6 +155,40 @@ fn snapshot_after_retention_still_opens() {
         engine.integrity_status(),
         liven::integrity::IntegrityStatus::Ready
     );
+}
+
+#[test]
+fn snapshot_then_post_cut_rollover_recovers_every_key() {
+    // The snapshot's cut excludes the active segment's later frames. Those
+    // frames can end up in a sealed segment (rollover) and must still be
+    // replayed.
+    let dir = TempDir::new().unwrap();
+    {
+        let engine = options(dir.path()).open().unwrap();
+        append_many(&engine, "pre", 8);
+        engine.write_snapshot().unwrap().expect("snapshot");
+        append_many(&engine, "post", 40);
+    }
+    let engine = options(dir.path()).open().unwrap();
+    assert!(
+        engine.loaded_snapshot_watermark().is_some(),
+        "the snapshot must survive its active segment growing and sealing"
+    );
+    for i in 0..8 {
+        assert!(
+            engine.get("events", &format!("pre-{i}")).unwrap().is_some(),
+            "pre-cut key pre-{i} lost"
+        );
+    }
+    for i in 0..40 {
+        assert!(
+            engine
+                .get("events", &format!("post-{i}"))
+                .unwrap()
+                .is_some(),
+            "post-cut key post-{i} lost"
+        );
+    }
 }
 
 /// A snapshot lets recovery skip replaying the sealed prefix. Corruption that

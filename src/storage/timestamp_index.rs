@@ -32,6 +32,11 @@ impl TimestampIndex {
         self.inner.remove(&(timestamp, seq_id)).is_some()
     }
 
+    /// Returns the pointer recorded for an exact `(timestamp, seq_id)` entry.
+    pub fn get(&self, timestamp: i64, seq_id: u64) -> Option<LogPointer> {
+        self.inner.get(&(timestamp, seq_id)).map(|e| *e.value())
+    }
+
     /// Returns all pointers with timestamp in [start_ms, end_ms] inclusive.
     pub fn range(&self, start_ms: i64, end_ms: i64) -> Vec<LogPointer> {
         self.inner

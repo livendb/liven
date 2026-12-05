@@ -111,6 +111,7 @@ async fn test_auth_key_handshake_lifecycle() {
 
             sync_mode: "always".to_string(),
             format_version: 2,
+            snapshot_interval_secs: 600,
         },
         limits: LimitsConfig {
             max_concurrent_streams: 10,
@@ -253,6 +254,7 @@ async fn test_rest_auth_key_challenge_login_lifecycle() {
 
             sync_mode: "always".to_string(),
             format_version: 2,
+            snapshot_interval_secs: 600,
         },
         limits: LimitsConfig {
             max_concurrent_streams: 10,
@@ -678,6 +680,7 @@ async fn test_session_role_downgrade_takes_effect_immediately() {
             max_segment_size_mb: 10,
             sync_mode: "always".to_string(),
             format_version: 2,
+            snapshot_interval_secs: 600,
         },
         limits: LimitsConfig {
             max_concurrent_streams: 10,

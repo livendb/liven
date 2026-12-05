@@ -213,6 +213,7 @@ async fn test_ztna_development_mode() {
 
             sync_mode: "always".to_string(),
             format_version: 2,
+            snapshot_interval_secs: 600,
         },
         limits: LimitsConfig {
             max_concurrent_streams: 10,
@@ -302,6 +303,7 @@ async fn test_ztna_production_mode_cleartext_rejected() {
 
             sync_mode: "always".to_string(),
             format_version: 2,
+            snapshot_interval_secs: 600,
         },
         limits: LimitsConfig {
             max_concurrent_streams: 10,
@@ -434,6 +436,7 @@ async fn test_ztna_production_mode_mtls_success_with_filtering() {
 
             sync_mode: "always".to_string(),
             format_version: 2,
+            snapshot_interval_secs: 600,
         },
         limits: LimitsConfig {
             max_concurrent_streams: 10,

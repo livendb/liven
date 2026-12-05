@@ -703,6 +703,7 @@ let config = LivenConfig {
     broadcast_capacity: 4096,            // Subscription channel capacity
     compaction_threshold_segments: 4,    // Compaction trigger (segments)
     compaction_threshold_bytes: 64_000_000, // Compaction trigger (bytes)
+    snapshot_interval_secs: 600,         // Index snapshot cadence; 0 disables
     max_scan_results: 100_000,           // Max scan results
     index_high_water_percent: 90,        // High-water metric threshold
     retention_default_secs: 0,           // 0 disables retention

@@ -774,6 +774,7 @@ fn start_tcp_server(
             max_segment_size_mb: args.segment_mb as usize,
             sync_mode: "always".to_string(),
             format_version: 2,
+            snapshot_interval_secs: 600,
         },
         limits: LimitsConfig {
             max_concurrent_streams: 64,

@@ -1620,6 +1620,65 @@ impl StorageEngine {
         Ok(file_ref)
     }
 
+    /// Plan for a snapshot fast open: replay the active segment plus any
+    /// segment that may hold frames written after the snapshot cut. Everything
+    /// else is sealed and covered by the snapshot (validated against the
+    /// integrity manifest by `verify_segments` later in recovery).
+    fn snapshot_replay_plan(
+        &self,
+        segments: &[(u64, PathBuf)],
+        watermark: u64,
+    ) -> Option<SnapshotReplayPlan> {
+        let integrity = self.integrity.as_ref()?;
+        if integrity.verify_on_open() == crate::integrity::VerifyOnOpen::Off {
+            return None;
+        }
+        // `Required` reports how many plaintext frames remain at startup, which
+        // needs every frame inspected; do not hide sealed frames from that.
+        if self.encryption_mode == EncryptionMode::Required {
+            return None;
+        }
+        let sealed = integrity.sealed_ranges();
+        let mut normal_ids: Vec<u64> = segments
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| *id < COMPACTION_ID_BASE)
+            .collect();
+        normal_ids.sort_unstable();
+        let unsealed: Vec<u64> = normal_ids
+            .iter()
+            .copied()
+            .filter(|id| !sealed.contains_key(id))
+            .collect();
+        // Exactly one normal segment should be unsealed. Anything else means
+        // an incomplete manifest or an unusual directory: use the full scan.
+        if unsealed.len() != 1 {
+            return None;
+        }
+        let active_id = unsealed[0];
+        if normal_ids.last().copied() != Some(active_id) {
+            return None;
+        }
+        let mut replay = HashSet::new();
+        replay.insert(active_id);
+        for (id, _) in segments {
+            if *id == active_id {
+                continue;
+            }
+            match sealed.get(id) {
+                // Sealed and entirely at or below the cut: the snapshot covers
+                // every live frame in it, so it need not be opened.
+                Some(Some(last_seq)) if *last_seq <= watermark => {}
+                // Sealed but possibly holding post-cut frames, or with an
+                // unknown range (repair rebaseline only): replay it.
+                _ => {
+                    replay.insert(*id);
+                }
+            }
+        }
+        Some(SnapshotReplayPlan { active_id, replay })
+    }
+
     /// Scans the directory and rebuilds the concurrent SkipMap index
     fn recover(&mut self) -> crate::error::Result<()> {
         let mut segments = Vec::new();
@@ -1638,6 +1697,11 @@ impl StorageEngine {
 
         segments.sort_by_key(|a| a.0);
 
+        #[cfg(feature = "test-hooks")]
+        let profile = std::env::var_os("LIVEN_PROFILE_RECOVERY").is_some();
+        #[cfg(feature = "test-hooks")]
+        let mut profile_mark = Instant::now();
+
         // Strict and repair recovery must inspect every frame; a snapshot would
         // let them skip a corrupted frame that the snapshot already covers.
         let snapshot = if self.recovery_mode == RecoveryMode::Default {
@@ -1650,6 +1714,27 @@ impl StorageEngine {
             let watermark = data.watermark;
             self.install_snapshot(data)?;
             self.loaded_snapshot_watermark = Some(watermark);
+        }
+        // With a valid snapshot, only the active segment and any segment that
+        // may hold post-cut frames need replaying. Sealed segments fully at or
+        // below the watermark are validated against the integrity manifest by
+        // `verify_segments` later and are not opened here.
+        let replay_plan = if self.loaded_snapshot_watermark.is_some() {
+            self.snapshot_replay_plan(&segments, snapshot_watermark)
+        } else {
+            None
+        };
+        #[cfg(feature = "test-hooks")]
+        if profile {
+            let replayed = replay_plan
+                .as_ref()
+                .map_or(segments.len(), |plan| plan.replay.len());
+            let skipped = segments.len().saturating_sub(replayed);
+            eprintln!(
+                "recovery profile: snapshot decode+install {:?} ({skipped} sealed segment(s) skipped)",
+                profile_mark.elapsed()
+            );
+            profile_mark = Instant::now();
         }
 
         // Track the id ceilings up front (no file I/O). The active normal
@@ -1684,7 +1769,19 @@ impl StorageEngine {
         let mut report = RecoveryReport::default();
         let mut plaintext_frames = 0usize;
 
+        #[cfg(feature = "test-hooks")]
+        let mut replayed_segments = 0usize;
+
         for (segment_id, path) in &segments {
+            if let Some(plan) = &replay_plan
+                && !plan.replay.contains(segment_id)
+            {
+                continue;
+            }
+            #[cfg(feature = "test-hooks")]
+            {
+                replayed_segments += 1;
+            }
             let mut file = File::open(path).map_err(LivenError::Io)?;
             self.lock_segment_with_timeout(&mut file, *segment_id, path)?;
             let (format, frame_start) = detect_segment_format(&file, *segment_id)?;
@@ -2018,21 +2115,37 @@ impl StorageEngine {
             }
         }
 
-        // Choose the active normal segment with the exact pre-pass rules: the
+        #[cfg(feature = "test-hooks")]
+        if profile {
+            eprintln!(
+                "recovery profile: replay {:?} ({} of {} segments opened)",
+                profile_mark.elapsed(),
+                replayed_segments,
+                segments.len()
+            );
+        }
+
+        // With a snapshot plan the active segment is known without scanning the
+        // sealed prefix. Otherwise choose it with the pre-pass rules: the
         // newest normal file wins when it holds no complete frame (a crash
         // immediately after rollover), otherwise the segment with the highest
         // complete sequence id (write recency) — never by max file id.
-        let highest_normal = normal_summaries
-            .iter()
-            .max_by_key(|(segment_id, _, _)| *segment_id);
-        let active_id = match highest_normal {
-            Some((segment_id, _, false)) => *segment_id,
-            _ => normal_summaries
-                .iter()
-                .filter(|(_, _, has_frame)| *has_frame)
-                .max_by_key(|(segment_id, max_seq, _)| (*max_seq, *segment_id))
-                .map(|(segment_id, _, _)| *segment_id)
-                .unwrap_or(1),
+        let active_id = match &replay_plan {
+            Some(plan) => plan.active_id,
+            None => {
+                let highest_normal = normal_summaries
+                    .iter()
+                    .max_by_key(|(segment_id, _, _)| *segment_id);
+                match highest_normal {
+                    Some((segment_id, _, false)) => *segment_id,
+                    _ => normal_summaries
+                        .iter()
+                        .filter(|(_, _, has_frame)| *has_frame)
+                        .max_by_key(|(segment_id, max_seq, _)| (*max_seq, *segment_id))
+                        .map(|(segment_id, _, _)| *segment_id)
+                        .unwrap_or(1),
+                }
+            }
         };
 
         self.process_deferred_tears(deferred_tears, active_id, &mut report)?;
@@ -2256,57 +2369,90 @@ impl StorageEngine {
         ids
     }
 
-    /// Write a snapshot covering only the sealed prefix. The active segment is
-    /// replayed on recovery. Best effort: failures are logged by callers.
+    /// Write a snapshot of the live index as of a brief write barrier. The cut
+    /// (`watermark`) is the highest sequence id already applied to the index;
+    /// recovery replays only frames with a higher id (plus the active segment).
+    /// Entry iteration happens without holding the write path open. Best
+    /// effort: failures are logged by callers.
     pub fn write_snapshot(&self) -> crate::error::Result<Option<PathBuf>> {
+        // Block compaction/retention pointer swaps. Ordinary writes do not take
+        // this lock, so they continue while the index is iterated.
         let _maintenance = self.maintenance_lock.lock().unwrap();
+        // Brief barrier: the flusher holds `active_file` for a whole batch and
+        // publishes `current_sequence_id` only after every frame in the batch is
+        // indexed and acknowledged. Reading both under the lock gives a cut
+        // below which everything is durable and already in the index.
+        #[cfg(feature = "test-hooks")]
+        let hold_barrier = std::env::var_os("LIVEN_SNAPSHOT_HOLD_BARRIER").is_some();
+        #[cfg(not(feature = "test-hooks"))]
+        let hold_barrier = false;
+        let barrier_guard = self.active_file.lock().unwrap();
         let active_id = self.active_segment_id.load(Ordering::SeqCst);
+        let cut = self.current_sequence_id.load(Ordering::SeqCst);
+        if !hold_barrier {
+            drop(barrier_guard);
+        }
+        let watermark = cut.saturating_sub(1);
         let mut primary = Vec::new();
         let mut streams = std::collections::BTreeSet::new();
-        let timestamps: snapshot::StreamTimestamps;
-        let mut watermark = 0u64;
         let mut highest_timestamp = 0i64;
-        {
-            let _active = self.active_file.lock().unwrap();
-            for entry in self.skipmap.iter() {
-                let pointer = *entry.value();
-                if pointer.segment_id == active_id {
-                    continue;
-                }
-                watermark = watermark.max(pointer.seq_id);
-                highest_timestamp = highest_timestamp.max(pointer.timestamp);
-                streams.insert(entry.key().stream_prefix_of());
-                primary.push((entry.key().clone(), pointer));
+        // Iterate without the barrier. Entries at or below the cut are captured
+        // as they were at the cut; concurrent writes have a higher seq and are
+        // excluded here, then applied by tail replay.
+        for entry in self.skipmap.iter() {
+            let pointer = *entry.value();
+            if pointer.seq_id > watermark {
+                continue;
             }
-            let indexes = self.timestamp_indexes.lock().unwrap();
-            let mut per_stream: snapshot::StreamTimestamps = Vec::new();
-            for (stream, index) in indexes.iter() {
-                let mut entries: snapshot::TimestampEntries = index
-                    .entries()
-                    .into_iter()
-                    .filter_map(|((ts, seq), pointer)| {
-                        (pointer.segment_id != active_id).then_some((ts, seq, pointer))
-                    })
-                    .collect();
-                if entries.is_empty() {
-                    continue;
-                }
-                entries.sort_by_key(|(ts, seq, _)| (*ts, *seq));
-                for (_, _, pointer) in &entries {
-                    watermark = watermark.max(pointer.seq_id);
-                    highest_timestamp = highest_timestamp.max(pointer.timestamp);
-                }
-                per_stream.push((stream.clone(), entries));
-            }
-            per_stream.sort_by(|a, b| a.0.cmp(&b.0));
-            timestamps = per_stream;
+            highest_timestamp = highest_timestamp.max(pointer.timestamp);
+            streams.insert(entry.key().stream_prefix_of());
+            primary.push((entry.key().clone(), pointer));
         }
+        // Pair each included primary pointer with its timestamp-index entry by
+        // exact (timestamp, seq) lookup. Iterating the two indexes separately
+        // could capture a primary pointer from before a concurrent update and a
+        // timestamp entry from after it, leaving a stale entry after recovery.
+        let timestamps: snapshot::StreamTimestamps = {
+            // Clone the per-stream Arc map under a brief lock so writes are not
+            // blocked while the lookups run. `SkipMap::get` is lock-free.
+            let index_map: HashMap<IndexKey, Arc<timestamp_index::TimestampIndex>> = {
+                let indexes = self.timestamp_indexes.lock().unwrap();
+                indexes
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            };
+            let mut per_stream: std::collections::BTreeMap<IndexKey, snapshot::TimestampEntries> =
+                std::collections::BTreeMap::new();
+            for (key, pointer) in &primary {
+                let stream = key.stream_prefix_of();
+                if let Some(index) = index_map.get(&stream)
+                    && let Some(ts_pointer) = index.get(pointer.timestamp, pointer.seq_id)
+                {
+                    per_stream.entry(stream).or_default().push((
+                        pointer.timestamp,
+                        pointer.seq_id,
+                        ts_pointer,
+                    ));
+                }
+            }
+            per_stream
+                .into_iter()
+                .map(|(stream, mut entries)| {
+                    entries.sort_by_key(|(ts, seq, _)| (*ts, *seq));
+                    (stream, entries)
+                })
+                .collect()
+        };
         if primary.is_empty() && timestamps.is_empty() {
             return Ok(None);
         }
         primary.sort_by(|a, b| a.0.cmp(&b.0));
         let streams: Vec<IndexKey> = streams.into_iter().collect();
-        let ids = Self::referenced_ids(&primary, &timestamps);
+        let mut ids = Self::referenced_ids(&primary, &timestamps);
+        // The active segment keeps accepting appends, so its length is not part
+        // of the immutable segment-set hash. Only its existence is checked.
+        ids.remove(&active_id);
         let segment_set_hash = self.snapshot_segment_set_hash(&ids)?;
         let created_ms = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -2314,6 +2460,7 @@ impl StorageEngine {
             .as_millis() as i64;
         let data = snapshot::SnapshotData {
             watermark,
+            active_id,
             created_ms,
             highest_timestamp,
             segment_set_hash,
@@ -2470,7 +2617,18 @@ impl StorageEngine {
             payload.to_vec()
         };
         let mut data = snapshot::decode_payload(&plain)?;
-        let ids = Self::referenced_ids(&data.primary, &data.timestamps);
+        let mut ids = Self::referenced_ids(&data.primary, &data.timestamps);
+        // The active segment was mutable when the snapshot was written, so it is
+        // not part of the segment-set hash. If any entry points into it, it must
+        // still exist (a missing file means it was compacted away and this
+        // snapshot is stale).
+        let referenced_active = ids.remove(&data.active_id);
+        if referenced_active && !self.segment_path(data.active_id).exists() {
+            return Err(LivenError::Integrity(format!(
+                "snapshot references missing active segment {}",
+                data.active_id
+            )));
+        }
         let segment_set_hash = self.snapshot_segment_set_hash(&ids)?;
         if segment_set_hash != header.segment_set_hash {
             return Err(LivenError::Integrity(
@@ -2487,7 +2645,7 @@ impl StorageEngine {
     fn install_snapshot(&mut self, data: snapshot::SnapshotData) -> crate::error::Result<()> {
         let _active = self.active_file.lock().unwrap();
         for (key, pointer) in data.primary {
-            let charge = primary_charge(&key) + TIMESTAMP_INDEX_NODE_BYTES;
+            let charge = primary_charge(&key);
             self.index_ram_bytes.fetch_add(charge, Ordering::SeqCst);
             let ns = key.decode_stream().map(|(ns, _)| ns).unwrap_or_default();
             self.namespace_counter(&ns)
@@ -2498,16 +2656,30 @@ impl StorageEngine {
             let mut streams = self.streams_set.lock().unwrap();
             streams.extend(data.streams);
         }
+        // Charge one timestamp node per timestamp entry actually installed, so
+        // the counters stay exact when a concurrent update left a primary entry
+        // without its matching timestamp entry at the cut.
+        let mut timestamp_charges: HashMap<Vec<String>, u64> = HashMap::new();
         {
             let mut indexes = self.timestamp_indexes.lock().unwrap();
             for (stream, entries) in data.timestamps {
+                let ns = stream.decode_stream().map(|(ns, _)| ns).unwrap_or_default();
+                if !entries.is_empty() {
+                    *timestamp_charges.entry(ns).or_insert(0) +=
+                        entries.len() as u64 * TIMESTAMP_INDEX_NODE_BYTES;
+                }
                 let index = indexes
-                    .entry(stream.clone())
+                    .entry(stream)
                     .or_insert_with(|| Arc::new(timestamp_index::TimestampIndex::new()));
                 for (timestamp, seq_id, pointer) in entries {
                     index.insert(timestamp, seq_id, pointer);
                 }
             }
+        }
+        for (ns, charge) in timestamp_charges {
+            self.index_ram_bytes.fetch_add(charge, Ordering::SeqCst);
+            self.namespace_counter(&ns)
+                .fetch_add(charge, Ordering::SeqCst);
         }
         self.derived_watermark
             .store(data.watermark, Ordering::SeqCst);
@@ -4809,6 +4981,13 @@ struct DeferredTear {
     kind: TearKind,
     declared_payload_len: u64,
     parse_error: Option<String>,
+}
+
+/// Segments recovery must replay when a snapshot is loaded. Sealed segments
+/// whose content is entirely at or below the snapshot watermark are omitted.
+struct SnapshotReplayPlan {
+    active_id: u64,
+    replay: HashSet<u64>,
 }
 
 /// Hard ceiling for a salvaged frame payload. A garbage header must not make

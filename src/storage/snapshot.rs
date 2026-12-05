@@ -9,7 +9,7 @@ use crate::error::LivenError;
 use crate::types::LogPointer;
 
 pub const SNAPSHOT_MAGIC: [u8; 8] = *b"LIVSNAP1";
-pub const SNAPSHOT_VERSION: u16 = 1;
+pub const SNAPSHOT_VERSION: u16 = 2;
 pub const SNAPSHOT_FLAG_ENCRYPTED: u8 = 0x01;
 pub const SNAPSHOT_HEADER_LEN: usize = 112;
 
@@ -18,7 +18,13 @@ pub type StreamTimestamps = Vec<(IndexKey, TimestampEntries)>;
 
 #[derive(Debug, Clone, Default)]
 pub struct SnapshotData {
+    /// Highest log sequence whose effect is fully captured by this snapshot.
+    /// Recovery replays frames with `seq_id > watermark`.
     pub watermark: u64,
+    /// Segment that was active when the snapshot was taken. Its length is
+    /// mutable (it keeps accepting appends), so it is excluded from the
+    /// segment-set hash; only its existence is required on load.
+    pub active_id: u64,
     pub created_ms: i64,
     pub highest_timestamp: i64,
     pub segment_set_hash: [u8; 32],
@@ -102,6 +108,7 @@ impl SnapshotHeader {
 
 pub fn encode_payload(data: &SnapshotData) -> Vec<u8> {
     let mut out = Vec::new();
+    put_u64(&mut out, data.active_id);
     put_u32(&mut out, data.primary.len() as u32);
     for (key, pointer) in &data.primary {
         put_bytes(&mut out, key.as_bytes());
@@ -133,6 +140,7 @@ pub fn decode_payload(payload: &[u8]) -> crate::error::Result<SnapshotData> {
         bytes: payload,
         pos: 0,
     };
+    let active_id = cur.u64()?;
     let primary_count = cur.u32()? as usize;
     let mut primary = Vec::with_capacity(primary_count.min(1_000_000));
     for _ in 0..primary_count {
@@ -187,6 +195,7 @@ pub fn decode_payload(payload: &[u8]) -> crate::error::Result<SnapshotData> {
     }
     Ok(SnapshotData {
         watermark: 0,
+        active_id,
         created_ms: 0,
         highest_timestamp: 0,
         segment_set_hash: [0u8; 32],

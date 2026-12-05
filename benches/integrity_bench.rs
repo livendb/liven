@@ -34,7 +34,10 @@ fn main() {
         "append" => append_bench(&args),
         "open" => open_bench(&args),
         "recover" => recover_bench(&args),
-        other => panic!("unknown --mode {other}; use hash, append, open or recover"),
+        "snapshot-latency" => snapshot_latency_bench(&args),
+        other => {
+            panic!("unknown --mode {other}; use hash, append, open, recover or snapshot-latency")
+        }
     }
 }
 
@@ -161,10 +164,14 @@ fn recover_bench(args: &[String]) {
     {
         let engine = recover_options(dir.path()).open().unwrap();
         let value = DataValue::String("x".repeat(64));
-        for i in 0..records {
-            engine
-                .append("bench", &format!("k{i}"), value.clone(), false)
-                .unwrap();
+        let mut next = 0usize;
+        while next < records {
+            let end = (next + 10_000).min(records);
+            let batch: Vec<(String, String, DataValue)> = (next..end)
+                .map(|i| ("bench".to_string(), format!("k{i}"), value.clone()))
+                .collect();
+            engine.append_batch(batch).unwrap();
+            next = end;
         }
     }
 
@@ -199,11 +206,85 @@ fn recover_bench(args: &[String]) {
     );
 }
 
+fn percentile(latencies: &mut [u128], p: f64) -> u128 {
+    latencies.sort_unstable();
+    if latencies.is_empty() {
+        return 0;
+    }
+    let idx = ((latencies.len() as f64 * p) as usize).min(latencies.len() - 1);
+    latencies[idx]
+}
+
+fn measure_writes(engine: &liven::storage::StorageEngine, ops: usize, prefix: &str) -> Vec<u128> {
+    let value = DataValue::String("y".repeat(64));
+    let mut latencies = Vec::with_capacity(ops);
+    for i in 0..ops {
+        let start = Instant::now();
+        engine
+            .append("bench", &format!("{prefix}{i}"), value.clone(), false)
+            .unwrap();
+        latencies.push(start.elapsed().as_micros());
+    }
+    latencies
+}
+
+/// Measure write latency while a snapshot is taken. `--hold yes` re-enables the
+/// old behaviour (holding `active_file` for the whole index scan) through the
+/// test-hooks env var, so the two implementations can be compared directly.
+fn snapshot_latency_bench(args: &[String]) {
+    let records: usize = arg_value(args, "--records", "1000000").parse().unwrap();
+    let ops: usize = arg_value(args, "--ops", "20000").parse().unwrap();
+    let hold = arg_value(args, "--hold", "no") == "yes";
+    if hold {
+        // Safe: benchmark harness.
+        unsafe { std::env::set_var("LIVEN_SNAPSHOT_HOLD_BARRIER", "1") };
+    }
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let engine = recover_options(dir.path()).open().unwrap();
+        let value = DataValue::String("x".repeat(64));
+        let mut next = 0usize;
+        while next < records {
+            let end = (next + 10_000).min(records);
+            let batch: Vec<(String, String, DataValue)> = (next..end)
+                .map(|i| ("bench".to_string(), format!("k{i}"), value.clone()))
+                .collect();
+            engine.append_batch(batch).unwrap();
+            next = end;
+        }
+    }
+    let engine = std::sync::Arc::new(recover_options(dir.path()).open().unwrap());
+
+    let mut control = measure_writes(&engine, ops, "c");
+    let control_p50 = percentile(&mut control, 0.50);
+    let control_p99 = percentile(&mut control, 0.99);
+    let control_max = *control.last().unwrap_or(&0);
+
+    let snapshotter = engine.clone();
+    let handle = std::thread::spawn(move || {
+        let start = Instant::now();
+        let path = snapshotter.write_snapshot().unwrap();
+        (start.elapsed(), path)
+    });
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    let mut during = measure_writes(&engine, ops, "d");
+    let (snapshot_duration, path) = handle.join().unwrap();
+    let during_p50 = percentile(&mut during, 0.50);
+    let during_p99 = percentile(&mut during, 0.99);
+    let during_max = *during.last().unwrap_or(&0);
+    println!(
+        "snapshot-latency: {records} keys, {ops} writes; hold_barrier={hold}, snapshot {:?} ({}); control p50 {control_p50}us p99 {control_p99}us max {control_max}us; during p50 {during_p50}us p99 {during_p99}us max {during_max}us",
+        snapshot_duration,
+        path.map(|p| p.display().to_string())
+            .unwrap_or_else(|| "none".to_string())
+    );
+}
+
 fn recover_options(dir: &Path) -> StorageOptions {
     let mut options = StorageOptions::new(dir)
         .segment_size(1024 * 1024)
-        .max_index_ram_bytes(512 * 1024 * 1024)
-        .integrity(integrity_options(VerifyOnOpen::Off, false));
+        .max_index_ram_bytes(4 * 1024 * 1024 * 1024)
+        .integrity(integrity_options(VerifyOnOpen::Cheap, false));
     #[cfg(feature = "test-hooks")]
     {
         options = options.sync_mode("off");

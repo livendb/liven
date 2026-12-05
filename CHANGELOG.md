@@ -104,29 +104,41 @@ defer the migration.
 
 ### Phase 2 — index snapshots (increment 2)
 
-- **Sealed-prefix index snapshots.** `snapshots/index-<watermark>.snap` stores
-  the live primary index and per-stream timestamp-index entries whose frames are
-  in sealed segments. The active segment is replayed after install, so recovery
-  skips the sealed prefix instead of replaying it. Recovery time on this host:
-  3.37–3.53 s → 1.62–1.64 s for 1M records (~2.1×). See
+- **Cut-based index snapshots.** `snapshots/index-<watermark>.snap` stores the
+  live primary index and matching per-stream timestamp entries as of a cut
+  (`watermark` = highest sequence already indexed). The cut is taken under a
+  brief `active_file` barrier; the index is then iterated without blocking
+  writes. Entries written after the cut are replayed from the log.
+- **Fast open.** Sealed segments whose manifest `last_seq` is at or below the
+  watermark are not opened; they are validated via `verify_segments`
+  (existence + recorded length, and content hash under `verify_on_open = full`).
+  Only the active segment and segments that sealed after the cut are replayed.
+  Open time on this host: 1M records 3.37 s → 0.64 s (5.3×); 10M records 38.1 s
+  → 7.79 s (4.9×). The remaining cost is snapshot decode + SkipMap install, so
+  open scales with index size + active segment, not total data. See
   `bench-results/2026-12-05-phase2-snapshots.md`.
-- **Format:** `LIVSNAP1` + 112-byte header (magic, version, flags, suite,
-  watermark, created time, highest timestamp, segment-set hash, payload
-  length/CRC32/BLAKE3, header CRC). A snapshot is encrypted with the frame
-  cipher (purpose `liven/snapshot`) when the engine encrypts writes. Invalid
-  snapshots are discarded and recovery falls back to a full replay; a bad
-  snapshot never prevents an open.
-- **Triggers:** segment rollover, compaction, retention, and a periodic thread
-  (`StorageEngine::start_snapshot_thread`, 600 s in the embedded `Liven` and the
-  server). `StorageEngine::write_snapshot()` writes an explicit cut. Snapshots
-  are **not** written on shutdown, because that would let a later open skip
-  replaying sealed segments and miss corruption introduced after sealing.
-- **Recovery modes:** `Default` loads the newest valid snapshot and replays the
-  tail. `Strict` and `Repair` ignore snapshots and inspect every frame.
+- **Snapshot format version 2.** The header version is 2 and the payload begins
+  with the active segment id. That segment keeps growing, so its length is
+  excluded from the segment-set hash (only existence is checked); every other
+  referenced segment is covered by the hash. Version-1 snapshots are discarded
+  and rebuilt (snapshots are a cache; no data impact).
+- **Lock-free write.** `write_snapshot` takes the barrier briefly, then iterates
+  the SkipMap/timestamp indexes concurrently. At 1M keys a concurrent snapshot
+  adds no measurable write tail (during max 23.7 ms vs control 25.7 ms); the
+  previous implementation held `active_file` for the whole scan and stalled a
+  writer for ~707 ms.
+- **Encryption, triggers and validation.** The payload is encrypted with the
+  frame cipher (purpose `liven/snapshot`) when the engine encrypts writes.
+  Snapshots are written after rollover, compaction, retention and periodically,
+  never on shutdown. Invalid snapshots are discarded and recovery falls back to
+  a full replay; a bad snapshot never prevents an open.
+- **New config:** `storage.snapshot_interval_secs` (server) and
+  `LivenConfig::snapshot_interval_secs` (embedded), default 600; `0` disables
+  the periodic thread (rollover/compaction/retention snapshots remain).
 - **New API:** `StorageEngine::{write_snapshot, loaded_snapshot_watermark,
-  start_snapshot_thread}`; `DerivedIndex::{watermark, rebuild_from}` (internal
-  hooks for later snapshot/ANN work). `Integrity::append_snapshot` emits the
-  `snapshot` manifest event (watermark + snapshot file hash).
+  start_snapshot_thread}`; `Integrity::{append_snapshot, sealed_ranges}`;
+  `DerivedIndex::{watermark, rebuild_from}` (internal hooks for later
+  snapshot/ANN work).
 - **Deferred detection caveat:** corruption in a sealed segment that appears
   after a snapshot is not seen at open (cheap open by design); reads fail closed
   and the background scrub flags the segment. Use `verify_on_open = "full"` for

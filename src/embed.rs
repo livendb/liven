@@ -33,6 +33,10 @@ pub struct LivenConfig {
     /// On-disk segment format for newly created files. Default: 2.
     /// `1` keeps writing headerless segments for one release.
     pub format_version: u8,
+    /// How often to write an index snapshot, in seconds. `0` disables the
+    /// periodic snapshot thread (rollover/compaction/retention still snapshot).
+    /// Default: 600.
+    pub snapshot_interval_secs: u64,
     /// Maximum number of cached file descriptors. Default: 64.
     pub max_open_fds: usize,
     /// Broadcast channel capacity for real-time subscriptions. Default: 4096.
@@ -92,6 +96,7 @@ impl Default for LivenConfig {
             max_index_ram_mb,
             max_segment_mb: 16,
             format_version: 2,
+            snapshot_interval_secs: 600,
             max_open_fds: 64,
             broadcast_capacity: 4096,
             compaction_threshold_segments: 4,
@@ -207,7 +212,7 @@ impl Liven {
         engine.compaction_threshold_segments = config.compaction_threshold_segments;
         engine.compaction_threshold_bytes = config.compaction_threshold_bytes;
         let engine = Arc::new(engine);
-        engine.start_snapshot_thread(Duration::from_secs(600));
+        engine.start_snapshot_thread(Duration::from_secs(config.snapshot_interval_secs));
         Ok(Self { engine })
     }
 

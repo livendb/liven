@@ -370,6 +370,7 @@ fn start_server(engine: Arc<StorageEngine>, data_dir: &std::path::Path, port: u1
             max_segment_size_mb: 256,
             sync_mode: "always".to_string(),
             format_version: 2,
+            snapshot_interval_secs: 600,
         },
         limits: LimitsConfig {
             max_concurrent_streams: 64,

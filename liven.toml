@@ -28,6 +28,10 @@ max_segment_size_mb = 1024
 # Both formats are always readable. Uncomment to opt out of v2:
 # format_version = 1
 
+# How often to write an index snapshot, in seconds. `0` disables the periodic
+# thread (snapshots are still written after rollover, compaction and retention).
+# snapshot_interval_secs = 600
+
 [integrity]
 # Integrity manifest + segment content hashes (Phase 2).
 # level = "corruption" detects accidental corruption with a hash chain.

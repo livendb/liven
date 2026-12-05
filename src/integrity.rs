@@ -698,6 +698,41 @@ impl Integrity {
             })
     }
 
+    /// Sealed segments and the highest sequence id each contains, excluding
+    /// segments later removed by compaction or retention. A segment that only
+    /// has a `RepairRebaseline` event (its original seal is not in this log)
+    /// maps to `None`, meaning its sequence range is unknown and callers must
+    /// replay it rather than assume it is covered by a snapshot.
+    pub fn sealed_ranges(&self) -> std::collections::HashMap<u64, Option<u64>> {
+        let events = self.events();
+        let mut ranges: std::collections::HashMap<u64, Option<u64>> =
+            std::collections::HashMap::new();
+        let mut deleted: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        for entry in &events {
+            match &entry.event {
+                IntegrityEvent::SegmentSealed {
+                    segment_id,
+                    last_seq,
+                    ..
+                } => {
+                    ranges.insert(*segment_id, Some(*last_seq));
+                }
+                IntegrityEvent::RepairRebaseline { segment_id, .. } => {
+                    ranges.entry(*segment_id).or_insert(None);
+                }
+                IntegrityEvent::Compacted { inputs, .. } => {
+                    deleted.extend(inputs.iter().copied());
+                }
+                IntegrityEvent::RetentionDeleted { ids, .. } => {
+                    deleted.extend(ids.iter().copied());
+                }
+                _ => {}
+            }
+        }
+        ranges.retain(|id, _| !deleted.contains(id));
+        ranges
+    }
+
     fn has_sealed(&self, segment_id: u64) -> bool {
         self.state.lock().unwrap().events.iter().any(|entry| {
             matches!(
