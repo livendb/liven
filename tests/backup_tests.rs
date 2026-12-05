@@ -148,6 +148,108 @@ fn backup_is_openable_and_verifies() {
     assert_all_keys(&engine);
 }
 
+#[cfg(feature = "crypto")]
+#[test]
+fn backup_copies_wrapped_keys_and_not_the_master_key() {
+    use liven::cipher::EncryptionMode;
+    use liven::crypto::{MasterKeyConfig, open};
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let key_dir = tempfile::tempdir().unwrap();
+    let master = key_dir.path().join("master.key");
+
+    let engine = {
+        let cipher = open(
+            dir.path(),
+            &MasterKeyConfig {
+                path: Some(master.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        StorageOptions::new(dir.path())
+            .segment_size(SEG)
+            .format_version(2)
+            .encryption_mode(EncryptionMode::On)
+            .cipher(Arc::new(cipher))
+            .open()
+            .unwrap()
+    };
+    seed(&engine);
+    engine.compact().unwrap();
+    seed(&engine);
+
+    let report = engine
+        .backup_to(target.path(), BackupOptions::default())
+        .unwrap();
+    verify_backup(&report.manifest_path).unwrap();
+
+    let target_keys = target.path().join("keys");
+    assert!(
+        target_keys.join("manifest.log").exists(),
+        "the wrapped key registry manifest is copied"
+    );
+    let mut key_files = 0;
+    for entry in fs::read_dir(&target_keys).unwrap().filter_map(|e| e.ok()) {
+        if entry.path().extension().and_then(|s| s.to_str()) == Some("key") {
+            key_files += 1;
+        }
+    }
+    assert!(key_files >= 1, "at least one wrapped DEK is copied");
+
+    // The master key must not appear in the backup in any form.
+    let master_bytes = fs::read(&master).unwrap();
+    for entry in walk_files(target.path()) {
+        let bytes = fs::read(&entry).unwrap();
+        assert!(
+            !bytes.windows(master_bytes.len()).any(|w| w == master_bytes),
+            "master key material leaked into {} (backup copy)",
+            entry.display()
+        );
+    }
+
+    // Materialise and reopen with the same provider: encrypted values decrypt.
+    let restored = tempfile::tempdir().unwrap();
+    materialize(target.path(), restored.path());
+    let cipher = open(
+        restored.path(),
+        &MasterKeyConfig {
+            path: Some(master.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let reopened = StorageOptions::new(restored.path())
+        .segment_size(SEG)
+        .format_version(2)
+        .encryption_mode(EncryptionMode::On)
+        .cipher(Arc::new(cipher))
+        .open()
+        .unwrap();
+    assert_all_keys(&reopened);
+}
+
+#[cfg(feature = "crypto")]
+fn walk_files(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
 #[test]
 fn backup_during_concurrent_writes() {
     let dir = tempfile::tempdir().unwrap();
