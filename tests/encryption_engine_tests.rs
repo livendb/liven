@@ -604,7 +604,7 @@ fn shredded_tenant_with_encrypted_metadata_is_purged() {
 }
 
 #[test]
-fn repair_refuses_unidentifiable_encrypted_metadata_without_opt_in() {
+fn repair_identifies_encrypted_metadata_via_footer_without_opt_in() {
     let (_root, data, key) = setup();
     {
         let engine = encrypted_metadata_options(&data, &key, EncryptionMode::On)
@@ -663,30 +663,32 @@ fn repair_refuses_unidentifiable_encrypted_metadata_without_opt_in() {
     bytes[last + 26 + payload_len / 2] ^= 0xff;
     fs::write(&first, &bytes).unwrap();
 
-    let err = match StorageEngine::repair_with_cipher(
-        &data,
-        256,
-        liven::storage::RecoveryMode::Repair,
-        Some(Arc::new(open_crypto(&data, &key))),
-        false,
-    ) {
-        Ok(_) => panic!("repair must refuse an unidentifiable encrypted-metadata frame"),
-        Err(e) => e,
-    };
-    assert!(
-        matches!(err, LivenError::StaleRiskNotAccepted { .. }),
-        "expected StaleRiskNotAccepted, got {err:?}"
-    );
-
+    // The v3 footer identifies the corrupted frame's key with the DEK at the
+    // entry's key index, so repair no longer needs the stale-risk opt-in.
     let report = StorageEngine::repair_with_cipher(
         &data,
         256,
         liven::storage::RecoveryMode::Repair,
         Some(Arc::new(open_crypto(&data, &key))),
-        true,
+        false,
     )
-    .unwrap();
-    assert!(!report.stale_risk_frames.is_empty());
+    .expect("repair should use the footer token instead of requiring opt-in");
+    assert!(
+        report.stale_risk_frames.is_empty(),
+        "footer-identified keys carry no stale risk"
+    );
+
+    let engine = encrypted_metadata_options(&data, &key, EncryptionMode::On)
+        .segment_size(256)
+        .open()
+        .unwrap();
+    let mut present = 0;
+    for i in 0..200 {
+        if engine.get("s", &format!("k{i}")).unwrap().is_some() {
+            present += 1;
+        }
+    }
+    assert!(present >= 199, "too many keys lost after repair: {present}");
 }
 
 #[test]

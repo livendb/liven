@@ -3005,6 +3005,109 @@ impl StorageEngine {
     /// Applies deferred tear decisions after the active segment has been chosen
     /// by the single replay pass. This replaces the inline tear handling that
     /// previously required a pre-pass to know the active segment up front.
+    /// Identify a corrupted frame's key from the segment's footer token. The
+    /// token is computed with the DEK at the entry's key index, so DEK rotation
+    /// is handled. A shredded tenant has no DEK; its frame is treated as purged.
+    fn footer_key_at(&self, file: &File, file_len: u64, offset: u64) -> FooterKeyLookup {
+        let Some(cipher) = self.cipher.as_deref() else {
+            return FooterKeyLookup::NoFooter;
+        };
+        let Ok(Some((parsed, _))) = read_segment_footer(file, file_len) else {
+            return FooterKeyLookup::NoFooter;
+        };
+        let mut seq_bytes = [0u8; 8];
+        if file.read_exact_at(&mut seq_bytes, offset).is_err() {
+            return FooterKeyLookup::NoFooter;
+        }
+        let seq_id = u64::from_be_bytes(seq_bytes);
+        let Some(entry) = parsed.entries.iter().find(|e| e.seq_id == seq_id) else {
+            return FooterKeyLookup::NoFooter;
+        };
+        if cipher
+            .footer_token(entry.key_index, b"liven/footer-probe")
+            .is_none()
+        {
+            return FooterKeyLookup::Purged;
+        }
+        for candidate in self.skipmap.iter() {
+            if let Some(token) = cipher.footer_token(entry.key_index, candidate.key().as_bytes())
+                && token == entry.token
+            {
+                return FooterKeyLookup::Identified(candidate.key().clone());
+            }
+        }
+        FooterKeyLookup::NotIndexed
+    }
+
+    /// After truncating a sealed v3 segment, write a fresh footer for the
+    /// surviving frames. Tokens are copied from the original footer (never
+    /// recomputed or decrypted); `frames_hash` covers the new header+frames.
+    fn rewrite_truncated_footer(
+        &self,
+        path: &Path,
+        segment_id: u64,
+        frame_end: u64,
+        original: footer::Footer,
+    ) -> crate::error::Result<()> {
+        let file = File::open(path).map_err(LivenError::Io)?;
+        let mut offset = SEGMENT_HEADER_LEN;
+        let mut header = [0u8; 26];
+        let mut survivors = Vec::new();
+        while offset + 26 <= frame_end {
+            if file.read_exact_at(&mut header, offset).is_err() {
+                break;
+            }
+            let seq_id = u64::from_be_bytes(header[..8].try_into().unwrap());
+            let payload_len = u32::from_be_bytes(header[18..22].try_into().unwrap()) as u64;
+            let frame_len = 26 + payload_len;
+            if offset + frame_len > frame_end {
+                break;
+            }
+            survivors.push(seq_id);
+            offset += frame_len;
+        }
+        let survivor_set: HashSet<u64> = survivors.iter().copied().collect();
+        let entries: Vec<footer::FooterEntry> = original
+            .entries
+            .into_iter()
+            .filter(|e| survivor_set.contains(&e.seq_id))
+            .collect();
+        let mut hasher = blake3::Hasher::new();
+        let mut pos = 0u64;
+        let mut buf = vec![0u8; 64 * 1024];
+        while pos < frame_end {
+            let want = std::cmp::min(buf.len() as u64, frame_end - pos) as usize;
+            let n = file
+                .read_at(&mut buf[..want], pos)
+                .map_err(LivenError::Io)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            pos += n as u64;
+        }
+        let new_footer = footer::Footer {
+            segment_id,
+            frame_count: survivors.len() as u64,
+            frames_hash: *hasher.finalize().as_bytes(),
+            entries,
+        };
+        let bytes = new_footer.encode();
+        let mut writer = OpenOptions::new()
+            .append(true)
+            .open(path)
+            .map_err(LivenError::Io)?;
+        writer.write_all(&bytes).map_err(LivenError::Io)?;
+        writer.sync_data().map_err(LivenError::Io)?;
+        pl_sync(path, frame_end + bytes.len() as u64);
+        info!(
+            "rewrote footer for truncated segment {segment_id} ({} surviving frames, {} bytes)",
+            survivors.len(),
+            bytes.len()
+        );
+        Ok(())
+    }
+
     fn process_deferred_tears(
         &mut self,
         deferred_tears: Vec<DeferredTear>,
@@ -3019,10 +3122,18 @@ impl StorageEngine {
             let is_active = tear.segment_id == active_id;
             let path = self.segment_path(tear.segment_id);
             let file = File::open(&path).map_err(LivenError::Io)?;
+            // Capture the sealed footer before any truncation so losing tokens
+            // can be restored for the surviving frames.
+            let original_footer = if !is_active {
+                read_segment_footer(&file, tear.file_len).ok().flatten()
+            } else {
+                None
+            };
 
             // `--repair` truncation of a corrupted frame whose metadata is
-            // encrypted cannot identify the frame's key, so an older version of
-            // that key could resurface. Require the explicit opt-in.
+            // encrypted cannot identify the frame's key from the payload. A v3
+            // footer token can identify it (rotation-safe); without one an older
+            // version could resurface, so the explicit opt-in is required.
             if !is_active
                 && tear.kind != TearKind::Trailing
                 && self.recovery_mode == RecoveryMode::Repair
@@ -3030,19 +3141,36 @@ impl StorageEngine {
                     .is_some_and(|f| f & FLAG_ENCRYPTED_METADATA != 0)
                 && extract_key_at(&file, tear.file_len, tear.offset).is_none()
             {
-                if !self.accept_stale_risk {
-                    return Err(LivenError::StaleRiskNotAccepted {
-                        segment_id: tear.segment_id,
-                        offset: tear.offset,
-                    });
+                match self.footer_key_at(&file, tear.file_len, tear.offset) {
+                    FooterKeyLookup::Identified(index_key) => {
+                        warn!(
+                            "repair: footer token identified the key at segment {} offset {}; dropping it before truncation",
+                            tear.segment_id, tear.offset
+                        );
+                        self.drop_truncated_key(&index_key, tear.segment_id, tear.offset, report);
+                    }
+                    FooterKeyLookup::Purged | FooterKeyLookup::NotIndexed => {
+                        info!(
+                            "repair: footer token at segment {} offset {} maps to no live key (or a shredded tenant); no stale version to drop",
+                            tear.segment_id, tear.offset
+                        );
+                    }
+                    FooterKeyLookup::NoFooter => {
+                        if !self.accept_stale_risk {
+                            return Err(LivenError::StaleRiskNotAccepted {
+                                segment_id: tear.segment_id,
+                                offset: tear.offset,
+                            });
+                        }
+                        warn!(
+                            "ACCEPTING STALE RISK: segment {} offset {} has encrypted metadata; its key cannot be identified and an older value may resurface after truncation",
+                            tear.segment_id, tear.offset
+                        );
+                        report
+                            .stale_risk_frames
+                            .push((tear.segment_id, tear.offset));
+                    }
                 }
-                warn!(
-                    "ACCEPTING STALE RISK: segment {} offset {} has encrypted metadata; its key cannot be identified and an older value may resurface after truncation",
-                    tear.segment_id, tear.offset
-                );
-                report
-                    .stale_risk_frames
-                    .push((tear.segment_id, tear.offset));
             }
 
             if matches!(tear.kind, TearKind::Crc | TearKind::Parse) {
@@ -3173,6 +3301,10 @@ impl StorageEngine {
                 w.sync_all().map_err(LivenError::Io)?;
                 pl_truncate_sync(&path, target);
                 test_crash_point("repair_after_truncate");
+                if let Some((parsed, _)) = original_footer {
+                    self.rewrite_truncated_footer(&path, tear.segment_id, target, parsed)?;
+                    test_crash_point("repair_after_footer_rewrite");
+                }
                 info!(
                     "Truncated segment {} to {} bytes (torn tail removed)",
                     tear.segment_id, target
@@ -5370,6 +5502,19 @@ struct DeferredTear {
 struct SnapshotReplayPlan {
     active_id: u64,
     replay: HashSet<u64>,
+}
+
+/// Result of identifying a corrupted frame's key from a footer token.
+enum FooterKeyLookup {
+    /// The footer token matched a live index key.
+    Identified(IndexKey),
+    /// The frame belongs to a shredded tenant; it will be purged, not corruption.
+    Purged,
+    /// The token matched no live key, so no older version can be resurrected.
+    NotIndexed,
+    /// No footer entry is available (v2 segment, or the frame's sequence id is
+    /// unreadable).
+    NoFooter,
 }
 
 /// Hard ceiling for a salvaged frame payload. A garbage header must not make

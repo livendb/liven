@@ -176,6 +176,12 @@ defer the migration.
 - **Compaction** copies footer entries verbatim (keyed by `seq_id`) for surviving
   frames and writes a fresh footer; frame bytes are still copied byte-for-byte
   (tested with encrypted metadata).
+- **Repair** identifies an unreadable frame's key from its footer token (the
+  token is computed with the DEK at the entry's `key_index`, so DEK rotation is
+  handled; a shredded tenant's entry is treated as purged, not corruption).
+  Footer-bearing segments no longer require `--accept-stale-risk`. Truncating a
+  sealed v3 segment rewrites the footer for the surviving frames, and the
+  rebaseline pass records the new length and content hash.
 - Repair rebaselining now skips the active segment (it has no stable seal).
 - Tests: `tests/footer_tests.rs` (v3 round-trip, no-footer back-compat, active
   v3, partial-footer truncation, sealed-v3-missing-footer, and the footer/seal

@@ -222,6 +222,19 @@ Integrity increment 1 ships `segment_sealed`, `compacted` and
 - `IntegrityConfig` path checks currently live in the CLI for the external
   anchor; consider validating it inside `AppConfig::validate` too.
 
+## Phase 2, increment 3 — footer follow-ups
+
+- **Salvage segments do not carry footer tokens yet.** `write_salvage_segment`
+  writes a v2 segment even when the salvaged frames have encrypted metadata, so
+  a later `--repair` on that segment falls back to `--accept-stale-risk`. Copy
+  the source footer entries for the salvaged sequence ids and write a v3 footer.
+- **Footer rewrite rescans the truncated segment** to enumerate surviving frames
+  and hashes it again. `--repair` is offline, so this is acceptable; a streaming
+  frame index would avoid the second read.
+- **Shredded frames reduce footer entries** below `frame_count`; this is allowed
+  (`entries <= frame_count`). A later enhancement could record a per-tenant
+  "purged" marker so the count matches exactly.
+
 ## Phase 2, increment 2 — snapshot follow-ups
 
 Index snapshots ship as **cut-based** snapshots (`snapshots/index-*.snap`,

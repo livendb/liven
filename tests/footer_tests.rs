@@ -3,7 +3,7 @@
 
 use liven::cipher::EncryptionMode;
 use liven::crypto::{MasterKey, MasterKeyConfig, open};
-use liven::storage::{StorageEngine, StorageOptions};
+use liven::storage::{RecoveryMode, StorageEngine, StorageOptions};
 use liven::types::DataValue;
 use std::collections::HashMap;
 use std::fs;
@@ -322,6 +322,85 @@ fn compaction_copies_footer_entries_and_frame_bytes() {
         engine.get(STREAM, "k3").unwrap().unwrap().value,
         DataValue::String("rewritten".into())
     );
+}
+
+#[test]
+fn repair_rewrites_footer_for_surviving_frames_and_rebaselines() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let key = root.path().join("master.key");
+    MasterKey::generate().save(&key).unwrap();
+
+    {
+        let engine = open_meta(&data, &key, 256);
+        write_keys(&engine, "k", 30);
+    }
+    let first = segment_files(&data).into_iter().next().unwrap();
+    let segment_id: u64 = first
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.parse().ok())
+        .unwrap();
+    assert!(has_footer(&first));
+
+    // Corrupt a payload byte of the last frame before the footer.
+    let mut bytes = fs::read(&first).unwrap();
+    let end = frame_end(&bytes);
+    let mut off = 64;
+    let mut last = 64;
+    while off + 26 <= end {
+        let payload_len =
+            u32::from_be_bytes(bytes[off + 18..off + 22].try_into().unwrap()) as usize;
+        if off + 26 + payload_len > end {
+            break;
+        }
+        last = off;
+        off += 26 + payload_len;
+    }
+    let payload_len = u32::from_be_bytes(bytes[last + 18..last + 22].try_into().unwrap()) as usize;
+    assert!(payload_len > 0);
+    bytes[last + 26 + payload_len / 2] ^= 0xff;
+    fs::write(&first, &bytes).unwrap();
+
+    let cipher = open(
+        &data,
+        &MasterKeyConfig {
+            path: Some(key.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let report = StorageEngine::repair_with_cipher(
+        &data,
+        256,
+        RecoveryMode::Repair,
+        Some(Arc::new(cipher)),
+        false,
+    )
+    .expect("repair should use the footer token");
+    assert!(report.stale_risk_frames.is_empty());
+
+    // The truncated sealed segment must still carry a valid footer.
+    assert!(
+        has_footer(&first),
+        "repair did not rewrite the footer for surviving frames"
+    );
+    let manifest = fs::read_to_string(data.join("integrity.log")).unwrap();
+    assert!(
+        manifest.contains("\"repair_rebaseline\""),
+        "repair did not record a rebaseline event"
+    );
+    assert!(manifest.contains(&format!("\"segment_id\":{segment_id}")));
+
+    let engine = open_meta(&data, &key, 256);
+    let mut present = 0;
+    for i in 0..30 {
+        if engine.get(STREAM, &format!("k{i}")).unwrap().is_some() {
+            present += 1;
+        }
+    }
+    assert!(present >= 29, "too many keys lost after repair: {present}");
 }
 
 fn footer_crash_child() {
