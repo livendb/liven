@@ -4818,18 +4818,48 @@ impl StorageEngine {
         comp_file.lock_exclusive().map_err(LivenError::Io)?;
         test_crash_point("after_create");
 
+        let use_footer = self.format_version == 2 && self.encrypt_metadata && self.cipher.is_some();
         let header_bytes = if self.format_version == 2 {
-            let header = SegmentHeaderV2::new(compacted_segment_id).encode();
+            let header = if use_footer {
+                SegmentHeaderV2::versioned(
+                    compacted_segment_id,
+                    SEGMENT_VERSION_V3,
+                    SEGMENT_FLAG_FOOTER_PLANNED,
+                )
+            } else {
+                SegmentHeaderV2::new(compacted_segment_id)
+            }
+            .encode();
             comp_file.write_all(&header).map_err(LivenError::Io)?;
             pl_write(&compacted_path, 0, SEGMENT_HEADER_LEN);
             header.to_vec()
         } else {
             Vec::new()
         };
-        let mut output_hash =
-            SegmentHashState::new(compacted_segment_id, self.format_version, &header_bytes);
+        let mut output_hash = SegmentHashState::new(
+            compacted_segment_id,
+            if use_footer { 3 } else { self.format_version },
+            &header_bytes,
+        );
         let mut offset = header_bytes.len() as u64;
         let input_ids: Vec<u64> = inactive_segments.iter().map(|(id, _)| *id).collect();
+
+        // Copy footer tokens verbatim from the input segments. Compaction never
+        // decrypts or recomputes them; only entries for copied frames are kept.
+        let mut footer_entries: Vec<footer::FooterEntry> = Vec::new();
+        let mut token_map: HashMap<u64, (u32, [u8; footer::TOKEN_LEN])> = HashMap::new();
+        if use_footer {
+            for (_, path) in &inactive_segments {
+                if let Ok(file) = File::open(path)
+                    && let Ok(len) = file.metadata().map(|m| m.len())
+                    && let Ok(Some((parsed, _))) = read_segment_footer(&file, len)
+                {
+                    for entry in parsed.entries {
+                        token_map.insert(entry.seq_id, (entry.key_index, entry.token));
+                    }
+                }
+            }
+        }
 
         // Group rewritten pointers to batch updates: (old, new) so the swap can
         // verify the entry still points at the frame we read.
@@ -4966,6 +4996,13 @@ impl StorageEngine {
                 seq_id,
                 timestamp,
             };
+            if use_footer && let Some((key_index, token)) = token_map.get(&seq_id) {
+                footer_entries.push(footer::FooterEntry {
+                    seq_id,
+                    key_index: *key_index,
+                    token: *token,
+                });
+            }
             comp_file.write_all(&frame_buf).map_err(LivenError::Io)?;
             pl_write(&compacted_path, offset, offset + frame_len);
             output_hash.update_frames(&frame_buf, seq_id, seq_id, 1);
@@ -4976,6 +5013,22 @@ impl StorageEngine {
         test_crash_point("after_write");
         comp_file.sync_data().map_err(LivenError::Io)?;
         pl_sync(&compacted_path, offset);
+        if use_footer {
+            let frames_hash = output_hash.content_hash_so_far().unwrap_or([0u8; 32]);
+            let parsed = footer::Footer {
+                segment_id: compacted_segment_id,
+                frame_count: output_hash.frame_count(),
+                frames_hash,
+                entries: std::mem::take(&mut footer_entries),
+            };
+            let bytes = parsed.encode();
+            comp_file.write_all(&bytes).map_err(LivenError::Io)?;
+            comp_file.sync_data().map_err(LivenError::Io)?;
+            offset += bytes.len() as u64;
+            pl_sync(&compacted_path, offset);
+            output_hash.update_bytes(&bytes);
+            test_crash_point("after_footer");
+        }
         test_crash_point("after_sync_data");
         comp_file.unlock().map_err(LivenError::Io)?;
 

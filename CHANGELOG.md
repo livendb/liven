@@ -152,7 +152,7 @@ defer the migration.
   and the background scrub flags the segment. Use `verify_on_open = "full"` for
   synchronous detection. See `docs/integrity.md`.
 
-### Phase 2 — sealed-segment footer (increment 3a)
+### Phase 2 — sealed-segment footer (increments 3a–3c)
 
 - **v3 segments for encrypted metadata.** When `encrypt_metadata` is on
   (`format_version = 2`), new segments use segment header version 3 and seal
@@ -173,6 +173,9 @@ defer the migration.
   (non-newest) v3 segment without a footer fails closed.
 - **Back-compat:** `format_version = 1` and non-`encrypt_metadata` segments keep
   writing v1/v2 without a footer; footer-less v2 segments remain readable.
+- **Compaction** copies footer entries verbatim (keyed by `seq_id`) for surviving
+  frames and writes a fresh footer; frame bytes are still copied byte-for-byte
+  (tested with encrypted metadata).
 - Repair rebaselining now skips the active segment (it has no stable seal).
 - Tests: `tests/footer_tests.rs` (v3 round-trip, no-footer back-compat, active
   v3, partial-footer truncation, sealed-v3-missing-footer, and the footer/seal

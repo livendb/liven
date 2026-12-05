@@ -5,6 +5,7 @@ use liven::cipher::EncryptionMode;
 use liven::crypto::{MasterKey, MasterKeyConfig, open};
 use liven::storage::{StorageEngine, StorageOptions};
 use liven::types::DataValue;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -60,6 +61,40 @@ fn header_version(path: &Path) -> u16 {
 fn has_footer(path: &Path) -> bool {
     let bytes = fs::read(path).unwrap();
     bytes.len() >= 8 && &bytes[bytes.len() - 4..] == TRAILER
+}
+
+fn frame_end(bytes: &[u8]) -> usize {
+    if bytes.len() >= 8 && &bytes[bytes.len() - 4..] == TRAILER {
+        let total = u32::from_be_bytes(bytes[bytes.len() - 8..bytes.len() - 4].try_into().unwrap())
+            as usize;
+        bytes.len() - total
+    } else {
+        bytes.len()
+    }
+}
+
+/// Map sequence id -> raw frame bytes (header + payload), stopping at the footer.
+fn frame_map(path: &Path) -> HashMap<u64, Vec<u8>> {
+    let bytes = fs::read(path).unwrap();
+    let end = frame_end(&bytes);
+    let mut offset = if bytes.len() >= 10 && &bytes[..8] == b"LIVENv2\0" {
+        64
+    } else {
+        0
+    };
+    let mut map = HashMap::new();
+    while offset + 26 <= end {
+        let seq = u64::from_be_bytes(bytes[offset..offset + 8].try_into().unwrap());
+        let payload_len =
+            u32::from_be_bytes(bytes[offset + 18..offset + 22].try_into().unwrap()) as usize;
+        let frame_end = offset + 26 + payload_len;
+        if frame_end > end {
+            break;
+        }
+        map.insert(seq, bytes[offset..frame_end].to_vec());
+        offset = frame_end;
+    }
+    map
 }
 
 fn write_keys(engine: &StorageEngine, prefix: &str, count: usize) {
@@ -225,6 +260,68 @@ fn sealed_v3_without_footer_fails_closed() {
         Err(e) => e,
     };
     assert!(err.to_string().contains("has no footer"), "{err}");
+}
+
+#[test]
+fn compaction_copies_footer_entries_and_frame_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let key = root.path().join("master.key");
+    MasterKey::generate().save(&key).unwrap();
+
+    {
+        let engine = open_meta(&data, &key, 512);
+        write_keys(&engine, "k", 20);
+        // Overwrite one key so compaction drops its older copy.
+        engine
+            .append(STREAM, "k3", DataValue::String("rewritten".into()), false)
+            .unwrap();
+    }
+
+    let mut before: HashMap<u64, Vec<u8>> = HashMap::new();
+    for path in segment_files(&data) {
+        before.extend(frame_map(&path));
+    }
+
+    {
+        let engine = open_meta(&data, &key, 512);
+        engine.compact().unwrap();
+    }
+
+    let output = segment_files(&data)
+        .into_iter()
+        .find(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_some_and(|id| id >= u64::MAX / 2)
+        })
+        .expect("compaction output segment");
+    assert_eq!(header_version(&output), 3);
+    assert!(has_footer(&output));
+
+    let after = frame_map(&output);
+    assert!(!after.is_empty());
+    for (seq, bytes) in &after {
+        assert_eq!(
+            before.get(seq),
+            Some(bytes),
+            "frame {seq} changed during compaction"
+        );
+    }
+
+    let engine = open_meta(&data, &key, 16 * 1024 * 1024);
+    for i in 0..20 {
+        assert!(
+            engine.get(STREAM, &format!("k{i}")).unwrap().is_some(),
+            "k{i} lost after compaction"
+        );
+    }
+    assert_eq!(
+        engine.get(STREAM, "k3").unwrap().unwrap().value,
+        DataValue::String("rewritten".into())
+    );
 }
 
 fn footer_crash_child() {
