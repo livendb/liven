@@ -209,8 +209,8 @@ Integrity increment 1 ships `segment_sealed`, `compacted` and
 `retention_deleted`. Still to do in later Phase 2 increments:
 
 - Emit `shred_purged` from `shred_tenant` (with key indices/segments), and
-  `snapshot`/`backup`/`restore` events when those features land. The event enum
-  already reserves them.
+  `backup`/`restore` events when those features land. The event enum already
+  reserves them. (`snapshot` is now emitted by increment 2, below.)
 - Rotate/compact `integrity.log` once it grows large; anchors provide the
   checkpoints but the log is currently unbounded.
 - A real Vault Transit sign integration test (the HTTP sign/verify methods are
@@ -221,3 +221,25 @@ Integrity increment 1 ships `segment_sealed`, `compacted` and
   directories and consider a background verifier once snapshots exist.
 - `IntegrityConfig` path checks currently live in the CLI for the external
   anchor; consider validating it inside `AppConfig::validate` too.
+
+## Phase 2, increment 2 — snapshot follow-ups
+
+Index snapshots shipped as sealed-prefix snapshots (`snapshots/index-*.snap`).
+Deferred:
+
+1. **Snapshot restore does not yet go through `DerivedIndex::watermark()` /
+   `rebuild_from()`.** `install_snapshot` writes the skipmap and timestamp
+   indexes directly so increment 2 is behaviour-preserving. When the vector /
+   full-text indexes land, route install and rebuild through the trait and make
+   `watermark()` the single source of truth for the cut.
+2. **`DerivedIndex::{watermark, rebuild_from}` are `#[allow(dead_code)]`.**
+   They have no callers until (1); remove the attribute then.
+3. **Snapshot cadence is hardcoded** to 600 s in `embed.rs` and `cli.rs` (and
+   once per rollover/compaction/retention). Add `storage.snapshot_interval` to
+   config before release.
+4. **Snapshots are not yet tied to the integrity manifest's segment-set cut**
+   beyond the `segment_set_hash` and the `snapshot` event. Backup/restore will
+   need the snapshot watermark and the manifest cut to agree.
+5. **Large-snapshot write cost** is not benchmarked; `write_snapshot` holds
+   `maintenance_lock` then `active_file` while cloning the index. Measure and
+   consider streaming the payload at 1M+ live keys.

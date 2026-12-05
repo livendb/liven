@@ -66,7 +66,8 @@ defer the migration.
   `integrity.log` records `segment_sealed`, `compacted` and
   `retention_deleted` events with a BLAKE3 hash chain and per-segment content
   hashes. `snapshots/`, backup and restore events are reserved for the next
-  increments.
+  increments. Snapshot events are emitted by increment 2 (below); backup and
+  restore remain reserved.
 - **Two levels:** `corruption` (hash chain + external anchors; not
   tamper-proof) and `tamper` (Ed25519-signed anchors with a key outside the data
   directory, or a Vault Transit `ed25519` key). Server mode requires
@@ -100,6 +101,36 @@ defer the migration.
   `integrity_error`).
 - **Feature:** `integrity` (pure-Rust `ed25519-dalek`) is part of `full` and is
   default-on. Without the feature, integrity runs at corruption level only.
+
+### Phase 2 — index snapshots (increment 2)
+
+- **Sealed-prefix index snapshots.** `snapshots/index-<watermark>.snap` stores
+  the live primary index and per-stream timestamp-index entries whose frames are
+  in sealed segments. The active segment is replayed after install, so recovery
+  skips the sealed prefix instead of replaying it. Recovery time on this host:
+  3.37–3.53 s → 1.62–1.64 s for 1M records (~2.1×). See
+  `bench-results/2026-12-05-phase2-snapshots.md`.
+- **Format:** `LIVSNAP1` + 112-byte header (magic, version, flags, suite,
+  watermark, created time, highest timestamp, segment-set hash, payload
+  length/CRC32/BLAKE3, header CRC). A snapshot is encrypted with the frame
+  cipher (purpose `liven/snapshot`) when the engine encrypts writes. Invalid
+  snapshots are discarded and recovery falls back to a full replay; a bad
+  snapshot never prevents an open.
+- **Triggers:** segment rollover, compaction, retention, and a periodic thread
+  (`StorageEngine::start_snapshot_thread`, 600 s in the embedded `Liven` and the
+  server). `StorageEngine::write_snapshot()` writes an explicit cut. Snapshots
+  are **not** written on shutdown, because that would let a later open skip
+  replaying sealed segments and miss corruption introduced after sealing.
+- **Recovery modes:** `Default` loads the newest valid snapshot and replays the
+  tail. `Strict` and `Repair` ignore snapshots and inspect every frame.
+- **New API:** `StorageEngine::{write_snapshot, loaded_snapshot_watermark,
+  start_snapshot_thread}`; `DerivedIndex::{watermark, rebuild_from}` (internal
+  hooks for later snapshot/ANN work). `Integrity::append_snapshot` emits the
+  `snapshot` manifest event (watermark + snapshot file hash).
+- **Deferred detection caveat:** corruption in a sealed segment that appears
+  after a snapshot is not seen at open (cheap open by design); reads fail closed
+  and the background scrub flags the segment. Use `verify_on_open = "full"` for
+  synchronous detection. See `docs/integrity.md`.
 
 ### Changed
 

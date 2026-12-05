@@ -173,6 +173,52 @@ impl IndexKey {
         Ok(out)
     }
 
+    /// Rebuild a key from its on-disk encoded bytes. Validates the namespace
+    /// and stream framing so a corrupt snapshot cannot manufacture a malformed
+    /// index key.
+    pub fn from_encoded(bytes: Vec<u8>) -> crate::error::Result<Self> {
+        let key = Self(bytes);
+        let mut pos = 1usize;
+        let Some(&count) = key.0.first() else {
+            return Err(crate::error::LivenError::Serialization(
+                "empty encoded index key".to_string(),
+            ));
+        };
+        if count as usize > MAX_NAMESPACE_DEPTH {
+            return Err(crate::error::LivenError::Serialization(
+                "snapshot index key exceeds namespace depth".to_string(),
+            ));
+        }
+        for _ in 0..count as usize {
+            let Some(len) = key.0.get(pos..pos + 2) else {
+                return Err(crate::error::LivenError::Serialization(
+                    "truncated snapshot namespace".to_string(),
+                ));
+            };
+            let len = u16::from_be_bytes([len[0], len[1]]) as usize;
+            pos += 2;
+            if key.0.get(pos..pos + len).is_none() {
+                return Err(crate::error::LivenError::Serialization(
+                    "truncated snapshot namespace component".to_string(),
+                ));
+            }
+            pos += len;
+        }
+        let Some(len) = key.0.get(pos..pos + 2) else {
+            return Err(crate::error::LivenError::Serialization(
+                "truncated snapshot stream".to_string(),
+            ));
+        };
+        let len = u16::from_be_bytes([len[0], len[1]]) as usize;
+        pos += 2;
+        if key.0.get(pos..pos + len).is_none() {
+            return Err(crate::error::LivenError::Serialization(
+                "truncated snapshot stream name".to_string(),
+            ));
+        }
+        Ok(key)
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }

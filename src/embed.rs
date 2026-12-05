@@ -206,9 +206,9 @@ impl Liven {
         }
         engine.compaction_threshold_segments = config.compaction_threshold_segments;
         engine.compaction_threshold_bytes = config.compaction_threshold_bytes;
-        Ok(Self {
-            engine: Arc::new(engine),
-        })
+        let engine = Arc::new(engine);
+        engine.start_snapshot_thread(Duration::from_secs(600));
+        Ok(Self { engine })
     }
 
     /// Current integrity state (`disabled`, `bootstrapping`, `ready` or

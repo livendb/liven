@@ -43,6 +43,15 @@ impl TimestampIndex {
             .collect()
     }
 
+    /// Snapshot every `((timestamp, seq_id), pointer)` entry. Used by index
+    /// snapshots; not on the read hot path.
+    pub fn entries(&self) -> Vec<((i64, u64), LogPointer)> {
+        self.inner
+            .iter()
+            .map(|entry| (*entry.key(), *entry.value()))
+            .collect()
+    }
+
     /// Returns the number of entries in the index.
     pub fn len(&self) -> usize {
         self.inner.len()

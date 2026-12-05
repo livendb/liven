@@ -5,6 +5,7 @@
 //! cargo bench --features test-hooks --bench integrity_bench -- --mode append --ops 20000
 //! cargo bench --features test-hooks --bench integrity_bench -- --mode open --mb 1024 --verify cheap
 //! cargo bench --features test-hooks --bench integrity_bench -- --mode open --mb 10240 --verify full
+//! cargo bench --features test-hooks --bench integrity_bench -- --mode recover --records 1000000
 //! ```
 
 use liven::integrity::{
@@ -32,7 +33,8 @@ fn main() {
         "hash" => hash_bench(&args),
         "append" => append_bench(&args),
         "open" => open_bench(&args),
-        other => panic!("unknown --mode {other}; use hash, append or open"),
+        "recover" => recover_bench(&args),
+        other => panic!("unknown --mode {other}; use hash, append, open or recover"),
     }
 }
 
@@ -150,6 +152,63 @@ fn open_bench(args: &[String]) {
         engine.live_key_count()
     );
     drop(engine);
+}
+
+fn recover_bench(args: &[String]) {
+    let records: usize = arg_value(args, "--records", "1000000").parse().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+
+    {
+        let engine = recover_options(dir.path()).open().unwrap();
+        let value = DataValue::String("x".repeat(64));
+        for i in 0..records {
+            engine
+                .append("bench", &format!("k{i}"), value.clone(), false)
+                .unwrap();
+        }
+    }
+
+    let start = Instant::now();
+    let engine = recover_options(dir.path()).open().unwrap();
+    let no_snapshot = start.elapsed().as_secs_f64();
+    let keys = engine.live_key_count();
+    assert!(
+        engine.loaded_snapshot_watermark().is_none(),
+        "baseline open must not use a snapshot"
+    );
+    drop(engine);
+
+    {
+        let engine = recover_options(dir.path()).open().unwrap();
+        let path = engine.write_snapshot().unwrap().expect("snapshot");
+        println!("snapshot written: {}", path.display());
+    }
+
+    let start = Instant::now();
+    let engine = recover_options(dir.path()).open().unwrap();
+    let with_snapshot = start.elapsed().as_secs_f64();
+    let watermark = engine
+        .loaded_snapshot_watermark()
+        .expect("snapshot should load");
+    assert_eq!(engine.live_key_count(), keys);
+    drop(engine);
+
+    println!(
+        "recover: {records} records, {keys} keys: replay {no_snapshot:.3}s vs snapshot(watermark {watermark}) {with_snapshot:.3}s = {:.1}x",
+        no_snapshot / with_snapshot
+    );
+}
+
+fn recover_options(dir: &Path) -> StorageOptions {
+    let mut options = StorageOptions::new(dir)
+        .segment_size(1024 * 1024)
+        .max_index_ram_bytes(512 * 1024 * 1024)
+        .integrity(integrity_options(VerifyOnOpen::Off, false));
+    #[cfg(feature = "test-hooks")]
+    {
+        options = options.sync_mode("off");
+    }
+    options
 }
 
 fn build_synthetic_db(dir: &Path, total_mb: u64) {

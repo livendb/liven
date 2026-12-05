@@ -103,6 +103,7 @@ pub(crate) mod derived_index;
 #[allow(unsafe_code)]
 pub mod key;
 pub mod ring_buffer;
+pub(crate) mod snapshot;
 pub mod timestamp_index;
 
 /// # Safety
@@ -403,6 +404,8 @@ pub struct StorageEngine {
     pub write_lock: Arc<Mutex<()>>,
     pub(crate) timestamp_indexes:
         Arc<Mutex<HashMap<IndexKey, Arc<timestamp_index::TimestampIndex>>>>,
+    /// Highest log sequence applied to derived indexes.
+    derived_watermark: Arc<AtomicU64>,
     /// Exact per-namespace index-RAM counters. Looked up once per handle/write so
     /// accounting is a single atomic add.
     namespace_ram: Arc<Mutex<HashMap<Vec<String>, Arc<AtomicU64>>>>,
@@ -474,6 +477,10 @@ pub struct StorageEngine {
     bad_segments: Arc<RwLock<HashSet<u64>>>,
     /// Background content-hash scrub thread.
     scrub_handle: Option<std::thread::JoinHandle<()>>,
+    /// Set after a segment rollover so the snapshot thread writes a fresh cut.
+    snapshot_requested: Arc<AtomicBool>,
+    /// Watermark of the snapshot loaded during this open, if any.
+    loaded_snapshot_watermark: Option<u64>,
 }
 
 use std::cell::RefCell;
@@ -1054,6 +1061,7 @@ impl StorageEngine {
         let compaction_threshold_bytes = 64 * 1024 * 1024;
         let segment_id_counter = Arc::new(AtomicU64::new(1));
         let timestamp_indexes = Arc::new(Mutex::new(HashMap::new()));
+        let derived_watermark = Arc::new(AtomicU64::new(0));
         let namespace_ram = Arc::new(Mutex::new(HashMap::new()));
         let ns_high_water = Arc::new(Mutex::new(HashSet::new()));
 
@@ -1098,6 +1106,7 @@ impl StorageEngine {
             segment_id_counter: segment_id_counter.clone(),
             write_lock: write_lock.clone(),
             timestamp_indexes: timestamp_indexes.clone(),
+            derived_watermark: derived_watermark.clone(),
             namespace_ram: namespace_ram.clone(),
             ns_high_water: ns_high_water.clone(),
             flusher_handle: None,
@@ -1123,6 +1132,8 @@ impl StorageEngine {
             bootstrap_handle: None,
             bad_segments: Arc::new(RwLock::new(HashSet::new())),
             scrub_handle: None,
+            snapshot_requested: Arc::new(AtomicBool::new(false)),
+            loaded_snapshot_watermark: None,
         };
 
         engine.recover()?;
@@ -1182,6 +1193,7 @@ impl StorageEngine {
         let flusher_batches = flush_batches.clone();
         let flusher_entries = flush_entries.clone();
         let flusher_timestamp_indexes = engine.timestamp_indexes.clone();
+        let flusher_derived_watermark = engine.derived_watermark.clone();
         let flusher_drain_window_us = engine.commit_drain_window_us;
         let flusher_max_batch = engine.commit_max_batch_size;
         let flusher_format = engine.format_version;
@@ -1192,6 +1204,7 @@ impl StorageEngine {
         let flusher_encrypt_metadata = engine.encrypt_metadata;
         let flusher_integrity = engine.integrity.clone();
         let flusher_active_hash = engine.active_hash.clone();
+        let flusher_snapshot_requested = engine.snapshot_requested.clone();
 
         let flusher_handle = std::thread::spawn(move || {
             run_flusher_loop(
@@ -1217,6 +1230,7 @@ impl StorageEngine {
                 flusher_batches,
                 flusher_entries,
                 flusher_timestamp_indexes,
+                flusher_derived_watermark,
                 flusher_drain_window_us,
                 flusher_max_batch,
                 flusher_format,
@@ -1227,6 +1241,7 @@ impl StorageEngine {
                 flusher_encrypt_metadata,
                 flusher_integrity,
                 flusher_active_hash,
+                flusher_snapshot_requested,
             );
         });
 
@@ -1437,6 +1452,7 @@ impl StorageEngine {
         let streams_set = Arc::new(Mutex::new(HashSet::new()));
         let file_handles = Arc::new(Mutex::new(HashMap::new()));
         let timestamp_indexes = Arc::new(Mutex::new(HashMap::new()));
+        let derived_watermark = Arc::new(AtomicU64::new(0));
         let namespace_ram = Arc::new(Mutex::new(HashMap::new()));
         let ns_high_water = Arc::new(Mutex::new(HashSet::new()));
         let active_segment_id = Arc::new(AtomicU64::new(1));
@@ -1485,6 +1501,7 @@ impl StorageEngine {
             segment_id_counter: Arc::new(AtomicU64::new(1)),
             write_lock: Arc::new(Mutex::new(())),
             timestamp_indexes,
+            derived_watermark,
             namespace_ram,
             ns_high_water,
             flusher_handle: None,
@@ -1510,6 +1527,8 @@ impl StorageEngine {
             bootstrap_handle: None,
             bad_segments: Arc::new(RwLock::new(HashSet::new())),
             scrub_handle: None,
+            snapshot_requested: Arc::new(AtomicBool::new(false)),
+            loaded_snapshot_watermark: None,
         };
 
         engine.recover()?;
@@ -1527,6 +1546,33 @@ impl StorageEngine {
         self.active_segment_id.load(Ordering::SeqCst)
     }
 
+    /// Start a best-effort snapshot scheduler. The thread holds only a `Weak`
+    /// reference, so it exits after the engine is dropped. Snapshots are written
+    /// after a rollover request and at most once per `interval`.
+    pub fn start_snapshot_thread(self: &Arc<Self>, interval: Duration) {
+        if interval.is_zero() {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let requested = self.snapshot_requested.clone();
+        std::thread::spawn(move || {
+            let mut last = Instant::now();
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let Some(engine) = weak.upgrade() else {
+                    break;
+                };
+                let due = requested.swap(false, Ordering::SeqCst) || last.elapsed() >= interval;
+                if due {
+                    if let Err(e) = engine.write_snapshot() {
+                        warn!("scheduled snapshot failed: {e}");
+                    }
+                    last = Instant::now();
+                }
+            }
+        });
+    }
+
     /// Current integrity state (`disabled`, `bootstrapping`, `ready` or
     /// `degraded`).
     pub fn integrity_status(&self) -> IntegrityStatus {
@@ -1539,6 +1585,11 @@ impl StorageEngine {
     /// Manifest head `(event_seq, hash)`, or `None` when integrity is disabled.
     pub fn integrity_head(&self) -> Option<(u64, [u8; 32])> {
         self.integrity.as_ref().map(|integrity| integrity.head())
+    }
+
+    /// Snapshot watermark loaded during this open, if any.
+    pub fn loaded_snapshot_watermark(&self) -> Option<u64> {
+        self.loaded_snapshot_watermark
     }
 
     /// Helper to get a segment path from its ID
@@ -1587,6 +1638,20 @@ impl StorageEngine {
 
         segments.sort_by_key(|a| a.0);
 
+        // Strict and repair recovery must inspect every frame; a snapshot would
+        // let them skip a corrupted frame that the snapshot already covers.
+        let snapshot = if self.recovery_mode == RecoveryMode::Default {
+            self.load_snapshot()
+        } else {
+            None
+        };
+        let snapshot_watermark = snapshot.as_ref().map_or(0, |s| s.watermark);
+        if let Some(data) = snapshot {
+            let watermark = data.watermark;
+            self.install_snapshot(data)?;
+            self.loaded_snapshot_watermark = Some(watermark);
+        }
+
         // Track the id ceilings up front (no file I/O). The active normal
         // segment is chosen *after* the single replay pass below using the
         // highest complete sequence id per segment, so a segment file is never
@@ -1610,7 +1675,7 @@ impl StorageEngine {
         // lets the replay pass be the only pass over each segment file.
         let mut deferred_tears: Vec<DeferredTear> = Vec::new();
 
-        let mut highest_seq = 0;
+        let mut highest_seq = snapshot_watermark;
         // Highest sequence ID seen for each key during this replay, including
         // tombstones. A tombstone removes the SkipMap entry, so without this
         // watermark an older frame replayed later (for example from a compacted
@@ -1737,6 +1802,11 @@ impl StorageEngine {
                 // active-id selection before any CRC/decode validation.
                 seg_max_seq = seg_max_seq.max(seq_id);
                 seg_has_frame = true;
+                if seq_id <= snapshot_watermark {
+                    max_seq_in_prefix = max_seq_in_prefix.max(seq_id);
+                    offset += 26 + payload_len;
+                    continue;
+                }
 
                 // Read payload and verify CRC
                 let mut payload_buf = vec![0u8; payload_len as usize];
@@ -2135,6 +2205,321 @@ impl StorageEngine {
 
         self.recovery_report = Some(report);
 
+        Ok(())
+    }
+
+    fn snapshots_dir(&self) -> PathBuf {
+        self.data_dir.join("snapshots")
+    }
+
+    fn snapshot_segment_set_hash(
+        &self,
+        ids: &std::collections::BTreeSet<u64>,
+    ) -> crate::error::Result<[u8; 32]> {
+        let mut hasher = blake3::Hasher::new();
+        for id in ids {
+            let path = self.segment_path(*id);
+            let len = match fs::metadata(&path) {
+                Ok(meta) => meta.len(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(LivenError::Integrity(format!(
+                        "snapshot references missing segment {id}"
+                    )));
+                }
+                Err(e) => return Err(LivenError::Io(e)),
+            };
+            let content_hash = self
+                .integrity
+                .as_ref()
+                .and_then(|integrity| integrity.latest_sealed(*id))
+                .map_or([0u8; 32], |(_, hash)| hash);
+            hasher.update(&id.to_be_bytes());
+            hasher.update(&len.to_be_bytes());
+            hasher.update(&content_hash);
+        }
+        Ok(*hasher.finalize().as_bytes())
+    }
+
+    fn referenced_ids(
+        primary: &[(IndexKey, LogPointer)],
+        timestamps: &snapshot::StreamTimestamps,
+    ) -> std::collections::BTreeSet<u64> {
+        let mut ids = std::collections::BTreeSet::new();
+        for (_, pointer) in primary {
+            ids.insert(pointer.segment_id);
+        }
+        for (_, entries) in timestamps {
+            for (_, _, pointer) in entries {
+                ids.insert(pointer.segment_id);
+            }
+        }
+        ids
+    }
+
+    /// Write a snapshot covering only the sealed prefix. The active segment is
+    /// replayed on recovery. Best effort: failures are logged by callers.
+    pub fn write_snapshot(&self) -> crate::error::Result<Option<PathBuf>> {
+        let _maintenance = self.maintenance_lock.lock().unwrap();
+        let active_id = self.active_segment_id.load(Ordering::SeqCst);
+        let mut primary = Vec::new();
+        let mut streams = std::collections::BTreeSet::new();
+        let timestamps: snapshot::StreamTimestamps;
+        let mut watermark = 0u64;
+        let mut highest_timestamp = 0i64;
+        {
+            let _active = self.active_file.lock().unwrap();
+            for entry in self.skipmap.iter() {
+                let pointer = *entry.value();
+                if pointer.segment_id == active_id {
+                    continue;
+                }
+                watermark = watermark.max(pointer.seq_id);
+                highest_timestamp = highest_timestamp.max(pointer.timestamp);
+                streams.insert(entry.key().stream_prefix_of());
+                primary.push((entry.key().clone(), pointer));
+            }
+            let indexes = self.timestamp_indexes.lock().unwrap();
+            let mut per_stream: snapshot::StreamTimestamps = Vec::new();
+            for (stream, index) in indexes.iter() {
+                let mut entries: snapshot::TimestampEntries = index
+                    .entries()
+                    .into_iter()
+                    .filter_map(|((ts, seq), pointer)| {
+                        (pointer.segment_id != active_id).then_some((ts, seq, pointer))
+                    })
+                    .collect();
+                if entries.is_empty() {
+                    continue;
+                }
+                entries.sort_by_key(|(ts, seq, _)| (*ts, *seq));
+                for (_, _, pointer) in &entries {
+                    watermark = watermark.max(pointer.seq_id);
+                    highest_timestamp = highest_timestamp.max(pointer.timestamp);
+                }
+                per_stream.push((stream.clone(), entries));
+            }
+            per_stream.sort_by(|a, b| a.0.cmp(&b.0));
+            timestamps = per_stream;
+        }
+        if primary.is_empty() && timestamps.is_empty() {
+            return Ok(None);
+        }
+        primary.sort_by(|a, b| a.0.cmp(&b.0));
+        let streams: Vec<IndexKey> = streams.into_iter().collect();
+        let ids = Self::referenced_ids(&primary, &timestamps);
+        let segment_set_hash = self.snapshot_segment_set_hash(&ids)?;
+        let created_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let data = snapshot::SnapshotData {
+            watermark,
+            created_ms,
+            highest_timestamp,
+            segment_set_hash,
+            primary,
+            streams,
+            timestamps,
+        };
+        let plain = snapshot::encode_payload(&data);
+        let mut flags = 0u8;
+        let mut suite = 0u8;
+        let mut payload = plain;
+        if self.encryption_mode.encrypts_writes()
+            && let Some(cipher) = self.cipher.as_deref()
+        {
+            flags = snapshot::SNAPSHOT_FLAG_ENCRYPTED;
+            suite = 1;
+            let aad = AadContext {
+                seq_id: watermark,
+                timestamp: created_ms,
+                type_tag: 0,
+                flags,
+                payload_len: 0,
+                metadata: &segment_set_hash,
+            };
+            payload = cipher.encrypt("liven/snapshot", &aad, &payload)?;
+        }
+        let header = snapshot::SnapshotHeader {
+            flags,
+            suite,
+            watermark,
+            created_ms,
+            highest_timestamp,
+            segment_set_hash,
+            payload_len: payload.len() as u32,
+            payload_crc32: crc32fast::hash(&payload),
+            payload_hash: *blake3::hash(&payload).as_bytes(),
+        };
+        let mut file = Vec::with_capacity(snapshot::SNAPSHOT_HEADER_LEN + payload.len());
+        file.extend_from_slice(&header.encode());
+        file.extend_from_slice(&payload);
+        let file_hash = *blake3::hash(&file).as_bytes();
+
+        let dir = self.snapshots_dir();
+        fs::create_dir_all(&dir).map_err(LivenError::Io)?;
+        let path = dir.join(format!("index-{watermark:020}.snap"));
+        let tmp = dir.join(format!(".index-{watermark:020}.tmp.{}", std::process::id()));
+        {
+            let mut out = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp)
+                .map_err(LivenError::Io)?;
+            out.write_all(&file).map_err(LivenError::Io)?;
+            out.sync_all().map_err(LivenError::Io)?;
+        }
+        fs::rename(&tmp, &path).map_err(LivenError::Io)?;
+        sync_data_dir(&dir).map_err(LivenError::Io)?;
+        if let Some(integrity) = &self.integrity {
+            integrity.append_snapshot(watermark, file_hash)?;
+        }
+        self.prune_snapshots(&path);
+        info!(
+            "wrote integrity snapshot {} (watermark {watermark})",
+            path.display()
+        );
+        Ok(Some(path))
+    }
+
+    fn prune_snapshots(&self, keep: &Path) {
+        let dir = self.snapshots_dir();
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return;
+        };
+        let mut snapshots: Vec<(u64, PathBuf)> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let path = e.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("snap") {
+                    return None;
+                }
+                let bytes = fs::read(&path).ok()?;
+                let header = snapshot::SnapshotHeader::decode(&bytes).ok()?;
+                Some((header.watermark, path))
+            })
+            .collect();
+        snapshots.sort_by_key(|(watermark, _)| std::cmp::Reverse(*watermark));
+        for (_, path) in snapshots.into_iter().skip(2) {
+            if path != keep {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    /// Load the newest valid snapshot. Invalid snapshots are logged and ignored.
+    fn load_snapshot(&self) -> Option<snapshot::SnapshotData> {
+        let dir = self.snapshots_dir();
+        let entries = fs::read_dir(&dir).ok()?;
+        let mut snapshots: Vec<(u64, PathBuf)> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let path = e.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("snap") {
+                    return None;
+                }
+                let bytes = fs::read(&path).ok()?;
+                let header = snapshot::SnapshotHeader::decode(&bytes).ok()?;
+                Some((header.watermark, path))
+            })
+            .collect();
+        snapshots.sort_by_key(|(watermark, _)| std::cmp::Reverse(*watermark));
+        for (_, path) in snapshots {
+            match self.load_snapshot_file(&path) {
+                Ok(data) => return Some(data),
+                Err(e) => warn!("discarding snapshot {}: {e}", path.display()),
+            }
+        }
+        None
+    }
+
+    fn load_snapshot_file(&self, path: &Path) -> crate::error::Result<snapshot::SnapshotData> {
+        let bytes = fs::read(path).map_err(LivenError::Io)?;
+        let header = snapshot::SnapshotHeader::decode(&bytes)?;
+        let payload_end = snapshot::SNAPSHOT_HEADER_LEN + header.payload_len as usize;
+        if payload_end != bytes.len() {
+            return Err(LivenError::Serialization(
+                "snapshot payload length does not match the file".to_string(),
+            ));
+        }
+        let payload = &bytes[snapshot::SNAPSHOT_HEADER_LEN..];
+        if crc32fast::hash(payload) != header.payload_crc32
+            || blake3::hash(payload).as_bytes() != &header.payload_hash
+        {
+            return Err(LivenError::Serialization(
+                "snapshot payload checksum mismatch".to_string(),
+            ));
+        }
+        let plain = if header.flags & snapshot::SNAPSHOT_FLAG_ENCRYPTED != 0 {
+            let Some(cipher) = self.cipher.as_deref() else {
+                return Err(LivenError::Encryption(
+                    "snapshot is encrypted but no key is configured".to_string(),
+                ));
+            };
+            let aad = AadContext {
+                seq_id: header.watermark,
+                timestamp: header.created_ms,
+                type_tag: 0,
+                flags: header.flags,
+                payload_len: 0,
+                metadata: &header.segment_set_hash,
+            };
+            cipher.decrypt(&aad, payload)?
+        } else {
+            payload.to_vec()
+        };
+        let mut data = snapshot::decode_payload(&plain)?;
+        let ids = Self::referenced_ids(&data.primary, &data.timestamps);
+        let segment_set_hash = self.snapshot_segment_set_hash(&ids)?;
+        if segment_set_hash != header.segment_set_hash {
+            return Err(LivenError::Integrity(
+                "snapshot segment set no longer matches the manifest/files".to_string(),
+            ));
+        }
+        data.watermark = header.watermark;
+        data.created_ms = header.created_ms;
+        data.highest_timestamp = header.highest_timestamp;
+        data.segment_set_hash = header.segment_set_hash;
+        Ok(data)
+    }
+
+    fn install_snapshot(&mut self, data: snapshot::SnapshotData) -> crate::error::Result<()> {
+        let _active = self.active_file.lock().unwrap();
+        for (key, pointer) in data.primary {
+            let charge = primary_charge(&key) + TIMESTAMP_INDEX_NODE_BYTES;
+            self.index_ram_bytes.fetch_add(charge, Ordering::SeqCst);
+            let ns = key.decode_stream().map(|(ns, _)| ns).unwrap_or_default();
+            self.namespace_counter(&ns)
+                .fetch_add(charge, Ordering::SeqCst);
+            self.skipmap.insert(key, pointer);
+        }
+        {
+            let mut streams = self.streams_set.lock().unwrap();
+            streams.extend(data.streams);
+        }
+        {
+            let mut indexes = self.timestamp_indexes.lock().unwrap();
+            for (stream, entries) in data.timestamps {
+                let index = indexes
+                    .entry(stream.clone())
+                    .or_insert_with(|| Arc::new(timestamp_index::TimestampIndex::new()));
+                for (timestamp, seq_id, pointer) in entries {
+                    index.insert(timestamp, seq_id, pointer);
+                }
+            }
+        }
+        self.derived_watermark
+            .store(data.watermark, Ordering::SeqCst);
+        let current = self.index_ram_bytes.load(Ordering::SeqCst);
+        if current > self.max_index_ram_bytes {
+            warn!(
+                "RECOVERY: snapshot index exceeds max_index_ram_bytes ({} > {})",
+                current, self.max_index_ram_bytes
+            );
+            self.index_high_water_reached.store(true, Ordering::SeqCst);
+        }
+        info!("loaded integrity snapshot at watermark {}", data.watermark);
         Ok(())
     }
 
@@ -3109,6 +3494,7 @@ impl StorageEngine {
             self.timestamp_indexes.clone(),
             self.index_ram_bytes.clone(),
             Some(self.namespace_counter(&ns)),
+            self.derived_watermark.clone(),
         )
     }
 
@@ -3269,6 +3655,7 @@ impl StorageEngine {
         };
         *self.active_hash.lock().unwrap() =
             SegmentHashState::new(new_active_id, self.format_version, &header_bytes);
+        self.snapshot_requested.store(true, Ordering::SeqCst);
         info!("Rolled over to new active segment {new_active_id} (purge)");
         Ok(())
     }
@@ -4208,6 +4595,10 @@ impl StorageEngine {
             "Log compaction completed successfully. Compacted Segment ID: {}, Size: {} bytes",
             compacted_segment_id, offset
         );
+        drop(_maintenance);
+        if let Err(e) = self.write_snapshot() {
+            warn!("post-compaction snapshot failed: {e}");
+        }
         Ok(())
     }
 }
@@ -5020,6 +5411,7 @@ fn run_flusher_loop(
     flush_batches: Arc<AtomicU64>,
     flush_entries: Arc<AtomicU64>,
     timestamp_indexes: Arc<Mutex<HashMap<IndexKey, Arc<timestamp_index::TimestampIndex>>>>,
+    derived_watermark: Arc<AtomicU64>,
     drain_window_us: u64,
     max_batch: usize,
     format_version: u8,
@@ -5030,6 +5422,7 @@ fn run_flusher_loop(
     encrypt_metadata: bool,
     integrity: Option<Arc<Integrity>>,
     active_hash: Arc<Mutex<SegmentHashState>>,
+    snapshot_requested: Arc<AtomicBool>,
 ) {
     // Solo-caller fast path: if the channel is empty after a short check,
     // flush immediately instead of waiting out the full drain window.
@@ -5103,6 +5496,7 @@ fn run_flusher_loop(
             &high_water_reached,
             &flush_fsyncs,
             &timestamp_indexes,
+            &derived_watermark,
             format_version,
             &active_segment_v2,
             &ns_quota,
@@ -5111,6 +5505,7 @@ fn run_flusher_loop(
             encrypt_metadata,
             integrity.as_deref(),
             &active_hash,
+            &snapshot_requested,
         ) {
             // Notify all waiting entries of the failure
             for entry in batch.drain(..) {
@@ -5165,6 +5560,7 @@ fn execute_batch_append(
     high_water_reached: &Arc<AtomicBool>,
     flush_fsyncs: &Arc<AtomicU64>,
     timestamp_indexes: &Arc<Mutex<HashMap<IndexKey, Arc<timestamp_index::TimestampIndex>>>>,
+    derived_watermark: &Arc<AtomicU64>,
     format_version: u8,
     active_segment_v2: &Arc<AtomicBool>,
     ns_quota: &Arc<AtomicU64>,
@@ -5173,6 +5569,7 @@ fn execute_batch_append(
     encrypt_metadata: bool,
     integrity: Option<&Integrity>,
     active_hash: &Arc<Mutex<SegmentHashState>>,
+    snapshot_requested: &Arc<AtomicBool>,
 ) -> crate::error::Result<()> {
     let mut active_file_guard = active_file.lock().unwrap();
     let mut active_size_guard = active_size.lock().unwrap();
@@ -5230,6 +5627,7 @@ fn execute_batch_append(
         *active_hash.lock().unwrap() =
             SegmentHashState::new(new_active_id, format_version, &header);
         active_segment_v2.store(true, Ordering::SeqCst);
+        snapshot_requested.store(true, Ordering::SeqCst);
     }
     let payload_v2 = active_segment_v2.load(Ordering::Relaxed);
 
@@ -5759,6 +6157,7 @@ fn execute_batch_append(
         *active_hash.lock().unwrap() =
             SegmentHashState::new(new_active_id, format_version, &header_bytes);
         active_segment_v2.store(format_version == 2, Ordering::SeqCst);
+        snapshot_requested.store(true, Ordering::SeqCst);
         info!("Rolled over to new active segment: {}", new_active_id);
     }
 
@@ -5852,6 +6251,7 @@ fn execute_batch_append(
                         timestamp_indexes.clone(),
                         index_ram_bytes.clone(),
                         Some(ns_ram.clone()),
+                        derived_watermark.clone(),
                     );
                     let node_overhead = primary_charge(&index_key);
                     let previous = skipmap.get(&index_key).map(|e| *e.value());
@@ -5895,6 +6295,7 @@ fn execute_batch_append(
                         timestamp_indexes.clone(),
                         index_ram_bytes.clone(),
                         Some(ns_ram.clone()),
+                        derived_watermark.clone(),
                     );
                     let node_overhead = primary_charge(&index_key);
 
@@ -5932,6 +6333,7 @@ fn execute_batch_append(
                             timestamp_indexes.clone(),
                             index_ram_bytes.clone(),
                             Some(ns_ram.clone()),
+                            derived_watermark.clone(),
                         );
                         let node_overhead = primary_charge(&index_key);
                         let previous = skipmap.get(&index_key).map(|e| *e.value());
@@ -6550,6 +6952,10 @@ impl StorageEngine {
                 report.deleted_segments, report.deleted_keys, report.freed_bytes
             );
         }
+        drop(_maintenance);
+        if let Err(e) = self.write_snapshot() {
+            warn!("post-retention snapshot failed: {e}");
+        }
         Ok(report)
     }
 }
@@ -6770,6 +7176,7 @@ mod ack_tests {
             &high_water,
             &fsyncs,
             &timestamp_indexes,
+            &Arc::new(AtomicU64::new(0)),
             2,
             &active_v2,
             &Arc::new(AtomicU64::new(0)),
@@ -6778,6 +7185,7 @@ mod ack_tests {
             false,
             None,
             &Arc::new(Mutex::new(SegmentHashState::empty(2))),
+            &Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
 
@@ -6806,6 +7214,10 @@ impl Drop for StorageEngine {
         if let Some(handle) = self.scrub_handle.take() {
             let _ = handle.join();
         }
+        // No snapshot on shutdown: snapshots are written after rollover,
+        // compaction/retention, before backup and periodically. Writing one
+        // here would let a later open skip replaying the sealed prefix and so
+        // miss corruption introduced into those segments after sealing.
         if let Some(integrity) = &self.integrity
             && let Err(e) = integrity.anchor_now()
         {

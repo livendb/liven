@@ -858,6 +858,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let engine = Arc::new(engine);
+            engine.start_snapshot_thread(std::time::Duration::from_secs(600));
 
             // Start embedded Axum web servers
             server::run_server(engine, config, run_ui).await?;

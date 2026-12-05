@@ -794,6 +794,17 @@ impl Integrity {
         self.anchor_now()
     }
 
+    pub fn append_snapshot(
+        &self,
+        watermark: u64,
+        snapshot_hash: [u8; 32],
+    ) -> crate::error::Result<()> {
+        self.append_event(IntegrityEvent::Snapshot {
+            watermark,
+            snapshot_hash: hex(&snapshot_hash),
+        })
+    }
+
     pub fn append_compacted(
         &self,
         inputs: &[u64],

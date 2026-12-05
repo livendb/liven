@@ -52,6 +52,24 @@ pub(crate) trait DerivedIndex: Send + Sync {
     ) {
         self.on_append(key, stream, previous, pointer);
     }
+
+    /// Highest log sequence this derived index has applied. Snapshot loading
+    /// uses this to decide what tail must be replayed.
+    #[allow(dead_code)]
+    fn watermark(&self) -> u64 {
+        0
+    }
+
+    /// Rebuild from a sequence of already-decoded live entries. Callers pass
+    /// entries after the snapshot watermark; implementations must be idempotent.
+    #[allow(dead_code)]
+    fn rebuild_from(&self, entries: &[(IndexKey, LogPointer)]) -> crate::error::Result<()> {
+        for (key, pointer) in entries {
+            let stream = key.stream_prefix_of();
+            self.on_recover(key, &stream, None, *pointer);
+        }
+        Ok(())
+    }
 }
 
 /// [`DerivedIndex`] adapter for the per-(namespace, stream) timestamp index
@@ -60,6 +78,7 @@ pub(crate) struct TimestampIndexAdapter {
     indexes: Arc<Mutex<HashMap<IndexKey, Arc<TimestampIndex>>>>,
     ram: Arc<AtomicU64>,
     ns_ram: Option<Arc<AtomicU64>>,
+    applied_seq: Arc<AtomicU64>,
 }
 
 impl TimestampIndexAdapter {
@@ -67,11 +86,13 @@ impl TimestampIndexAdapter {
         indexes: Arc<Mutex<HashMap<IndexKey, Arc<TimestampIndex>>>>,
         ram: Arc<AtomicU64>,
         ns_ram: Option<Arc<AtomicU64>>,
+        applied_seq: Arc<AtomicU64>,
     ) -> Self {
         Self {
             indexes,
             ram,
             ns_ram,
+            applied_seq,
         }
     }
 
@@ -124,6 +145,7 @@ impl DerivedIndex for TimestampIndexAdapter {
             self.remove(stream, prev);
         }
         self.insert(stream, pointer, true);
+        self.applied_seq.fetch_max(pointer.seq_id, Ordering::SeqCst);
     }
 
     fn on_tombstone(&self, _key: &IndexKey, stream: &IndexKey, previous: LogPointer) {
@@ -164,5 +186,19 @@ impl DerivedIndex for TimestampIndexAdapter {
             self.remove(stream, prev);
         }
         self.insert(stream, pointer, false);
+        self.applied_seq.fetch_max(pointer.seq_id, Ordering::SeqCst);
+    }
+
+    fn watermark(&self) -> u64 {
+        self.applied_seq.load(Ordering::SeqCst)
+    }
+
+    fn rebuild_from(&self, entries: &[(IndexKey, LogPointer)]) -> crate::error::Result<()> {
+        for (key, pointer) in entries {
+            let stream = key.stream_prefix_of();
+            self.insert(&stream, *pointer, true);
+            self.applied_seq.fetch_max(pointer.seq_id, Ordering::SeqCst);
+        }
+        Ok(())
     }
 }
