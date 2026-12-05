@@ -25,6 +25,7 @@ fn config_path_from_args(args: &[String]) -> Option<PathBuf> {
     None
 }
 
+#[allow(dead_code)]
 fn load_config(args: &[String]) -> Result<liven::config::AppConfig, String> {
     liven::config::AppConfig::load_from(config_path_from_args(args).as_deref())
         .map_err(|e| format!("Failed to load config: {}", e))
@@ -36,6 +37,7 @@ fn configured_path() -> Option<&'static Path> {
 
 /// Write a secret file with 0600 permissions (recovery keys/exports).
 #[cfg(feature = "crypto")]
+#[allow(dead_code)]
 fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
@@ -160,6 +162,7 @@ fn print_usage() {
     );
 }
 
+#[allow(dead_code)]
 struct PidCleanup;
 
 impl Drop for PidCleanup {
