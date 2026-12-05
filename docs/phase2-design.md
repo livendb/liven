@@ -2,7 +2,9 @@
 
 Status: **proposal only. Do not implement until approved.**
 
-Constraints carried forward: pure Rust only; existing data directories and
+Constraints carried forward: pure Rust only (for the core/embedded build; the
+opt-in `server` TLS feature still uses `aws-lc-sys` through rustls until the
+TLS-provider decision); existing data directories and
 Vigil must keep working; acknowledged writes must survive crashes; encryption is
 opt-in and defaults to off; no C dependency may be added.
 

@@ -36,8 +36,11 @@ name = "liven"
 path = "src/main.rs"
 
 [features]
-default = ["full"]
-full = ["server", "tui", "integrity"]
+# The default build is the pure-Rust embedded set. Server, TUI and TLS are
+# opt-in so `liven` as a library does not compile any C (aws-lc-sys).
+# Use `--features full` or `--features server[,tls]` for a server build.
+default = ["integrity"]
+full = ["server", "tui", "tls", "integrity"]
 # Test-only crash injection and power-loss simulation hooks. OFF in release
 # binaries: without it, no env reads and no hot-path checks are compiled in.
 # Enabled automatically for `cargo test` and `cargo bench` through the self

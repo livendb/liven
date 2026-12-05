@@ -24,6 +24,14 @@ defer the migration.
 
 ### Breaking changes (library / server API)
 
+- **Default features are now the pure-Rust embedded set** (`default =
+  ["integrity"]`). `server`, `tui` and `tls` are opt-in: use
+  `--features full` (or `--features server[,tls]`). A default build no longer
+  compiles any C (blake3 uses its `pure` backend). A server build still pulls
+  `aws-lc-sys` through rustls; external TLS termination is the supported
+  pure-Rust server deployment until the TLS provider decision in
+  `docs/tls-provider-options.md`.
+
 - **`LivenError::KeyTooLong` gained a `max` field** so the message reports the
   configured limit instead of a hardcoded 32 bytes. Matches that destructure the
   variant by field must add `max` (or use `..`). `WireError::code_for` and the

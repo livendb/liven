@@ -63,8 +63,14 @@ jobs:
       - name: Test embedded core (no default features)
         run: cargo test --no-default-features --lib --tests
 
-      - name: Test full suite (lib + tests, no benches)
+      - name: Test embedded core (default features)
         run: cargo test --lib --tests
+
+      - name: Test full server suite (all features)
+        run: cargo test --all-features --lib --tests
+
+      - name: Lint full server suite (all features)
+        run: cargo clippy --all-features --lib --tests -- -D warnings
 
       - name: Audit dependencies
         run: |

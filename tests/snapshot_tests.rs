@@ -191,6 +191,61 @@ fn snapshot_then_post_cut_rollover_recovers_every_key() {
     }
 }
 
+#[test]
+fn stale_snapshot_after_compaction_is_discarded_and_full_replay_opens() {
+    let dir = TempDir::new().unwrap();
+    {
+        let engine = options(dir.path()).open().unwrap();
+        append_many(&engine, "old", 24);
+        engine.write_snapshot().unwrap().expect("snapshot A");
+        append_many(&engine, "new", 24);
+        engine.compact().unwrap();
+    }
+
+    // Simulate a crash after compaction deleted its inputs but before its fresh
+    // snapshot was written: keep only the pre-compaction snapshot. It now
+    // references deleted segments and must be discarded, falling back to a
+    // full replay.
+    let mut parsed: Vec<(u64, PathBuf)> = snapshot_files(dir.path())
+        .into_iter()
+        .filter_map(|p| {
+            let bytes = fs::read(&p).ok()?;
+            if bytes.len() < 20 {
+                return None;
+            }
+            Some((u64::from_be_bytes(bytes[12..20].try_into().ok()?), p))
+        })
+        .collect();
+    parsed.sort_by_key(|(watermark, _)| *watermark);
+    assert!(
+        parsed.len() >= 2,
+        "expected a pre- and post-compaction snapshot"
+    );
+    for (_, path) in parsed.iter().skip(1) {
+        fs::remove_file(path).unwrap();
+    }
+    assert!(
+        parsed[0].1.exists(),
+        "the stale snapshot must remain on disk"
+    );
+
+    let engine = options(dir.path()).open().unwrap();
+    assert!(
+        engine.loaded_snapshot_watermark().is_none(),
+        "a snapshot referencing deleted segments must be discarded"
+    );
+    for i in 0..24 {
+        assert!(
+            engine.get("events", &format!("old-{i}")).unwrap().is_some(),
+            "old-{i} lost during full replay"
+        );
+        assert!(
+            engine.get("events", &format!("new-{i}")).unwrap().is_some(),
+            "new-{i} lost during full replay"
+        );
+    }
+}
+
 /// A snapshot lets recovery skip replaying the sealed prefix. Corruption that
 /// appears in a sealed segment after the snapshot was taken is therefore not
 /// seen at open (the open is deliberately cheap), but any read that lands on
