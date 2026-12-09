@@ -450,10 +450,18 @@ pub struct StorageEngine {
     /// segments and move index pointers.
     maintenance_lock: Arc<Mutex<()>>,
     /// Hot-backup reader/writer lock. A backup holds the read side for the whole
-    /// copy; compaction and retention hold the write side for their whole
-    /// critical section, **before** `maintenance_lock`. This ordering (backup →
-    /// maintenance) is what prevents a deadlock: a backup never waits on
-    /// `maintenance_lock` while a compactor waits on `backup_lock`.
+    /// copy; compaction and retention take the write side only around the step
+    /// that unlinks segments.
+    ///
+    /// Lock order is **maintenance → backup** everywhere:
+    /// * a backup takes `maintenance_lock`, then the backup read lock, captures
+    ///   its cut, releases `maintenance_lock` and copies;
+    /// * compaction/retention do their (long) work under `maintenance_lock`
+    ///   and take the backup write lock only to unlink.
+    ///
+    /// A backup therefore never waits on `maintenance_lock` while holding the
+    /// read side, so a compactor waiting for the write side cannot deadlock it.
+    /// A running copy delays only the unlink, not compaction itself.
     backup_lock: Arc<RwLock<()>>,
     retention: Arc<Mutex<RetentionPolicy>>,
     pub max_connections: usize,
@@ -5078,10 +5086,9 @@ impl StorageEngine {
                     .to_string(),
             ));
         }
-        // Lock order is backup → maintenance everywhere. Compaction holds the
-        // backup write lock so no backup can enumerate a segment set that this
-        // pass is about to unlink.
-        let _backup = self.backup_lock.write().unwrap();
+        // Lock order is maintenance → backup everywhere (see `backup_lock`). The
+        // backup write lock is taken only around the unlink below, so a running
+        // backup copy does not stop compaction from doing its work.
         let _maintenance = self.maintenance_lock.lock().unwrap();
         info!("Starting log compaction...");
         let active_id = self.active_segment_id.load(Ordering::SeqCst);
@@ -5417,6 +5424,13 @@ impl StorageEngine {
                 handles_guard.remove(segment_id);
             }
         }
+
+        // Wait for any backup that is still copying (it may hold the inputs) and
+        // block new backup cuts while the inputs are unlinked. A backup acquires
+        // `maintenance_lock` before its read lock, so none can be waiting on
+        // `maintenance_lock` while holding the read side: no deadlock.
+        let _backup = self.backup_lock.write().unwrap();
+        test_crash_point("compaction_after_backup_lock");
 
         // Now we can safely remove the old inactive segment files!
         test_crash_point("before_unlink");
@@ -7880,8 +7894,7 @@ impl StorageEngine {
                     .to_string(),
             ));
         }
-        // Lock order is backup → maintenance everywhere (see `compact`).
-        let _backup = self.backup_lock.write().unwrap();
+        // Lock order is maintenance → backup everywhere (see `backup_lock`).
         let _maintenance = self.maintenance_lock.lock().unwrap();
         let policy = self.retention.lock().unwrap().clone();
         if policy.default_max_age_ms == 0 && policy.streams.is_empty() {
@@ -7909,14 +7922,25 @@ impl StorageEngine {
         segments.sort_by_key(|(id, _)| *id);
 
         let mut report = RetentionReport::default();
-        let mut first_unlink = true;
-        test_crash_point("retention_before_unlink");
+        // Decide what is expired first: this reads every inactive segment and
+        // needs only `maintenance_lock`, so a running backup copy does not block it.
+        let mut expired = Vec::new();
         for (segment_id, path) in segments {
             report.checked_segments += 1;
-            if !segment_is_fully_expired(&path, now, &policy).unwrap_or(false) {
-                continue;
+            if segment_is_fully_expired(&path, now, &policy).unwrap_or(false) {
+                expired.push((segment_id, path));
             }
+        }
+        // Only the deletions need the backup write lock (see `compact`).
+        let _backup = if expired.is_empty() {
+            None
+        } else {
+            Some(self.backup_lock.write().unwrap())
+        };
 
+        let mut first_unlink = true;
+        test_crash_point("retention_before_unlink");
+        for (segment_id, path) in expired {
             if let Some(integrity) = &self.integrity {
                 integrity.append_retention_deleted(
                     &[segment_id],
@@ -8140,12 +8164,6 @@ impl NamespaceHandle<'_> {
 }
 
 impl StorageEngine {
-    /// Take the backup read lock. The caller must hold it for the whole copy so
-    /// compaction/retention cannot unlink an enumerated segment.
-    pub(crate) fn backup_read_lock(&self) -> std::sync::RwLockReadGuard<'_, ()> {
-        self.backup_lock.read().unwrap()
-    }
-
     pub(crate) fn data_dir_ref(&self) -> &Path {
         &self.data_dir
     }
@@ -8164,11 +8182,20 @@ impl StorageEngine {
         crate::backup::backup_engine(self, target.as_ref(), &options)
     }
 
-    /// Capture a consistent cut under the brief write barrier. The caller holds
-    /// the backup read lock; this acquires `maintenance_lock` then `active_file`
-    /// so no rollover, compaction pointer swap or manifest append can interleave.
-    pub(crate) fn backup_barrier(&self) -> crate::error::Result<crate::backup::BackupCut> {
+    /// Capture a consistent cut under the brief write barrier and return it with
+    /// the backup read lock, which the caller must hold for the whole copy so
+    /// compaction/retention cannot unlink an enumerated segment.
+    ///
+    /// Lock order is maintenance → backup: `maintenance_lock` is taken first (no
+    /// compaction or retention is mid-flight), then the backup read lock (never
+    /// blocks: the write side is only taken by holders of `maintenance_lock`),
+    /// then `active_file` so no rollover or manifest append can interleave.
+    /// `maintenance_lock` is released on return; only the read lock is kept.
+    pub(crate) fn backup_barrier(
+        &self,
+    ) -> crate::error::Result<(std::sync::RwLockReadGuard<'_, ()>, crate::backup::BackupCut)> {
         let _maintenance = self.maintenance_lock.lock().unwrap();
+        let read = self.backup_lock.read().unwrap();
         let _active = self.active_file.lock().unwrap();
         let active_segment_id = self.active_segment_id.load(Ordering::SeqCst);
         let cut_seq = self
@@ -8238,17 +8265,20 @@ impl StorageEngine {
         }
 
         let snapshot = self.newest_snapshot_at_or_before(cut_seq);
-        Ok(crate::backup::BackupCut {
-            cut_seq,
-            active_segment_id,
-            active_offset,
-            sealed,
-            key_files,
-            integrity,
-            snapshot,
-            anchors,
-            format_version: self.format_version,
-        })
+        Ok((
+            read,
+            crate::backup::BackupCut {
+                cut_seq,
+                active_segment_id,
+                active_offset,
+                sealed,
+                key_files,
+                integrity,
+                snapshot,
+                anchors,
+                format_version: self.format_version,
+            },
+        ))
     }
 
     fn newest_snapshot_at_or_before(&self, cut_seq: u64) -> Option<(u64, PathBuf)> {

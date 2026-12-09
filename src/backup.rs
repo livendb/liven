@@ -47,11 +47,27 @@ pub struct BackupOptions {
     /// Re-hash every copied file against the manifest and fsync the target
     /// before declaring success. Default: `true`.
     pub verify: bool,
+    /// Test hook: sleep this long right after the cut, while holding the
+    /// backup read lock, to simulate a long copy. Per call (not an environment
+    /// variable) so parallel tests cannot affect each other.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub test_hold_after_cut: Option<std::time::Duration>,
+    /// Test hook: signalled once the cut is taken and the read lock is held.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub test_cut_signal: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl Default for BackupOptions {
     fn default() -> Self {
-        Self { verify: true }
+        Self {
+            verify: true,
+            #[cfg(feature = "test-hooks")]
+            test_hold_after_cut: None,
+            #[cfg(feature = "test-hooks")]
+            test_cut_signal: None,
+        }
     }
 }
 
@@ -202,11 +218,20 @@ pub(crate) fn backup_engine(
     target: &Path,
     options: &BackupOptions,
 ) -> crate::error::Result<BackupReport> {
-    // The read lock is held for the whole copy. Compaction/retention acquire the
-    // write side before their maintenance lock (see `compact`/`enforce_retention`).
-    let _read = engine.backup_read_lock();
-    let cut = engine.backup_barrier()?;
+    // The barrier returns the backup read lock, held for the whole copy.
+    // Compaction/retention take the write side only to unlink, after their
+    // maintenance lock (lock order maintenance → backup; see `backup_lock`).
+    let (_read, cut) = engine.backup_barrier()?;
     test_crash_point("backup_after_enumerate");
+    #[cfg(feature = "test-hooks")]
+    {
+        if let Some(signal) = &options.test_cut_signal {
+            let _ = signal.send(());
+        }
+        if let Some(hold) = options.test_hold_after_cut {
+            std::thread::sleep(hold);
+        }
+    }
 
     let data_dir = engine.data_dir_ref().to_path_buf();
     let segments_dir = target.join("segments");

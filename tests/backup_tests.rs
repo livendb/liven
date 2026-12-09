@@ -339,6 +339,106 @@ fn backup_and_compaction_do_not_deadlock() {
     assert!(engine.get(STREAM, "k39").unwrap().is_some());
 }
 
+fn compaction_outputs(dir: &Path) -> Vec<u64> {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let path = e.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("liven") {
+                return None;
+            }
+            path.file_stem()?.to_str()?.parse::<u64>().ok()
+        })
+        .filter(|id| *id >= u64::MAX / 2)
+        .collect()
+}
+
+/// The backup write lock is taken only around the unlink: compaction does its
+/// work (writes and seals its output) while a backup is still copying, then
+/// waits for the copy to finish before unlinking the inputs it may be reading.
+#[test]
+fn compaction_works_during_a_backup_copy_and_unlinks_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let engine = Arc::new(StorageEngine::new(dir.path(), SEG).unwrap());
+    for i in 0..40 {
+        engine
+            .append(
+                STREAM,
+                &format!("k{i}"),
+                DataValue::String("x".repeat(64)),
+                false,
+            )
+            .unwrap();
+    }
+    assert!(compaction_outputs(dir.path()).is_empty());
+
+    let backup_done = Arc::new(AtomicBool::new(false));
+    let (cut_tx, cut_rx) = std::sync::mpsc::channel();
+    let backup = {
+        let engine = engine.clone();
+        let target = target.path().to_path_buf();
+        let backup_done = backup_done.clone();
+        std::thread::spawn(move || {
+            let options = BackupOptions {
+                test_hold_after_cut: Some(Duration::from_millis(1500)),
+                test_cut_signal: Some(cut_tx),
+                ..Default::default()
+            };
+            let report = engine.backup_to(&target, options).expect("backup");
+            backup_done.store(true, Ordering::SeqCst);
+            report
+        })
+    };
+    // Wait until the backup holds its cut and read lock ("copying").
+    cut_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("backup never took its cut");
+
+    let compaction = {
+        let engine = engine.clone();
+        let backup_done = backup_done.clone();
+        std::thread::spawn(move || {
+            engine.compact().expect("compaction");
+            // The inputs are unlinked only after the backup released its lock.
+            assert!(
+                backup_done.load(Ordering::SeqCst),
+                "compaction finished (and unlinked) while the backup was still copying"
+            );
+        })
+    };
+
+    // Compaction's output must appear while the backup is still copying.
+    let deadline = std::time::Instant::now() + Duration::from_millis(1000);
+    let mut saw_output_during_copy = false;
+    while std::time::Instant::now() < deadline {
+        if !compaction_outputs(dir.path()).is_empty() {
+            saw_output_during_copy = !backup_done.load(Ordering::SeqCst);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        saw_output_during_copy,
+        "compaction did not make progress while a backup was copying"
+    );
+
+    let report = backup.join().unwrap();
+    compaction.join().unwrap();
+    // The backup taken before compaction still verifies and restores every key.
+    verify_backup(&report.manifest_path).unwrap();
+    let restored = tempfile::tempdir().unwrap();
+    materialize(target.path(), restored.path());
+    let reopened = StorageEngine::new(restored.path(), SEG).unwrap();
+    for i in 0..40 {
+        assert!(reopened.get(STREAM, &format!("k{i}")).unwrap().is_some());
+    }
+    for i in 0..40 {
+        assert!(engine.get(STREAM, &format!("k{i}")).unwrap().is_some());
+    }
+}
+
 #[cfg(feature = "integrity")]
 mod signing {
     use super::*;
