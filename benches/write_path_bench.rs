@@ -425,6 +425,7 @@ fn start_server(engine: Arc<StorageEngine>, data_dir: &std::path::Path, port: u1
 
         retention: Default::default(),
         integrity: Default::default(),
+        backup: Default::default(),
     };
 
     std::thread::spawn(move || {

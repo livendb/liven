@@ -466,6 +466,21 @@ pub trait IntegritySigner: Send + Sync {
     fn signer_id(&self) -> String;
     fn sign(&self, message: &[u8]) -> crate::error::Result<Vec<u8>>;
     fn verify(&self, message: &[u8], signature: &[u8]) -> crate::error::Result<()>;
+    /// The raw Ed25519 public key that verifies `signature`, so a verifier can
+    /// check it offline against a pinned copy. `None` when unknown.
+    fn public_key_for(&self, _signature: &[u8]) -> crate::error::Result<Option<[u8; 32]>> {
+        Ok(None)
+    }
+}
+
+/// A message signed by the integrity signer, with the public key needed to
+/// verify it offline (see [`Integrity::sign_message`]).
+#[derive(Debug, Clone)]
+pub struct SignedMessage {
+    pub suite: u8,
+    pub signer: String,
+    pub signature: Vec<u8>,
+    pub public_key: Option<[u8; 32]>,
 }
 
 #[cfg(feature = "integrity")]
@@ -510,6 +525,10 @@ impl IntegritySigner for Ed25519Signer {
             .verify_strict(message, &sig)
             .map_err(|_| LivenError::Integrity("anchor signature verification failed".to_string()))
     }
+
+    fn public_key_for(&self, _signature: &[u8]) -> crate::error::Result<Option<[u8; 32]>> {
+        Ok(Some(self.key.verifying_key().to_bytes()))
+    }
 }
 
 #[cfg(all(feature = "crypto", feature = "integrity"))]
@@ -547,6 +566,33 @@ impl IntegritySigner for VaultEd25519Signer {
             ))
         }
     }
+
+    /// Look up the public key of the Transit key version that produced
+    /// `signature` (`vault:v<N>:...`), so the signature can be verified offline.
+    fn public_key_for(&self, signature: &[u8]) -> crate::error::Result<Option<[u8; 32]>> {
+        let (version, _) = parse_vault_signature(signature)?;
+        let key = self
+            .client
+            .transit_public_key(version)
+            .map_err(|e| LivenError::Integrity(format!("Vault Transit key lookup failed: {e}")))?;
+        Ok(Some(key))
+    }
+}
+
+/// Split a Vault Transit signature `vault:v<N>:<base64>` into the key version
+/// and the raw signature bytes (64 bytes for an `ed25519` key).
+pub fn parse_vault_signature(signature: &[u8]) -> crate::error::Result<(u32, Vec<u8>)> {
+    use base64::Engine;
+    let text = std::str::from_utf8(signature)
+        .map_err(|_| LivenError::Integrity("Vault signature is not UTF-8".to_string()))?;
+    let malformed = || LivenError::Integrity(format!("malformed Vault signature {text:?}"));
+    let rest = text.strip_prefix("vault:v").ok_or_else(malformed)?;
+    let (version, b64) = rest.split_once(':').ok_or_else(malformed)?;
+    let version: u32 = version.parse().map_err(|_| malformed())?;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|_| malformed())?;
+    Ok((version, raw))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -724,19 +770,21 @@ impl Integrity {
         }
     }
 
-    /// Sign arbitrary bytes with the configured integrity signer, if any.
-    /// Returns `(suite, signer_id, signature)`; `None` at corruption level or
-    /// when integrity is disabled.
-    pub fn sign_message(
-        &self,
-        message: &[u8],
-    ) -> crate::error::Result<Option<(u8, String, Vec<u8>)>> {
+    /// Sign arbitrary bytes with the configured integrity signer, if any, and
+    /// return the public key that verifies the signature offline. `None` at
+    /// corruption level or when integrity is disabled.
+    pub fn sign_message(&self, message: &[u8]) -> crate::error::Result<Option<SignedMessage>> {
         match &self.signer {
-            Some(signer) => Ok(Some((
-                signer.suite(),
-                signer.signer_id(),
-                signer.sign(message)?,
-            ))),
+            Some(signer) => {
+                let signature = signer.sign(message)?;
+                let public_key = signer.public_key_for(&signature)?;
+                Ok(Some(SignedMessage {
+                    suite: signer.suite(),
+                    signer: signer.signer_id(),
+                    signature,
+                    public_key,
+                }))
+            }
             None => Ok(None),
         }
     }

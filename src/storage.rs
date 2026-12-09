@@ -463,6 +463,8 @@ pub struct StorageEngine {
     /// read side, so a compactor waiting for the write side cannot deadlock it.
     /// A running copy delays only the unlink, not compaction itself.
     backup_lock: Arc<RwLock<()>>,
+    /// Root for online `backup("<name>")` queries (`None`: disabled).
+    pub backup_root: Option<PathBuf>,
     retention: Arc<Mutex<RetentionPolicy>>,
     pub max_connections: usize,
     pub broadcast_capacity: usize,
@@ -729,6 +731,7 @@ pub struct StorageOptions {
     #[cfg(feature = "test-hooks")]
     sync_mode: String,
     integrity: IntegrityOptions,
+    backup_root: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for StorageOptions {
@@ -769,6 +772,7 @@ impl StorageOptions {
             #[cfg(feature = "test-hooks")]
             sync_mode: "always".to_string(),
             integrity: IntegrityOptions::default(),
+            backup_root: None,
         }
     }
 
@@ -887,6 +891,13 @@ impl StorageOptions {
     }
 
     /// Configure the Phase 2 integrity manifest and anchors.
+    /// Directory under which online `backup("<name>")` queries write, each
+    /// into `<root>/<name>`. Unset (the default) disables online backups.
+    pub fn backup_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.backup_root = Some(root.into());
+        self
+    }
+
     pub fn integrity(mut self, options: IntegrityOptions) -> Self {
         self.integrity = options;
         self
@@ -939,6 +950,7 @@ impl StorageOptions {
             self.namespace_index_ram_bytes.unwrap_or(0),
             Ordering::SeqCst,
         );
+        engine.backup_root = self.backup_root;
         Ok(engine)
     }
 }
@@ -1188,6 +1200,7 @@ impl StorageEngine {
             pending_inserts: pending_inserts.clone(),
             maintenance_lock: maintenance_lock.clone(),
             backup_lock: backup_lock.clone(),
+            backup_root: None,
             retention: retention.clone(),
             max_connections,
             broadcast_capacity,
@@ -1608,6 +1621,7 @@ impl StorageEngine {
             pending_inserts: Arc::new(Mutex::new(HashSet::new())),
             maintenance_lock: Arc::new(Mutex::new(())),
             backup_lock: Arc::new(RwLock::new(())),
+            backup_root: None,
             retention: Arc::new(Mutex::new(RetentionPolicy::default())),
             max_connections: 1,
             broadcast_capacity: 4096,
@@ -8168,8 +8182,53 @@ impl StorageEngine {
         &self.data_dir
     }
 
+    /// The highest sequence id applied so far (0 when the log is empty).
+    pub(crate) fn last_sequence_id(&self) -> u64 {
+        self.current_sequence_id
+            .load(Ordering::SeqCst)
+            .saturating_sub(1)
+    }
+
     pub(crate) fn integrity_ref(&self) -> Option<&Arc<Integrity>> {
         self.integrity.as_ref()
+    }
+
+    /// Online backup into `<backup_root>/<name>` (the `backup("<name>")`
+    /// query). `name` must be a plain directory name (letters, digits, `.`,
+    /// `_`, `-`; not starting with `.`), so a caller can never choose where on
+    /// disk the server writes. Refused when no backup root is configured.
+    pub fn backup_named(&self, name: &str) -> crate::error::Result<crate::backup::BackupReport> {
+        let Some(root) = &self.backup_root else {
+            return Err(LivenError::Config(
+                "online backup is disabled: set backup.root (StorageOptions::backup_root)"
+                    .to_string(),
+            ));
+        };
+        let valid = !name.is_empty()
+            && name.len() <= 128
+            && !name.starts_with('.')
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        if !valid {
+            return Err(LivenError::Query(format!(
+                "invalid backup name {name:?}: use letters, digits, '.', '_' or '-' \
+                 (not starting with '.')"
+            )));
+        }
+        fs::create_dir_all(root).map_err(LivenError::Io)?;
+        let (root_real, data_real) = (
+            root.canonicalize().map_err(LivenError::Io)?,
+            self.data_dir.canonicalize().map_err(LivenError::Io)?,
+        );
+        if root_real.starts_with(&data_real) || data_real.starts_with(&root_real) {
+            return Err(LivenError::Config(format!(
+                "backup root {} overlaps the data directory {}; a backup must live elsewhere",
+                root.display(),
+                self.data_dir.display()
+            )));
+        }
+        self.backup_to(root.join(name), crate::backup::BackupOptions::default())
     }
 
     /// Write a consistent hot backup of this engine into `target`. Ordinary

@@ -107,6 +107,17 @@ fn open_configured_cipher(
     }
 }
 
+fn print_backup_report(report: &liven::backup::BackupReport) {
+    println!("Backup complete: {}", report.backup_id);
+    println!("  target:          {}", report.target.display());
+    println!("  cut seq:         {}", report.cut_seq);
+    println!("  sealed segments: {}", report.sealed_segments);
+    println!("  active prefix:   {} bytes", report.active_prefix_bytes);
+    println!("  bytes copied:    {}", report.bytes_copied);
+    println!("  manifest:        {}", report.manifest_path.display());
+    println!("  signed:          {}", report.signed);
+}
+
 /// Build the storage options shared by `start` and `backup`.
 #[allow(unused_mut)]
 fn build_storage_options(
@@ -131,6 +142,9 @@ fn build_storage_options(
         .commit_max_batch_size(2_048)
         .format_version(config.storage.format_version)
         .scan_threads(config.limits.scan_threads);
+    if !config.backup.root.trim().is_empty() {
+        options = options.backup_root(config.backup.root.trim());
+    }
 
     let encryption_mode = liven::cipher::EncryptionMode::parse(&config.security.encryption.mode)
         .unwrap_or(liven::cipher::EncryptionMode::Off);
@@ -220,7 +234,18 @@ fn print_usage() {
     println!(
         "  liven reset-key         Reset and remove all administrative credentials, generating a new root key"
     );
-    println!("  liven backup            Offline hot backup. Options: --to <dir> [--config <path>]");
+    println!(
+        "  liven backup            Hot backup. --name <name> [--auth-key <key>] writes into backup.root/<name>"
+    );
+    println!(
+        "                         (online via the running server; admin key required), or --to <dir> (server stopped)"
+    );
+    println!(
+        "  liven restore           Verified restore into a new directory. Options: --from <manifest> --to <dir>"
+    );
+    println!(
+        "                         [--trusted-key <file.pub>]... [--verify-only] [--allow-untrusted] [--config <path>]"
+    );
     println!();
     println!("Options:");
     println!("  --no-ui                Disable starting the Web UI");
@@ -694,43 +719,200 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         }
         "backup" => {
             let config = load_config(&args)?;
-            // The CLI opens the data directory directly (its own locks are
-            // process-local). Use the embedded `Liven::backup_to` for a truly hot
-            // backup of a live engine.
-            if is_server_running() {
+            let mut target: Option<PathBuf> = None;
+            let mut name: Option<String> = None;
+            let mut auth_key: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                let arg = args[i].as_str();
+                let next = args.get(i + 1).cloned();
+                match arg {
+                    "--to" if next.is_some() => {
+                        target = next.map(PathBuf::from);
+                        i += 2;
+                    }
+                    "--name" if next.is_some() => {
+                        name = next;
+                        i += 2;
+                    }
+                    "--auth-key" | "-k" if next.is_some() => {
+                        auth_key = next;
+                        i += 2;
+                    }
+                    _ => {
+                        if let Some(v) = arg.strip_prefix("--to=") {
+                            target = Some(PathBuf::from(v));
+                        } else if let Some(v) = arg.strip_prefix("--name=") {
+                            name = Some(v.to_string());
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            let usage = "usage: liven backup --name <name> [--auth-key <key>]   (into backup.root/<name>; online if the server is running)\n       liven backup --to <dir>                            (offline only)";
+            match (name, target) {
+                (Some(name), None) => {
+                    if is_server_running() {
+                        // Online: the running server writes the backup under
+                        // its configured root. Requires an admin key.
+                        let db_addr = format!("{}:{}", config.server.host, config.server.db_port);
+                        let addr = match &auth_key {
+                            Some(key) => format!("{db_addr}?auth_key={key}"),
+                            None => db_addr,
+                        };
+                        let mut client =
+                            liven::client::LivenClient::connect_with_id(&addr, "liven-cli-backup")
+                                .await
+                                .map_err(|e| format!("connect to the running server: {e}"))?;
+                        let query = liven::types::Query::Backup { name }.to_dsl_string();
+                        let records = client
+                            .query(&query)
+                            .await
+                            .map_err(|e| format!("online backup failed: {e}"))?;
+                        for record in records {
+                            if let DataValue::String(report) = record.value {
+                                println!("Backup complete (online): {report}");
+                            }
+                        }
+                    } else {
+                        let engine =
+                            build_storage_options(&config, storage::RecoveryMode::Default, false)?
+                                .open()?;
+                        let report = engine.backup_named(&name)?;
+                        print_backup_report(&report);
+                    }
+                }
+                (None, Some(target)) => {
+                    // The CLI opens the data directory directly (its locks are
+                    // process-local), so this mode needs the server stopped.
+                    if is_server_running() {
+                        return Err(
+                            "the server is running: use `liven backup --name <name>` for an online backup into backup.root, or stop the server to back up to an arbitrary --to directory"
+                                .into(),
+                        );
+                    }
+                    let engine =
+                        build_storage_options(&config, storage::RecoveryMode::Default, false)?
+                            .open()?;
+                    let report =
+                        engine.backup_to(&target, liven::backup::BackupOptions::default())?;
+                    print_backup_report(&report);
+                }
+                _ => {
+                    eprintln!("{usage}");
+                    exit(2);
+                }
+            }
+        }
+        "restore" => {
+            let mut from: Option<PathBuf> = None;
+            let mut to: Option<PathBuf> = None;
+            let mut verify_only = false;
+            let mut allow_untrusted = false;
+            let mut trusted_paths: Vec<PathBuf> = Vec::new();
+            let mut i = 2;
+            while i < args.len() {
+                let arg = args[i].as_str();
+                let next = args.get(i + 1).cloned();
+                match arg {
+                    "--from" if next.is_some() => {
+                        from = next.map(PathBuf::from);
+                        i += 2;
+                    }
+                    "--to" if next.is_some() => {
+                        to = next.map(PathBuf::from);
+                        i += 2;
+                    }
+                    "--trusted-key" if next.is_some() => {
+                        trusted_paths.extend(next.map(PathBuf::from));
+                        i += 2;
+                    }
+                    "--verify-only" => {
+                        verify_only = true;
+                        i += 1;
+                    }
+                    "--allow-untrusted" => {
+                        allow_untrusted = true;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            let usage = "usage: liven restore --from <backups/ID.manifest> --to <new-dir> [--trusted-key <file.pub>]... [--verify-only] [--allow-untrusted] [--config <path>]";
+            let (Some(from), Some(to)) = (from, to) else {
+                eprintln!("{usage}");
+                exit(2);
+            };
+            // A config is optional for restore; an explicit --config must load.
+            let config = if config_path_from_args(&args).is_some() {
+                Some(load_config(&args)?)
+            } else {
+                load_config(&args).ok()
+            };
+            let mut options = liven::restore::RestoreOptions {
+                verify_only,
+                operator: Some(format!(
+                    "liven restore ({})",
+                    env::var("USER").unwrap_or_else(|_| "unknown".into())
+                )),
+                ..Default::default()
+            };
+            for path in &trusted_paths {
+                options
+                    .trust
+                    .trusted_keys
+                    .push(liven::backup::load_trusted_key(path)?);
+            }
+            let tamper_level = config.as_ref().is_some_and(|c| {
+                c.integrity_options()
+                    .map(|o| o.level == liven::integrity::IntegrityLevel::TamperEvidence)
+                    .unwrap_or(false)
+            });
+            if tamper_level && trusted_paths.is_empty() && !allow_untrusted {
                 return Err(
-                    "liven backup opens the data directory directly; stop the running server first, or call Liven::backup_to on the live engine"
+                    "integrity.level = tamper: pin the expected signer with --trusted-key <file.pub> (or pass --allow-untrusted to restore without checking who signed the backup)"
                         .into(),
                 );
             }
-            let mut target: Option<PathBuf> = None;
-            let mut i = 2;
-            while i < args.len() {
-                if args[i] == "--to" && i + 1 < args.len() {
-                    target = Some(PathBuf::from(&args[i + 1]));
-                    i += 2;
-                } else if let Some(value) = args[i].strip_prefix("--to=") {
-                    target = Some(PathBuf::from(value));
-                    i += 1;
-                } else {
-                    i += 1;
+            options.trust.require_trusted_signature = !trusted_paths.is_empty();
+            if let Some(config) = &config {
+                options.integrity = Some(config.integrity_options()?);
+                #[cfg(feature = "crypto")]
+                {
+                    let mode =
+                        liven::cipher::EncryptionMode::parse(&config.security.encryption.mode)
+                            .unwrap_or(liven::cipher::EncryptionMode::Off);
+                    if mode != liven::cipher::EncryptionMode::Off {
+                        let config = config.clone();
+                        options.cipher = Some(Arc::new(move |dir: &Path| {
+                            open_configured_cipher(&config, &dir.to_string_lossy())
+                                .map_err(liven::error::LivenError::Config)
+                        }));
+                    }
                 }
             }
-            let Some(target) = target else {
-                eprintln!("usage: liven backup --to <dir> [--config <path>]");
-                exit(2);
-            };
-            let engine =
-                build_storage_options(&config, storage::RecoveryMode::Default, false)?.open()?;
-            let report = engine.backup_to(&target, liven::backup::BackupOptions::default())?;
-            println!("Backup complete: {}", report.backup_id);
-            println!("  target:          {}", report.target.display());
+            let report = liven::restore::restore_backup(&from, &to, &options)?;
+            if report.verified_only {
+                println!("Backup verified (nothing installed): {}", report.backup_id);
+            } else {
+                println!("Restore complete: {}", report.backup_id);
+                println!("  destination:     {}", to.display());
+            }
             println!("  cut seq:         {}", report.cut_seq);
-            println!("  sealed segments: {}", report.sealed_segments);
-            println!("  active prefix:   {} bytes", report.active_prefix_bytes);
-            println!("  bytes copied:    {}", report.bytes_copied);
-            println!("  manifest:        {}", report.manifest_path.display());
-            println!("  signed:          {}", report.signed);
+            println!("  segments:        {}", report.segments);
+            println!("  bytes:           {}", report.bytes);
+            match report.signer_key {
+                Some(key) => println!(
+                    "  signed by:       ed25519:{} ({})",
+                    liven::security::hex_encode(&key),
+                    if report.signer_trusted {
+                        "pinned"
+                    } else {
+                        "NOT pinned"
+                    }
+                ),
+                None => println!("  signed by:       (unsigned)"),
+            }
         }
         #[cfg(feature = "server")]
         "start" => {

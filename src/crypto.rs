@@ -663,11 +663,11 @@ impl VaultHttpClient {
         *self.token.lock().unwrap() = None;
     }
 
-    fn send(&self, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>)> {
+    fn send_method(&self, method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>)> {
         let token = self.read_token()?;
         let mut req = Vec::with_capacity(256 + body.len());
         req.extend_from_slice(
-            format!("POST {path} HTTP/1.1\r\nHost: {}\r\n", self.host()).as_bytes(),
+            format!("{method} {path} HTTP/1.1\r\nHost: {}\r\n", self.host()).as_bytes(),
         );
         req.extend_from_slice(format!("X-Vault-Token: {token}\r\n").as_bytes());
         if let Some(ns) = &self.namespace
@@ -715,11 +715,15 @@ impl VaultHttpClient {
     }
 
     fn request(&self, path: &str, body: &[u8]) -> Result<Vec<u8>> {
-        let (status, response) = self.send(path, body)?;
+        self.request_method("POST", path, body)
+    }
+
+    fn request_method(&self, method: &str, path: &str, body: &[u8]) -> Result<Vec<u8>> {
+        let (status, response) = self.send_method(method, path, body)?;
         let (status, response) = if matches!(status, 401 | 403) {
             // Vault Agent rotates the sink file; re-read it once.
             self.invalidate_token();
-            self.send(path, body)?
+            self.send_method(method, path, body)?
         } else {
             (status, response)
         };
@@ -763,6 +767,29 @@ impl VaultHttpClient {
         value["data"]["valid"]
             .as_bool()
             .ok_or_else(|| CryptoError::Vault("verify response has no valid field".into()))
+    }
+
+    /// Fetch the raw Ed25519 public key of Transit key version `version`
+    /// (`GET /v1/<mount>/keys/<name>`), so signatures can be verified offline.
+    pub fn transit_public_key(&self, version: u32) -> Result<[u8; 32]> {
+        let path = format!("/v1/{}/keys/{}", self.mount, self.key_name);
+        let response = self.request_method("GET", &path, b"")?;
+        let value: serde_json::Value = serde_json::from_slice(&response)
+            .map_err(|e| CryptoError::Vault(format!("bad key response: {e}")))?;
+        let b64 = value["data"]["keys"][version.to_string()]["public_key"]
+            .as_str()
+            .ok_or_else(|| {
+                CryptoError::Vault(format!(
+                    "Transit key {} has no public key for version {version} \
+                     (is it an ed25519 key?)",
+                    self.key_name
+                ))
+            })?;
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| CryptoError::Vault(format!("public key base64: {e}")))?;
+        raw.try_into()
+            .map_err(|_| CryptoError::Vault("Transit public key is not 32 bytes".into()))
     }
 
     /// Stable id for this signing key (mount + key + namespace).

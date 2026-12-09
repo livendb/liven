@@ -270,23 +270,32 @@ below the watermark. Deferred / notes:
 1. **Full backups only.** Incremental shipping, the `backup_cursor`, target
    retention (`daily:N`/`weekly:M`) and PITR (`--to-seq`, `--to-time`) are
    increment 6. `BackupOptions` intentionally has no `to_seq` yet.
-2. **CLI is offline.** `liven backup` opens the data directory directly and
-   refuses to run while the server holds the PID file, because its `backup_lock`
-   is process-local. The hot path for a live engine is `Liven::backup_to`.
-   A server RPC for online backups is future work.
+2. ~~CLI is offline.~~ **Done (5a):** admin-only `backup("<name>")` query and
+   `liven backup --name <name>` write into `[backup] root` on the running
+   server. `--to <dir>` stays offline-only.
 3. **Snapshot selection is not validated against the segment set.** The newest
    snapshot ≤ cut is copied as-is; a restore discards a stale one and replays.
    When restore lands (increment 7), validate or prune it during the copy.
 4. **Shred propagation to backups** (delete wrapped DEKs from every target,
    apply post-backup shred events on restore, purge sidecars) is increment 5/6.
    Increment 4 only guarantees `shred.log` is present in every backup.
-5. **Compaction/retention hold the backup write lock for their whole critical
-   section**, so a long backup delays maintenance (writes are unaffected). If
-   this proves too coarse, narrow the write lock to the unlink step while keeping
-   the backup → maintenance acquisition order (e.g. have the backup acquire
-   `maintenance_lock` only after the read lock, which it already does).
+5. ~~Compaction/retention hold the backup write lock for their whole critical
+   section.~~ **Done (5a):** lock order is now maintenance → backup and the
+   write lock covers only the unlink. Remaining: a backup still waits for an
+   in-flight compaction before its cut (compaction writes its output under its
+   final name). Removing that needs a publish lock plus an in-progress marker
+   that the barrier skips.
 6. **Remote targets** (S3-compatible) are not implemented; the pure-Rust rule
    still applies. Ship a local staging directory and sync externally
    (`rclone`/`aws s3 sync`) for now; the signed manifest verifies the upload.
-7. **Vault-signed backup manifests need Vault to verify.** Self-contained
-   verification covers unsigned and Ed25519 manifests only.
+7. ~~Vault-signed backup manifests need Vault to verify.~~ **Done (5a):** the
+   Transit public key is recorded at backup time and verified offline against a
+   pinned key.
+8. **Backup reads whole segments into memory** (`fs::read` for sealed segments
+   and the active prefix, and `hash_segment_file` reads each sealed segment a
+   second time). Stream the copy and hash in one pass, as restore's
+   `copy_verified` does.
+9. **Shred during a backup** fails the backup if a key file it enumerated is
+   deleted mid-copy (safe, but noisy). Handle it with the 5b shred journal.
+10. **Old staging directories** (`.<dest>.restore-*`) left by a crashed restore
+    are not cleaned up automatically; `liven restore` could list them.

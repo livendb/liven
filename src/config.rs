@@ -451,6 +451,18 @@ pub struct AppConfig {
     pub retention: RetentionConfig,
     #[serde(default)]
     pub integrity: IntegrityConfig,
+    #[serde(default)]
+    pub backup: BackupConfig,
+}
+
+/// `[backup]`: online backups via the admin-only `backup("<name>")` query.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BackupConfig {
+    /// Directory that online backups are written under, each into
+    /// `<root>/<name>`. Empty (the default) disables online backups. Must not
+    /// overlap the data directory.
+    #[serde(default)]
+    pub root: String,
 }
 
 impl AppConfig {
@@ -881,6 +893,7 @@ impl AppConfig {
             },
             retention: RetentionConfig::default(),
             integrity: IntegrityConfig::default(),
+            backup: BackupConfig::default(),
         }
     }
 }

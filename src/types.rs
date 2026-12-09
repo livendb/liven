@@ -218,6 +218,11 @@ pub enum Query {
     },
     ListStreams,
     Status,
+    /// Online hot backup into `<backup_root>/<name>` (admin only). The root is
+    /// configured on the engine; the query only names a subdirectory.
+    Backup {
+        name: String,
+    },
     /// Real-time subscription query: executes the pipeline historically
     /// then streams matching live records. Used via .listen() suffix.
     Listen {
@@ -247,6 +252,7 @@ impl Query {
             Query::PipelineDelete { .. } => "pipeline_delete",
             Query::ListStreams => "list_streams",
             Query::Status => "status",
+            Query::Backup { .. } => "backup",
             Query::Listen { .. } => "listen",
             Query::Explain { .. } => "explain",
         }
@@ -343,6 +349,9 @@ impl Query {
             }
             Query::ListStreams => "streams()".to_string(),
             Query::Status => "status()".to_string(),
+            Query::Backup { name } => {
+                format!("backup({})", serde_json::Value::String(name.clone()))
+            }
             Query::Listen { pipeline } => {
                 let base = Query::Pipeline(pipeline.clone()).to_dsl_string();
                 format!("{} .listen()", base)

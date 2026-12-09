@@ -239,6 +239,7 @@ async fn test_ztna_development_mode() {
 
         retention: Default::default(),
         integrity: Default::default(),
+        backup: Default::default(),
     };
 
     let engine = Arc::new(StorageEngine::new(&config.storage.data_directory, 1024 * 1024).unwrap());
@@ -334,6 +335,7 @@ async fn test_ztna_production_mode_cleartext_rejected() {
 
         retention: Default::default(),
         integrity: Default::default(),
+        backup: Default::default(),
     };
 
     let engine = Arc::new(StorageEngine::new(&config.storage.data_directory, 1024 * 1024).unwrap());
@@ -467,6 +469,7 @@ async fn test_ztna_production_mode_mtls_success_with_filtering() {
 
         retention: Default::default(),
         integrity: Default::default(),
+        backup: Default::default(),
     };
 
     // Start server

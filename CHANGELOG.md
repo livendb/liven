@@ -22,7 +22,39 @@ The path must be outside `storage.data_directory`. Existing directories are
 bootstrapped in the background on first open; set `integrity.enabled = false` to
 defer the migration.
 
+### Phase 2 — verified restore and backup hardening (increment 5a)
+
+- **Verified restore**: `liven restore --from <manifest> --to <new-dir>` /
+  `liven::restore::restore_backup`. Verify first (signature against pinned
+  keys, every file's hash, every manifest path), copy into a staging directory
+  re-hashing the copied bytes, strict recovery, then an atomic rename. Never
+  writes into an existing directory. `--verify-only`, `--trusted-key`.
+- **Online backups**: admin-only `backup("<name>")` query (all wire surfaces)
+  and `liven backup --name <name>`, writing into `[backup] root`. Disabled by
+  default; names cannot choose the location; a root overlapping the data
+  directory is refused.
+- **Backup trust**: `backup::verify_backup_with` + `TrustPolicy` check the
+  signer against pinned Ed25519 keys. `verify_backup` alone only proves
+  self-consistency (a manifest re-signed by another key passes it).
+  Vault-signed manifests record the Transit public key and verify offline.
+- **Lock narrowing**: lock order is now maintenance → backup. Compaction and
+  retention take the backup write lock only around unlinks, so a running
+  backup copy no longer stops compaction from doing its work.
+- **Fixes**: signing keys whose last byte is `0x0A` (~1 in 256) failed to load
+  ("integrity signing key is not UTF-8"); key files are now published without
+  ever replacing an existing key — previously two processes initialising a new
+  directory could replace each other's master key; backup temp files are
+  unique per call.
+
 ### Breaking changes (library / server API)
+
+- **Backup manifest version 2** (`objects/` content-addressed layout).
+  Version 1 targets wrote shared files at fixed paths, so every new backup broke
+  the previous manifests; version 1 manifests are rejected with a message to
+  take a new backup. `BackupManifest` gained `signer_public_key`;
+  `Integrity::sign_message` returns `SignedMessage`; `IntegritySigner` gained a
+  defaulted `public_key_for`. `AppConfig` gained `backup` (struct literals need
+  `backup: Default::default()`); `Query` gained `Backup { name }`.
 
 - **Default features are now the pure-Rust embedded set** (`default =
   ["integrity"]`). `server`, `tui` and `tls` are opt-in: use

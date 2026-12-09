@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use liven::backup::{BackupOptions, verify_backup};
+use liven::restore::{RestoreOptions, restore_backup};
 use liven::storage::{StorageEngine, StorageOptions};
 use liven::types::DataValue;
 
@@ -52,45 +53,18 @@ fn assert_all_keys(engine: &StorageEngine) {
     }
 }
 
-/// Materialise a backup target into a fresh data directory (a minimal restore)
-/// and return the opened engine. This proves the copied prefix is a usable
-/// snapshot, not just a set of files.
-fn materialize(target: &Path, dest: &Path) {
-    fs::create_dir_all(dest).unwrap();
+/// Restore the newest backup in `target` into `<dest>/db` with the real,
+/// verified restore and return the restored directory.
+fn materialize(target: &Path, dest: &Path) -> PathBuf {
+    materialize_with(target, dest, &RestoreOptions::default())
+}
+
+fn materialize_with(target: &Path, dest: &Path, options: &RestoreOptions) -> PathBuf {
     let manifest_path = newest_manifest(target).expect("a manifest was written");
-    let manifest = verify_backup(&manifest_path).expect("backup verifies");
-    for segment in &manifest.body.segments {
-        let src = target.join(&segment.file);
-        let dst = dest.join(format!("{:020}.liven", segment.id));
-        fs::copy(&src, &dst).unwrap();
-    }
-    let keys = target.join("keys");
-    if keys.exists() {
-        fs::create_dir_all(dest.join("keys")).unwrap();
-        for entry in fs::read_dir(&keys).unwrap().filter_map(|e| e.ok()) {
-            if entry.path().is_file() {
-                fs::copy(entry.path(), dest.join("keys").join(entry.file_name())).unwrap();
-            }
-        }
-    }
-    for name in ["integrity.log", "shred.log"] {
-        let src = target.join(name);
-        if src.exists() {
-            fs::copy(&src, dest.join(name)).unwrap();
-        }
-    }
-    for name in ["anchors", "snapshots"] {
-        let src = target.join(name);
-        if !src.exists() {
-            continue;
-        }
-        fs::create_dir_all(dest.join(name)).unwrap();
-        for entry in fs::read_dir(&src).unwrap().filter_map(|e| e.ok()) {
-            if entry.path().is_file() {
-                fs::copy(entry.path(), dest.join(name).join(entry.file_name())).unwrap();
-            }
-        }
-    }
+    let db = dest.join("db");
+    let report = restore_backup(&manifest_path, &db, options).expect("restore");
+    assert_eq!(report.destination.as_deref(), Some(db.as_path()));
+    db
 }
 
 fn newest_manifest(target: &Path) -> Option<PathBuf> {
@@ -130,18 +104,25 @@ fn backup_is_openable_and_verifies() {
     assert_eq!(manifest.body.cut_seq, report.cut_seq);
     assert!(manifest.body.shred.present);
     assert!(
-        target.path().join("shred.log").exists(),
+        target
+            .path()
+            .join(liven::backup::object_path(&manifest.body.shred.hash))
+            .exists(),
         "shred.log is copied into the backup"
     );
+    let integrity = manifest.body.integrity.as_ref().expect("integrity section");
     assert!(
-        target.path().join("integrity.log").exists(),
+        target
+            .path()
+            .join(liven::backup::object_path(&integrity.log_hash))
+            .exists(),
         "integrity log prefix is copied"
     );
 
-    // Materialise and reopen: every key must be present with its value.
+    // Restore and reopen: every key must be present with its value.
     let restored = tempfile::tempdir().unwrap();
-    materialize(target.path(), restored.path());
-    let reopened = StorageEngine::new(restored.path(), SEG).unwrap();
+    let db = materialize(target.path(), restored.path());
+    let reopened = StorageEngine::new(&db, SEG).unwrap();
     assert_all_keys(&reopened);
 
     // The live engine is untouched by the backup.
@@ -185,17 +166,23 @@ fn backup_copies_wrapped_keys_and_not_the_master_key() {
         .unwrap();
     verify_backup(&report.manifest_path).unwrap();
 
-    let target_keys = target.path().join("keys");
+    let manifest = verify_backup(&report.manifest_path).unwrap();
     assert!(
-        target_keys.join("manifest.log").exists(),
+        manifest
+            .body
+            .keys
+            .files
+            .iter()
+            .any(|f| f.name == "manifest.log"),
         "the wrapped key registry manifest is copied"
     );
-    let mut key_files = 0;
-    for entry in fs::read_dir(&target_keys).unwrap().filter_map(|e| e.ok()) {
-        if entry.path().extension().and_then(|s| s.to_str()) == Some("key") {
-            key_files += 1;
-        }
-    }
+    let key_files = manifest
+        .body
+        .keys
+        .files
+        .iter()
+        .filter(|f| f.name.ends_with(".key"))
+        .count();
     assert!(key_files >= 1, "at least one wrapped DEK is copied");
 
     // The master key must not appear in the backup in any form.
@@ -209,18 +196,44 @@ fn backup_copies_wrapped_keys_and_not_the_master_key() {
         );
     }
 
-    // Materialise and reopen with the same provider: encrypted values decrypt.
+    // Without the key provider, restore fails closed and installs nothing.
     let restored = tempfile::tempdir().unwrap();
-    materialize(target.path(), restored.path());
+    let manifest_path = newest_manifest(target.path()).unwrap();
+    let err = restore_backup(
+        &manifest_path,
+        &restored.path().join("nokey"),
+        &RestoreOptions::default(),
+    )
+    .unwrap_err();
+    assert!(format!("{err}").contains("strict recovery"), "{err}");
+    assert!(!restored.path().join("nokey").exists());
+
+    // Restore with the same provider: encrypted values decrypt.
+    let factory_master = master.clone();
+    let options = RestoreOptions {
+        cipher: Some(Arc::new(move |dir: &Path| {
+            let cipher = open(
+                dir,
+                &MasterKeyConfig {
+                    path: Some(factory_master.clone()),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| liven::error::LivenError::Config(e.to_string()))?;
+            Ok(Arc::new(cipher) as Arc<dyn liven::cipher::Cipher>)
+        })),
+        ..Default::default()
+    };
+    let db = materialize_with(target.path(), restored.path(), &options);
     let cipher = open(
-        restored.path(),
+        &db,
         &MasterKeyConfig {
             path: Some(master.clone()),
             ..Default::default()
         },
     )
     .unwrap();
-    let reopened = StorageOptions::new(restored.path())
+    let reopened = StorageOptions::new(&db)
         .segment_size(SEG)
         .format_version(2)
         .encryption_mode(EncryptionMode::On)
@@ -429,8 +442,8 @@ fn compaction_works_during_a_backup_copy_and_unlinks_after_it() {
     // The backup taken before compaction still verifies and restores every key.
     verify_backup(&report.manifest_path).unwrap();
     let restored = tempfile::tempdir().unwrap();
-    materialize(target.path(), restored.path());
-    let reopened = StorageEngine::new(restored.path(), SEG).unwrap();
+    let db = materialize(target.path(), restored.path());
+    let reopened = StorageEngine::new(&db, SEG).unwrap();
     for i in 0..40 {
         assert!(reopened.get(STREAM, &format!("k{i}")).unwrap().is_some());
     }

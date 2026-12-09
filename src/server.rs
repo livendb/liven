@@ -1081,6 +1081,10 @@ pub fn check_query_capabilities(query_str: &str, capabilities: u8) -> bool {
             }
             crate::types::Query::ListStreams => (capabilities & crate::security::CAP_READ) != 0,
             crate::types::Query::Status => (capabilities & crate::security::CAP_READ) != 0,
+            // Writes a full copy of the database: administrators only.
+            crate::types::Query::Backup { .. } => {
+                (capabilities & crate::security::CAP_ROOT) == crate::security::CAP_ROOT
+            }
             crate::types::Query::Pipeline(stages) => {
                 let mut requires_delete = false;
                 for stage in &stages {

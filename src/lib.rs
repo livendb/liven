@@ -49,6 +49,7 @@ mod power_loss;
 #[cfg(feature = "pqc")]
 pub mod pqc;
 pub mod query;
+pub mod restore;
 pub mod security;
 pub mod storage;
 pub mod sysinfo;

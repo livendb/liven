@@ -1000,6 +1000,15 @@ pub fn execute_explain(engine: &StorageEngine, query: &Query) -> Vec<Record> {
             ));
         }
 
+        Query::Backup { .. } => {
+            steps.push(make_step(
+                0,
+                "backup",
+                "O(n)",
+                "Copies every sealed segment and the active prefix into the backup root.",
+            ));
+        }
+
         Query::Explain { .. } => {
             steps.push(make_step(
                 0,
@@ -1878,6 +1887,33 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                 value: DataValue::String(value_str),
             }])
         }
+        Query::Backup { name } => {
+            let report = run_blocking(|| engine.backup_named(name))?;
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
+            let value = serde_json::json!({
+                "backup_id": report.backup_id,
+                "target": report.target.display().to_string(),
+                "cut_seq": report.cut_seq,
+                "sealed_segments": report.sealed_segments,
+                "active_prefix_bytes": report.active_prefix_bytes,
+                "bytes_copied": report.bytes_copied,
+                "manifest": report.manifest_path.display().to_string(),
+                "signed": report.signed,
+            });
+            Ok(vec![Record {
+                sequence_id: 0,
+                timestamp,
+                type_tag: 5,
+                flags: 0,
+                namespace: Vec::new(),
+                stream_name: "backup".to_string(),
+                key: crate::storage::key::StreamKey::from_str_truncated(name),
+                value: DataValue::String(value.to_string()),
+            }])
+        }
         Query::Explain { inner_query } => Ok(execute_explain(engine, inner_query)),
         Query::Listen { pipeline } => {
             if let Some(PipelineStage::From { stream_name }) = pipeline.first()
@@ -2584,6 +2620,18 @@ pub fn execute_query_stream(
                 vec[0].clone()
             }),
     )
+}
+
+/// Run long, blocking work from a query without stalling an async worker:
+/// inside a multi-threaded Tokio runtime the worker hands its other tasks off
+/// first (`block_in_place`); anywhere else the closure simply runs.
+fn run_blocking<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
 }
 
 #[cfg(test)]

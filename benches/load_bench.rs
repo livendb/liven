@@ -385,10 +385,10 @@ fn cpu_model() -> String {
     {
         if let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo") {
             for line in cpuinfo.lines() {
-                if let Some(rest) = line.strip_prefix("model name") {
-                    if let Some((_, v)) = rest.split_once(':') {
-                        return v.trim().to_string();
-                    }
+                if let Some(rest) = line.strip_prefix("model name")
+                    && let Some((_, v)) = rest.split_once(':')
+                {
+                    return v.trim().to_string();
                 }
             }
         }
@@ -409,12 +409,11 @@ fn total_ram_mb() -> u64 {
     {
         if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
             for line in meminfo.lines() {
-                if let Some(rest) = line.strip_prefix("MemTotal:") {
-                    if let Some(kb) = rest.split_whitespace().next()
-                        && let Ok(kb) = kb.parse::<u64>()
-                    {
-                        return kb / 1024;
-                    }
+                if let Some(rest) = line.strip_prefix("MemTotal:")
+                    && let Some(kb) = rest.split_whitespace().next()
+                    && let Ok(kb) = kb.parse::<u64>()
+                {
+                    return kb / 1024;
                 }
             }
         }
@@ -802,6 +801,7 @@ fn start_tcp_server(
 
         retention: Default::default(),
         integrity: Default::default(),
+        backup: Default::default(),
     };
 
     let handle = std::thread::spawn(move || {

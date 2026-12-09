@@ -955,6 +955,18 @@ pub fn parse_query(input: &str) -> Result<Query, String> {
         });
     }
 
+    // backup("name") — online hot backup into the engine's backup root.
+    if trimmed.starts_with("backup")
+        && let Ok((remaining, name)) = delimited(
+            tuple((tag("backup"), ws(char('(')))),
+            ws(parse_string_or_ident),
+            char(')'),
+        )(trimmed)
+        && remaining.trim().is_empty()
+    {
+        return Ok(Query::Backup { name });
+    }
+
     if trimmed == "streams"
         || trimmed == "streams()"
         || (trimmed.starts_with("streams(")

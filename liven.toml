@@ -52,6 +52,12 @@ scrub = true
 # signing_key_env = "LIVEN_INTEGRITY_KEY"
 # vault_signing_key = "liven-integrity"
 
+[backup]
+# Online backups via the admin-only `backup("<name>")` query (and
+# `liven backup --name <name>` while the server runs) write into <root>/<name>.
+# Empty disables online backups. Must not overlap the data directory.
+root = ""
+
 [limits]
 # Maximum concurrent streams. Each stream has its own timestamp index.
 max_concurrent_streams = 32

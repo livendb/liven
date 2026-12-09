@@ -261,6 +261,194 @@ fn vault_transit_signs_and_verifies() {
 }
 
 #[test]
+fn vault_transit_public_key_is_fetched_per_version() {
+    let public = [9u8; 32];
+    let b64 = base64::engine::general_purpose::STANDARD.encode(public);
+    let responses = vec![(
+        200,
+        format!(
+            r#"{{"data":{{"latest_version":2,"keys":{{"1":{{"public_key":"AAAA"}},"2":{{"public_key":"{b64}"}}}}}}}}"#
+        ),
+    )];
+    let (port, server) = mock_http_server(responses);
+    let cfg = VaultConfig {
+        address: format!("http://127.0.0.1:{port}"),
+        token: Some("test-token".to_string()),
+        key_name: "liven-integrity".to_string(),
+        ..Default::default()
+    };
+    let client = VaultHttpClient::new(&cfg).unwrap();
+    assert_eq!(client.transit_public_key(2).unwrap(), public);
+    let requests = server.join().unwrap();
+    assert!(
+        requests[0].starts_with("GET /v1/transit/keys/liven-integrity HTTP/1.1"),
+        "{}",
+        requests[0]
+    );
+}
+
+/// A minimal Transit `ed25519` signer over HTTP: signs real inputs with a
+/// local key and serves its public key, so a backup signed "by Vault" can be
+/// verified offline afterwards. Runs until the process exits.
+#[cfg(feature = "integrity")]
+fn signing_vault_server(seed: [u8; 32]) -> u16 {
+    use ed25519_dalek::{Signer, SigningKey, Verifier};
+    let key = SigningKey::from_bytes(&seed);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 8192];
+            let (head, body) = loop {
+                let n = stream.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break (String::new(), Vec::new());
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= end + 4 + len {
+                        break (head, buf[end + 4..end + 4 + len].to_vec());
+                    }
+                }
+            };
+            let json: serde_json::Value =
+                serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+            let input = json["input"]
+                .as_str()
+                .and_then(|s| b64.decode(s).ok())
+                .unwrap_or_default();
+            let reply = if head.starts_with("GET /v1/transit/keys/") {
+                let public = b64.encode(key.verifying_key().to_bytes());
+                format!(
+                    r#"{{"data":{{"latest_version":1,"keys":{{"1":{{"public_key":"{public}"}}}}}}}}"#
+                )
+            } else if head.starts_with("POST /v1/transit/sign/") {
+                let sig = b64.encode(key.sign(&input).to_bytes());
+                format!(r#"{{"data":{{"signature":"vault:v1:{sig}"}}}}"#)
+            } else if head.starts_with("POST /v1/transit/verify/") {
+                let sig = json["signature"]
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("vault:v1:"))
+                    .and_then(|s| b64.decode(s).ok())
+                    .and_then(|v| <[u8; 64]>::try_from(v).ok());
+                let valid = sig.is_some_and(|s| {
+                    key.verifying_key()
+                        .verify(&input, &ed25519_dalek::Signature::from_bytes(&s))
+                        .is_ok()
+                });
+                format!(r#"{{"data":{{"valid":{valid}}}}}"#)
+            } else {
+                "{}".to_string()
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    port
+}
+
+/// End to end: a tamper-level engine signs through Vault Transit, the backup
+/// manifest records the Transit public key, and the backup then verifies
+/// *offline* (no Vault) against a pinned copy of that key, and is refused
+/// against any other pinned key.
+#[cfg(feature = "integrity")]
+#[test]
+fn vault_signed_backup_verifies_offline_against_a_pinned_key() {
+    use liven::backup::{BackupOptions, TrustPolicy, verify_backup_with};
+    use liven::integrity::{IntegrityLevel, IntegrityOptions, VaultSigningConfig, VerifyOnOpen};
+    use liven::storage::StorageOptions;
+    use liven::types::DataValue;
+
+    let seed = [42u8; 32];
+    let public = ed25519_dalek::SigningKey::from_bytes(&seed)
+        .verifying_key()
+        .to_bytes();
+    let port = signing_vault_server(seed);
+    let dir = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let keys = tempfile::tempdir().unwrap();
+    let integrity = IntegrityOptions {
+        enabled: true,
+        level: IntegrityLevel::TamperEvidence,
+        anchor_interval: 100,
+        external_anchor_path: Some(keys.path().join("anchor")),
+        require_external_anchor: false,
+        signing_key_path: None,
+        signing_key_env: None,
+        vault_signing: Some(VaultSigningConfig {
+            address: format!("http://127.0.0.1:{port}"),
+            token: Some("test-token".to_string()),
+            token_file: None,
+            namespace: None,
+            mount: "transit".to_string(),
+            key_name: "liven-integrity".to_string(),
+        }),
+        bootstrap: true,
+        verify_on_open: VerifyOnOpen::Cheap,
+        scrub: false,
+        warn_only_read_only: true,
+    };
+    let engine = StorageOptions::new(dir.path())
+        .segment_size(240)
+        .format_version(2)
+        .integrity(integrity)
+        .open()
+        .unwrap();
+    engine
+        .append("events", "k", DataValue::String("v".into()), false)
+        .unwrap();
+    let report = engine
+        .backup_to(target.path(), BackupOptions::default())
+        .unwrap();
+    assert!(report.signed);
+
+    let pinned = TrustPolicy {
+        trusted_keys: vec![public],
+        require_trusted_signature: true,
+    };
+    let verified = verify_backup_with(&report.manifest_path, &pinned).unwrap();
+    assert!(verified.trusted);
+    assert_eq!(verified.signer_key, Some(public));
+    assert_eq!(
+        verified.manifest.suite,
+        liven::integrity::ANCHOR_SUITE_VAULT_ED25519
+    );
+
+    let other = TrustPolicy {
+        trusted_keys: vec![[1u8; 32]],
+        require_trusted_signature: true,
+    };
+    let err = verify_backup_with(&report.manifest_path, &other).unwrap_err();
+    assert!(format!("{err}").contains("untrusted key"), "{err}");
+
+    // Tampering with the signed body breaks the offline signature check.
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&report.manifest_path).unwrap()).unwrap();
+    manifest["body"]["cut_seq"] = serde_json::json!(999_999);
+    std::fs::write(
+        &report.manifest_path,
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    assert!(verify_backup_with(&report.manifest_path, &pinned).is_err());
+}
+
+#[test]
 fn open_vault_builds_a_provider_with_a_local_mac_key() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data");
