@@ -128,6 +128,7 @@ impl Default for LivenConfig {
 /// db.query(r#"from("events").insert("e1", {type: "click"})"#)?;
 /// let results = db.query(r#"from("events") | filter(type == "click")"#)?;
 /// assert_eq!(results.len(), 1);
+/// drop(db); // close first: shutdown writes an integrity anchor
 /// let _ = std::fs::remove_dir_all(&dir);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
