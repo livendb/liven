@@ -238,6 +238,70 @@ fn brand_new_dir_generates_key_only_once() {
     assert!(!src.contains("generated"));
 }
 
+/// Several processes opening a brand-new directory at once must all end up
+/// with the *same* master key. Before the fix, `save` used `rename` with a
+/// fixed temp name, so a racing writer could silently replace the key another
+/// process had already started encrypting under.
+#[test]
+fn concurrent_generation_converges_on_one_master_key() {
+    if env_master_key_set() {
+        return;
+    }
+    for _round in 0..20 {
+        let data = tempfile::tempdir().unwrap();
+        let keydir = tempfile::tempdir().unwrap();
+        let key_path = keydir.path().join("master.key");
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let data = data.path().to_path_buf();
+                let cfg = MasterKeyConfig {
+                    path: Some(key_path.clone()),
+                    ..Default::default()
+                };
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let (key, _) = resolve_master_key(&data, &cfg).unwrap();
+                    *key.to_bytes()
+                })
+            })
+            .collect();
+        let keys: Vec<[u8; 32]> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let on_disk = *MasterKey::from_file(&key_path).unwrap().to_bytes();
+        for k in &keys {
+            assert_eq!(
+                k, &on_disk,
+                "a thread used a key that is not the one on disk"
+            );
+        }
+        let leftovers = std::fs::read_dir(keydir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .count();
+        assert_eq!(leftovers, 0, "temp key files left behind");
+    }
+}
+
+#[test]
+fn master_key_save_never_overwrites() {
+    let keydir = tempfile::tempdir().unwrap();
+    let key_path = keydir.path().join("master.key");
+    let first = MasterKey::generate();
+    first.save(&key_path).unwrap();
+    let err = MasterKey::generate().save(&key_path).unwrap_err();
+    assert!(
+        matches!(&err, CryptoError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists),
+        "{err:?}"
+    );
+    assert_eq!(
+        *MasterKey::from_file(&key_path).unwrap().to_bytes(),
+        *first.to_bytes(),
+        "existing master key was replaced"
+    );
+}
+
 #[test]
 fn init_refuses_existing_key_or_registry() {
     let data = tempfile::tempdir().unwrap();

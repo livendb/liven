@@ -178,8 +178,13 @@ impl MasterKey {
     }
 
     /// Persist the raw 32 bytes with 0600 permissions (atomic write + fsync).
+    ///
+    /// Create-only: fails with an `AlreadyExists` I/O error if a key is already
+    /// present at `path`, even when another process created it a moment ago.
+    /// Replacing a master key would make everything encrypted under the old
+    /// one permanently unreadable, so this never overwrites.
     pub fn save(&self, path: &Path) -> Result<()> {
-        write_atomic_private(path, &self.0[..])
+        write_new_private(path, &self.0[..])
     }
 
     fn as_bytes(&self) -> &[u8] {
@@ -276,8 +281,15 @@ pub fn resolve_master_key(data_dir: &Path, cfg: &MasterKeyConfig) -> Result<(Mas
     // Missing key: generate only for a brand-new directory.
     if data_dir_is_brand_new(data_dir) {
         let key = MasterKey::generate();
-        key.save(&path)?;
-        return Ok((key, format!("{} (generated)", path.display())));
+        match key.save(&path) {
+            Ok(()) => return Ok((key, format!("{} (generated)", path.display()))),
+            // Another process created the key between our `exists()` check and
+            // the save: use theirs rather than failing or replacing it.
+            Err(e) if is_already_exists(&e) => {
+                return Ok((MasterKey::from_file(&path)?, path.display().to_string()));
+            }
+            Err(e) => return Err(e),
+        }
     }
 
     Err(CryptoError::MasterKeyMissing {
@@ -908,8 +920,12 @@ pub fn resolve_manifest_mac_key(
         });
     }
     let key = MasterKey::generate();
-    key.save(&path)?;
-    Ok(master_key_bytes(&key))
+    match key.save(&path) {
+        Ok(()) => Ok(master_key_bytes(&key)),
+        // Lost a creation race: load the key the other process wrote.
+        Err(e) if is_already_exists(&e) => Ok(master_key_bytes(&MasterKey::from_file(&path)?)),
+        Err(e) => Err(e),
+    }
 }
 
 /// Create a manifest-MAC key explicitly (`liven keys init --vault`).
@@ -1688,23 +1704,65 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Whether `e` is the I/O `AlreadyExists` error raised by [`write_new_private`].
+fn is_already_exists(e: &CryptoError) -> bool {
+    matches!(e, CryptoError::Io(io) if io.kind() == std::io::ErrorKind::AlreadyExists)
+}
+
+/// Write `bytes` to a fresh, uniquely named 0600 temp file beside `path` and
+/// fsync it. The caller publishes it at `path` and removes the temp file.
+fn write_private_temp(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    {
-        let mut opts = OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
+    // Unique per process *and* per call: a fixed `<name>.tmp` let two
+    // concurrent writers truncate and interleave the same temp file.
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("key");
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.tmp.{}.{:016x}",
+        std::process::id(),
+        rand::rngs::OsRng.next_u64()
+    ));
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let written = (|| -> std::io::Result<()> {
         let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        f.sync_all()
+    })();
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
     }
-    fs::rename(&tmp, path)?;
+    Ok(tmp)
+}
+
+/// Atomically create a new private file. Never replaces an existing file:
+/// publishing uses `hard_link`, which fails with `AlreadyExists` if `path`
+/// exists (unlike `rename`, which silently replaces its target).
+fn write_new_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = write_private_temp(path, bytes)?;
+    let linked = fs::hard_link(&tmp, path);
+    let _ = fs::remove_file(&tmp);
+    linked?;
+    if let Some(parent) = path.parent() {
+        sync_dir(parent)?;
+    }
+    Ok(())
+}
+
+/// Atomically create or replace a private file (used for wrapped-DEK files,
+/// which `rewrap` legitimately replaces in place).
+fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = write_private_temp(path, bytes)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     if let Some(parent) = path.parent() {
         sync_dir(parent)?;
     }

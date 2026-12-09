@@ -1668,6 +1668,13 @@ fn load_signer(
 
 #[cfg(feature = "integrity")]
 fn decode_key_material(raw: &[u8]) -> crate::error::Result<Vec<u8>> {
+    // The canonical format written by `init_signing_key` is a raw 32-byte seed.
+    // Check that *before* stripping a trailing newline: a seed may legitimately
+    // end in `0x0A`, and trimming it would shorten a valid key to 31 bytes (and
+    // then fail the UTF-8/text parse).
+    if raw.len() == 32 {
+        return Ok(raw.to_vec());
+    }
     let trimmed = raw
         .strip_suffix(b"\n")
         .and_then(|v| v.strip_suffix(b"\r").or(Some(v)))
@@ -1675,8 +1682,17 @@ fn decode_key_material(raw: &[u8]) -> crate::error::Result<Vec<u8>> {
     if trimmed.len() == 32 {
         return Ok(trimmed.to_vec());
     }
-    let text = std::str::from_utf8(trimmed)
-        .map_err(|_| LivenError::Config("integrity signing key is not UTF-8".to_string()))?;
+    let text = std::str::from_utf8(trimmed).map_err(|_| {
+        LivenError::Config(format!(
+            "integrity signing key is not UTF-8 ({} bytes, starts with {})",
+            trimmed.len(),
+            trimmed
+                .iter()
+                .take(8)
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        ))
+    })?;
     if text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return decode_hex(text);
     }
@@ -1850,7 +1866,7 @@ pub fn init_signing_key(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| path.with_extension("pub"));
     write_private_file(path, &seed)?;
-    fs::write(&public, signer.key.verifying_key().to_bytes()).map_err(LivenError::Io)?;
+    write_atomic(&public, &signer.key.verifying_key().to_bytes())?;
     Ok((path.to_path_buf(), public))
 }
 
@@ -1859,16 +1875,58 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> crate::error::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(LivenError::Io)?;
     }
-    let mut options = OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
+    // Write a sibling temp file with 0600 and fsync it, then publish it at the
+    // final path with a hard link and fsync the directory. A crash never exposes
+    // a partially written key at the final path, and — unlike `rename`, which
+    // silently replaces its target — `hard_link` fails if the path already
+    // exists, so a concurrent writer can never overwrite an existing key.
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("signing.key");
+    let nonce: u64 = {
+        use rand::RngCore;
+        rand::thread_rng().next_u64()
+    };
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.tmp.{}.{nonce:016x}",
+        std::process::id()
+    ));
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp).map_err(LivenError::Io)?;
+        let written = file
+            .write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(LivenError::Io);
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
     }
-    let mut file = options.open(path).map_err(LivenError::Io)?;
-    file.write_all(bytes).map_err(LivenError::Io)?;
-    file.sync_all().map_err(LivenError::Io)?;
+    let linked = fs::hard_link(&tmp, path);
+    let _ = fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(LivenError::Config(format!(
+                "key file {} already exists; refusing to overwrite it",
+                path.display()
+            )));
+        }
+        Err(e) => return Err(LivenError::Io(e)),
+    }
+    if let Some(parent) = path.parent() {
+        let dir = File::open(parent).map_err(LivenError::Io)?;
+        dir.sync_all().map_err(LivenError::Io)?;
+        pl_dir_sync(parent);
+    }
     Ok(())
 }
 
@@ -1878,4 +1936,94 @@ pub fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+#[cfg(all(test, feature = "integrity"))]
+mod tests {
+    use super::*;
+
+    /// Regression: a raw 32-byte seed may legitimately end in `0x0A`. Trimming
+    /// it as a text newline silently shortened the key to 31 bytes and made a
+    /// valid key unreadable (~1 in 256 generated seeds).
+    #[test]
+    fn raw_seed_ending_in_newline_is_not_trimmed() {
+        let mut seed = [0x11u8; 32];
+        seed[31] = b'\n';
+        let decoded = decode_key_material(&seed).expect("raw seed");
+        assert_eq!(decoded, seed.to_vec());
+    }
+
+    #[test]
+    fn raw_seed_is_returned_verbatim() {
+        let mut seed = [0u8; 32];
+        for (i, byte) in seed.iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(7).wrapping_add(1);
+        }
+        assert_eq!(decode_key_material(&seed).unwrap(), seed.to_vec());
+    }
+
+    #[test]
+    fn hex_key_with_trailing_newline_is_trimmed() {
+        let hex = "ab".repeat(32);
+        let mut text = hex.into_bytes();
+        text.push(b'\n');
+        let decoded = decode_key_material(&text).expect("hex key");
+        assert_eq!(decoded.len(), 32);
+        assert!(decoded.iter().all(|b| *b == 0xab));
+    }
+
+    #[test]
+    fn key_files_are_written_atomically_with_0600() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signing.key");
+        let seed = [0x5au8; 32];
+        write_private_file(&path, &seed).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), seed.to_vec());
+        // No temp file is left behind.
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "temp key file was left behind");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "private key permissions");
+        }
+    }
+
+    /// Publishing a key must never replace an existing one, even when the
+    /// caller's own `exists()` check raced with another writer.
+    #[test]
+    fn key_files_are_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signing.key");
+        write_private_file(&path, &[0x11u8; 32]).unwrap();
+        let err = write_private_file(&path, &[0x22u8; 32]).expect_err("must refuse");
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), vec![0x11u8; 32], "key replaced");
+        let leftovers = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .count();
+        assert_eq!(leftovers, 0, "temp key file was left behind");
+    }
+
+    /// End to end: every generated key must load, including the ~1/256 seeds
+    /// whose last byte is 0x0A (the original flake).
+    #[test]
+    fn generated_keys_always_load() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..512 {
+            let path = dir.path().join(format!("k{i}.key"));
+            init_signing_key(&path, None).unwrap();
+            let raw = fs::read(&path).unwrap();
+            let material = decode_key_material(&raw)
+                .unwrap_or_else(|e| panic!("key {i} ({:02x?}) failed to load: {e}", raw));
+            assert_eq!(material.len(), 32);
+        }
+    }
 }
