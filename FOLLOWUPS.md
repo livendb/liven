@@ -299,3 +299,23 @@ below the watermark. Deferred / notes:
    deleted mid-copy (safe, but noisy). Handle it with the 5b shred journal.
 10. **Old staging directories** (`.<dest>.restore-*`) left by a crashed restore
     are not cleaned up automatically; `liven restore` could list them.
+
+## Phase 1 — small-payload AEAD cost on x86_64 (found 2026-12-09)
+
+On an AVX2 Xeon VM the default `poly1305` AVX2 backend makes 64 B frames cost
+~2.8 µs to encrypt or decrypt (vs ~1.0 µs with `--cfg poly1305_force_soft`), so
+encrypted point lookups add +2.8 µs, over the ≤ 2 µs budget. The portable
+backend is ~20% slower at 16 KiB. Options: set the cfg in `.cargo/config.toml`
+(affects only builds from this repo, not crates.io dependents), document it for
+deployments with small values, or pick per-size in a future suite. Confirm on
+dedicated hardware first. See `bench-results/2026-12-09-linux-x86_64-crypto.md`.
+
+## Phase 2 — backup write-tail impact (found 2026-12-09)
+
+A 1 GiB backup on a 2-vCPU Linux VM leaves median write latency unchanged but
+causes one 285–386 ms write stall and p99 26–41 ms during the ~3.5 s copy (cut
+barrier ~0.2 ms). Writes take no backup lock after the cut, so this is I/O and
+CPU contention: each sealed segment is read twice (hash, then copy) and every
+file is re-hashed in the verify pass. Stream copy+hash once, consider an optional
+copy rate limit, and re-measure on dedicated hardware. See
+`bench-results/2026-12-09-linux-x86_64-backup.md`.

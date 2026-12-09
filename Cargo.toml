@@ -165,6 +165,10 @@ harness = false
 name = "integrity_bench"
 harness = false
 
+[[bench]]
+name = "backup_bench"
+harness = false
+
 [package.metadata.deb]
 maintainer = "LIVEN Maintainers <team@livendb.com>"
 copyright = "2026, LIVEN Maintainers <team@livendb.com>"
