@@ -627,19 +627,32 @@ pub async fn run_server(
     info!("LIVEN listening on native wire scheme liven://{}", db_addr);
 
     let state_for_tcp = state.clone();
+    // Connections still authenticating hold one of these slots as well as a
+    // connection slot, so unauthenticated clients cannot use up every slot.
+    let pending_slots = Arc::new(tokio::sync::Semaphore::new(
+        config.server.max_pending_connections.max(1),
+    ));
+    let auth_timeout = Duration::from_secs(config.server.auth_timeout_secs.max(1));
     let tcp_handle = tokio::spawn(async move {
         loop {
             match db_listener.accept().await {
-                Ok((stream, _)) => {
+                Ok((stream, peer)) => {
                     let state_clone = state_for_tcp.clone();
                     let acceptor_opt = tls_acceptor.clone();
 
+                    // Never block the accept loop: when every slot is taken,
+                    // close the new socket straight away.
+                    let Ok(pending) = pending_slots.clone().try_acquire_owned() else {
+                        tracing::warn!(
+                            "closing connection from {peer}: too many connections waiting to authenticate"
+                        );
+                        continue;
+                    };
                     match state_clone
                         .engine
                         .conn_semaphore
                         .clone()
-                        .acquire_owned()
-                        .await
+                        .try_acquire_owned()
                     {
                         Ok(permit) => {
                             tokio::spawn(async move {
@@ -662,10 +675,27 @@ pub async fn run_server(
                                         None,
                                         is_auth_key,
                                         permit,
+                                        Some(pending),
                                     )
                                     .await;
                                 } else if let Some(acceptor) = acceptor_opt {
-                                    match acceptor.accept(stream).await {
+                                    let handshake =
+                                        tokio::time::timeout(auth_timeout, acceptor.accept(stream))
+                                            .await;
+                                    // The client certificate is the credential:
+                                    // after the handshake it is no longer pending.
+                                    drop(pending);
+                                    let handshake = match handshake {
+                                        Ok(result) => result,
+                                        Err(_) => {
+                                            tracing::warn!(
+                                                "mTLS handshake from {peer} timed out after {}s",
+                                                auth_timeout.as_secs()
+                                            );
+                                            return;
+                                        }
+                                    };
+                                    match handshake {
                                         Ok(tls_stream) => {
                                             let cn_opt = {
                                                 let (_, session) = tls_stream.get_ref();
@@ -715,6 +745,7 @@ pub async fn run_server(
                                                         Some(close_rx),
                                                         false,
                                                         permit,
+                                                        None,
                                                     )
                                                     .await;
                                                 } else {
@@ -726,6 +757,7 @@ pub async fn run_server(
                                                         None,
                                                         false,
                                                         permit,
+                                                        None,
                                                     )
                                                     .await;
                                                 }
@@ -746,8 +778,10 @@ pub async fn run_server(
                                 }
                             });
                         }
-                        Err(e) => {
-                            tracing::error!("Failed to acquire connection semaphore permit: {}", e);
+                        Err(_) => {
+                            tracing::warn!(
+                                "closing connection from {peer}: server.max_connections reached"
+                            );
                         }
                     }
                 }
@@ -766,6 +800,7 @@ pub async fn run_server(
         close_rx: Option<tokio::sync::oneshot::Receiver<()>>,
         is_auth_key_mode: bool,
         _permit: tokio::sync::OwnedSemaphorePermit,
+        pending: Option<tokio::sync::OwnedSemaphorePermit>,
     ) where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
@@ -780,8 +815,25 @@ pub async fn run_server(
             }
         };
 
-        let framed = tokio_util::codec::Framed::new(stream, LivenCodec::default());
+        let max_frame = state
+            .config
+            .server
+            .max_frame_mb
+            .max(1)
+            .saturating_mul(1024 * 1024);
+        let framed = tokio_util::codec::Framed::new(
+            stream,
+            LivenCodec::default().with_max_frame_len(max_frame),
+        );
         let (mut writer, mut reader) = framed.split();
+
+        // In auth_key mode a connection must send `Connect` with a valid key
+        // first, within `auth_timeout_secs`; nothing else is processed before.
+        let mut authenticated = !is_auth_key_mode;
+        let mut pending = if authenticated { None } else { pending };
+        let auth_deadline = tokio::time::Instant::now()
+            + Duration::from_secs(state.config.server.auth_timeout_secs.max(1));
+        let idle_timeout = state.config.server.idle_timeout_secs;
 
         // P12: Warn on production connections with no security
         if state.config.server.environment == "production" && state.config.security.mode == "none" {
@@ -791,10 +843,34 @@ pub async fn run_server(
         }
 
         loop {
+            let deadline = if !authenticated {
+                Some(auth_deadline)
+            } else if idle_timeout > 0 {
+                Some(tokio::time::Instant::now() + Duration::from_secs(idle_timeout))
+            } else {
+                None
+            };
             tokio::select! {
-                frame_res = reader.next() => {
+                frame_res = next_frame(&mut reader, deadline) => {
+                    let Some(frame_res) = frame_res else {
+                        let err = if authenticated {
+                            WireError::new("idle_timeout", "Connection closed after being idle")
+                        } else {
+                            WireError::new("auth_timeout", "Authentication timed out")
+                        };
+                        let _ = writer.send(crate::codec::LivenFrame::Err(err.into_message())).await;
+                        break;
+                    };
                     match frame_res {
                         Some(Ok(frame)) => {
+                            if !authenticated && !matches!(frame, crate::codec::LivenFrame::Connect { .. }) {
+                                let err = WireError::new(
+                                    "auth_required",
+                                    "Authenticate with Connect before sending requests",
+                                );
+                                let _ = writer.send(crate::codec::LivenFrame::Err(err.into_message())).await;
+                                break;
+                            }
                             match frame {
                                 crate::codec::LivenFrame::Connect { client_id, .. } => {
                                     if is_auth_key_mode {
@@ -803,6 +879,9 @@ pub async fn run_server(
                                         if let Some(auth_rec) = lookup_key_by_hash(&state.engine, &hash_hex) {
                                             if auth_rec.status == "active" {
                                                 capabilities = crate::server::capabilities_for_role(&auth_rec.role);
+                                                authenticated = true;
+                                                // Authenticated: free the pending slot.
+                                                drop(pending.take());
                                                     let (close_tx, new_close_rx) = tokio::sync::oneshot::channel::<()>();
                                                 {
                                                     let mut conns = state.active_connections.lock().unwrap();
@@ -1046,6 +1125,20 @@ pub async fn run_server(
 /// suitable for `check_query_capabilities`.
 pub fn capabilities_for_role(role: &str) -> u8 {
     crate::security::capabilities_for_role(role)
+}
+
+/// Next frame from `reader`, or `None` if `deadline` passes first.
+async fn next_frame<St>(
+    reader: &mut St,
+    deadline: Option<tokio::time::Instant>,
+) -> Option<Option<St::Item>>
+where
+    St: futures_util::Stream + Unpin,
+{
+    match deadline {
+        Some(at) => tokio::time::timeout_at(at, reader.next()).await.ok(),
+        None => Some(reader.next().await),
+    }
 }
 
 pub fn check_query_capabilities(query_str: &str, capabilities: u8) -> bool {

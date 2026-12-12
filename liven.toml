@@ -5,6 +5,19 @@ db_port = 43121
 webui_port = 43120
 max_connections = 10000
 broadcast_capacity = 4096
+# Largest native-protocol frame, in MiB. Larger frames close the connection.
+max_frame_mb = 64
+# Seconds a new native connection has to authenticate.
+auth_timeout_secs = 10
+# Close authenticated native connections idle this long (0 = never).
+idle_timeout_secs = 0
+# Connections allowed to be waiting for authentication at once.
+max_pending_connections = 256
+# Production only: allow the native port without TLS (auth keys then travel in
+# plain text). Set only when TLS is terminated in front of LIVEN.
+allow_insecure_transport = false
+# Origins allowed to call the HTTP API from a browser. Empty = same origin only.
+cors_allowed_origins = []
 
 
 [security]

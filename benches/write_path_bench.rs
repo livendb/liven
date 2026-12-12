@@ -393,6 +393,12 @@ fn start_server(engine: Arc<StorageEngine>, data_dir: &std::path::Path, port: u1
             webui_port: 0,
             max_connections: 10_000,
             broadcast_capacity: 4096,
+            max_frame_mb: 64,
+            auth_timeout_secs: 10,
+            idle_timeout_secs: 0,
+            max_pending_connections: 256,
+            allow_insecure_transport: false,
+            cors_allowed_origins: Vec::new(),
         },
         storage: StorageConfig {
             data_directory: data_dir.to_string_lossy().into_owned(),

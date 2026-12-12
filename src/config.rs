@@ -42,6 +42,43 @@ pub struct ServerConfig {
     pub max_connections: usize,
     #[serde(default = "default_broadcast_capacity")]
     pub broadcast_capacity: usize,
+    /// Largest frame the native protocol accepts, in MiB. A larger declared
+    /// length closes the connection before anything is buffered. Default: 64.
+    #[serde(default = "default_max_frame_mb")]
+    pub max_frame_mb: usize,
+    /// Seconds a new native connection has to authenticate (send `Connect` in
+    /// auth_key mode, finish the TLS handshake with mTLS). Default: 10.
+    #[serde(default = "default_auth_timeout_secs")]
+    pub auth_timeout_secs: u64,
+    /// Close an authenticated native connection after this many seconds
+    /// without a request. `0` (default) never closes idle connections.
+    #[serde(default)]
+    pub idle_timeout_secs: u64,
+    /// Connections allowed to be waiting for authentication at once; further
+    /// ones are closed immediately. Default: 256.
+    #[serde(default = "default_max_pending_connections")]
+    pub max_pending_connections: usize,
+    /// Allow a production server without TLS on the native port (the auth key
+    /// then travels in plain text). Only for deployments that terminate TLS in
+    /// front of LIVEN. Default: false.
+    #[serde(default)]
+    pub allow_insecure_transport: bool,
+    /// Browser origins allowed to call the HTTP API cross-origin. Empty
+    /// (default): same-origin only, which is what the bundled dashboard needs.
+    #[serde(default)]
+    pub cors_allowed_origins: Vec<String>,
+}
+
+fn default_max_frame_mb() -> usize {
+    64
+}
+
+fn default_auth_timeout_secs() -> u64 {
+    10
+}
+
+fn default_max_pending_connections() -> usize {
+    256
 }
 
 fn default_version() -> String {
@@ -513,6 +550,12 @@ impl AppConfig {
             .set_default("server.webui_port", 43120)?
             .set_default("server.max_connections", 10000)?
             .set_default("server.broadcast_capacity", 4096)?
+            .set_default("server.max_frame_mb", 64)?
+            .set_default("server.auth_timeout_secs", 10)?
+            .set_default("server.idle_timeout_secs", 0)?
+            .set_default("server.max_pending_connections", 256)?
+            .set_default("server.allow_insecure_transport", false)?
+            .set_default("server.cors_allowed_origins", Vec::<String>::new())?
             .set_default("storage.data_directory", "./data")?
             .set_default("storage.max_segment_size_mb", 10)?
             .set_default("storage.sync_mode", "always")?
@@ -863,6 +906,12 @@ impl AppConfig {
                 webui_port: 43120,
                 max_connections: 1,
                 broadcast_capacity,
+                max_frame_mb: 64,
+                auth_timeout_secs: 10,
+                idle_timeout_secs: 0,
+                max_pending_connections: 256,
+                allow_insecure_transport: false,
+                cors_allowed_origins: Vec::new(),
             },
             storage: StorageConfig {
                 data_directory: data_directory.to_string(),
