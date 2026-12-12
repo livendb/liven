@@ -44,10 +44,12 @@ fn test_insecure_security_mode_is_refused() {
 
     config.server.environment = "production".to_string();
     config.server.host = "127.0.0.1".to_string();
+    config.server.allow_insecure_transport = true;
     assert!(
         config.validate_security_with(false).is_err(),
         "production + mode none must be refused"
     );
+    config.server.allow_insecure_transport = false;
 
     // Production + ZTNA is authenticated by a client certificate, so the
     // auth-key mode may be disabled.
@@ -269,4 +271,30 @@ fn test_auto_ram_detection_formula() {
     assert_eq!(liven::sysinfo::calculate_auto_budget(1024), 256); // 25%
     assert_eq!(liven::sysinfo::calculate_auto_budget(4096), 1024); // 25%
     assert_eq!(liven::sysinfo::calculate_auto_budget(16384), 4096); // Max clamp
+}
+
+#[test]
+fn production_without_tls_needs_an_explicit_opt_out() {
+    let mut config = AppConfig::from_embedded("./data", 32, 16, 16, 64, 4096);
+    config.security.mode = "auth_key".to_string();
+    config.server.environment = "production".to_string();
+    let err = config.validate_security_with(false).unwrap_err();
+    assert!(err.contains("without TLS"), "{err}");
+
+    config.server.allow_insecure_transport = true;
+    assert!(config.validate_security_with(false).is_ok());
+
+    config.server.allow_insecure_transport = false;
+    config.security.ztna = Some(liven::config::ZtnaConfig {
+        enabled: true,
+        cert_path: None,
+        key_path: None,
+        client_ca_path: None,
+    });
+    assert!(config.validate_security_with(false).is_ok());
+
+    // Development is unaffected.
+    config.security.ztna = None;
+    config.server.environment = "development".to_string();
+    assert!(config.validate_security_with(false).is_ok());
 }

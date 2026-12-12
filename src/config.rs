@@ -855,10 +855,27 @@ impl AppConfig {
     /// Testable security validation. `allow_insecure` is the explicit override
     /// (normally `LIVEN_ALLOW_INSECURE=1`).
     pub fn validate_security_with(&self, allow_insecure: bool) -> Result<(), String> {
+        let production = self.server.environment.eq_ignore_ascii_case("production");
+        let tls = production && self.security.ztna.as_ref().is_some_and(|ztna| ztna.enabled);
+        // Without TLS the auth key crosses the network in plain text. In
+        // production that needs an explicit decision (TLS terminated in front).
+        if production && !tls && !self.server.allow_insecure_transport {
+            return Err(
+                "refusing to start in production without TLS: auth keys would travel in plain \
+                 text. Enable [security.ztna] (mTLS), or set server.allow_insecure_transport = \
+                 true if TLS is terminated in front of LIVEN."
+                    .to_string(),
+            );
+        }
+        if production && !tls {
+            tracing::warn!(
+                "production without TLS (server.allow_insecure_transport = true): auth keys travel \
+                 in plain text unless TLS is terminated in front of LIVEN"
+            );
+        }
         if self.security.mode != "none" {
             return Ok(());
         }
-        let production = self.server.environment.eq_ignore_ascii_case("production");
         let non_loopback = !is_loopback_host(&self.server.host);
         // Production + ZTNA enforces a client certificate on every native
         // connection, so mode=none is authenticated by mTLS rather than by an
