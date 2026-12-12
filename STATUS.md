@@ -44,9 +44,16 @@ previous note (0.1.4, October) is in git history.
 
 - **Encryption at rest** (`crypto`): XChaCha20-Poly1305, per-tenant data keys wrapped by a
   master key (local file or HashiCorp Vault Transit). Each frame's AEAD binds its header, key
-  index, stream, key and namespace. Crypto-shredding: `Liven::shred_tenant`, query
-  `shred_tenant("<tenant>")` (admin), `liven shred-tenant <tenant> --yes`.
-- **Post-quantum** (`pqc`): hybrid X25519 + ML-KEM-768 master-key recovery export.
+  index, stream, key and namespace. Server default `mode = "auto"`: new data folders are
+  encrypted (metadata included), existing plaintext folders keep their setting. The embedded
+  library keeps encryption off unless configured.
+- **Crypto-shredding**: `Liven::shred_tenant`, query `shred_tenant("<tenant>")` (admin),
+  `liven shred-tenant <tenant> --yes`; kept across restore by a signed shred ledger.
+- **Key rotation**: tenant data keys (`rotate_tenant_key`, `liven keys rotate-tenant`) and the
+  local master key (`liven keys rotate-master`, crash-safe). See `docs/key-rotation.md`.
+- **Post-quantum** (`pqc`, in `full`): hybrid Ed25519 + ML-DSA-65 signing for integrity
+  anchors, backup manifests and shred-ledger entries (default for new keys); hybrid
+  X25519 + ML-KEM-768 master-key recovery export.
 - **Authentication**: auth keys (BLAKE3-hashed) with four roles; browser sessions in an
   `HttpOnly; SameSite=Lax` cookie with 30-minute idle and 8-hour absolute expiry; live revocation
   closes connections within ~500 ms. mTLS (ZTNA) maps client certificates to keys.
@@ -92,8 +99,8 @@ add ~2.8 µs (AVX2 Poly1305 backend).
 
 - Single node only; no directory lock against a second process opening the same data directory.
 - `server.idle_timeout_secs` defaults to 0 (idle authenticated connections stay open).
-- The shred ledger is not signed; without `[backup] root` a shred reaches an older backup
-  target only at its next backup.
+- Without `[backup] root` a shred reaches an older backup target only at its next backup;
+  deleting shred-ledger entries is not detectable from the ledger itself.
 - Runtime `set_stream_retention` changes are in memory; configure retention in `liven.toml` /
   `LivenConfig` to make it permanent. Retention is per stream name across all namespaces.
 - `liven.status` is written to the process working directory.
