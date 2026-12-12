@@ -17,6 +17,8 @@ max_pending_connections = 256
 # plain text). Set only when TLS is terminated in front of LIVEN.
 allow_insecure_transport = false
 # Origins allowed to call the HTTP API from a browser. Empty = same origin only.
+# Behind a reverse proxy that rewrites the Host header, list the public origin
+# here (e.g. "https://db.example.com") so the dashboard keeps working.
 cors_allowed_origins = []
 
 

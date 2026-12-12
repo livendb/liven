@@ -71,7 +71,7 @@ mod server {
 
     const ADMIN_KEY: &str = "a0b1c2d3e4f5a0b1c2d3e4f5a0b1c2d3e4f5a0b1c2d3e4f5a0b1c2d3e4f51234";
 
-    fn config(dir: &std::path::Path, port: u16) -> AppConfig {
+    fn config_with(dir: &std::path::Path, port: u16, mode: &str) -> AppConfig {
         AppConfig {
             version: env!("CARGO_PKG_VERSION").to_string(),
             server: ServerConfig {
@@ -109,7 +109,7 @@ mod server {
                 scan_threads: 0,
             },
             security: SecurityConfig {
-                mode: "auth_key".to_string(),
+                mode: mode.to_string(),
                 auth_key: Some(AuthKeyConfig {
                     system_stream: "test_keys".to_string(),
                     allow_local_auto_generation: true,
@@ -127,8 +127,12 @@ mod server {
     }
 
     async fn start(port: u16) -> tempfile::TempDir {
+        start_with(port, "auth_key", false).await
+    }
+
+    async fn start_with(port: u16, mode: &str, ui: bool) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        let config = config(dir.path(), port);
+        let config = config_with(dir.path(), port, mode);
         let engine = Arc::new(StorageEngine::new(dir.path(), 1024 * 1024).unwrap());
         let record = AuthKeyRecord {
             key_id: "default-admin".to_string(),
@@ -146,7 +150,7 @@ mod server {
             )
             .unwrap();
         tokio::spawn(async move {
-            let _ = run_server(engine, config, false).await;
+            let _ = run_server(engine, config, ui).await;
         });
         tokio::time::sleep(Duration::from_millis(300)).await;
         dir
@@ -225,5 +229,132 @@ mod server {
         // max_frame_mb = 1: a 2 MiB query is refused.
         let big = format!("from(s) | filter(k == \"{}\")", "x".repeat(2 * 1024 * 1024));
         assert!(client.query(&big).await.is_err());
+    }
+
+    /// Raw HTTP/1.1 request; returns (status, lowercase headers).
+    async fn http(port: u16, path: &str, headers: &[(&str, &str)]) -> (u16, Vec<(String, String)>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut req = format!("GET {path} HTTP/1.1\r\n");
+        if !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("connection"))
+        {
+            req.push_str("Connection: close\r\n");
+        }
+        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
+            req.push_str(&format!("Host: 127.0.0.1:{port}\r\n"));
+        }
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        // Read only the response head: an upgrade or keep-alive response does
+        // not close the socket.
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+                .await
+                .expect("response head within 5s")
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+        }
+        let text = String::from_utf8_lossy(&raw);
+        let head = text.split("\r\n\r\n").next().unwrap_or("");
+        let mut lines = head.split("\r\n");
+        let status = lines
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let headers = lines
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+            .collect();
+        (status, headers)
+    }
+
+    fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[tokio::test]
+    async fn http_responses_carry_security_headers_and_no_cors() {
+        let _dir = start_with(46211, "auth_key", true).await;
+        let ui = 46210;
+        let (status, headers) = http(ui, "/api/health", &[]).await;
+        assert_eq!(status, 200);
+        assert_eq!(header(&headers, "x-content-type-options"), Some("nosniff"));
+        assert_eq!(header(&headers, "x-frame-options"), Some("DENY"));
+        assert!(
+            header(&headers, "content-security-policy")
+                .is_some_and(|v| v.contains("frame-ancestors 'none'"))
+        );
+        // Same-origin browser request is fine and gets no CORS grant.
+        let (status, headers) =
+            http(ui, "/api/health", &[("Origin", "http://127.0.0.1:46210")]).await;
+        assert_eq!(status, 200);
+        assert!(header(&headers, "access-control-allow-origin").is_none());
+    }
+
+    #[tokio::test]
+    async fn cross_origin_browser_requests_are_refused() {
+        let _dir = start_with(46213, "auth_key", true).await;
+        let ui = 46212;
+        let (status, _) = http(ui, "/api/health", &[("Origin", "https://evil.example")]).await;
+        assert_eq!(status, 403);
+        // Including the WebSocket upgrade (cross-site WebSocket hijacking).
+        let (status, _) = http(
+            ui,
+            "/ws",
+            &[
+                ("Origin", "https://evil.example"),
+                ("Upgrade", "websocket"),
+                ("Connection", "Upgrade"),
+                ("Sec-WebSocket-Version", "13"),
+                ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ],
+        )
+        .await;
+        assert_eq!(status, 403);
+    }
+
+    /// Without authentication, a rebound DNS name (Host is not loopback) is
+    /// refused.
+    #[tokio::test]
+    async fn no_auth_mode_refuses_foreign_host_headers() {
+        let _dir = start_with(46215, "none", true).await;
+        let ui = 46214;
+        let (status, _) = http(ui, "/api/health", &[("Host", "rebind.evil.example:46214")]).await;
+        assert_eq!(status, 403);
+        let (status, _) = http(ui, "/api/health", &[("Host", "localhost:46214")]).await;
+        assert_eq!(status, 200);
+    }
+
+    /// A session id in the WebSocket URL is no longer accepted.
+    #[tokio::test]
+    async fn websocket_token_in_url_is_ignored() {
+        let _dir = start_with(46217, "auth_key", true).await;
+        let ui = 46216;
+        let (status, _) = http(
+            ui,
+            "/ws?token=anything",
+            &[
+                ("Upgrade", "websocket"),
+                ("Connection", "Upgrade"),
+                ("Sec-WebSocket-Version", "13"),
+                ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ],
+        )
+        .await;
+        assert_eq!(status, 401);
     }
 }

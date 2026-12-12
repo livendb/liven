@@ -55,6 +55,9 @@ pub struct SessionInfo {
     /// revocation checker can find the underlying key.
     pub auth_key_hash: String,
     pub last_seen: std::time::Instant,
+    /// When the session was created; it expires 8 hours later regardless of
+    /// activity.
+    pub created_at: std::time::Instant,
 }
 
 use std::pin::Pin;
@@ -570,8 +573,15 @@ pub async fn run_server(
         .route("/api/query", post(query_handler))
         .route("/api/streams", get(list_streams_handler))
         .fallback(static_handler)
-        .with_state(state.clone())
-        .layer(CorsLayer::permissive());
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            http_guard,
+        ))
+        .with_state(state.clone());
+    let ui_app = match cors_layer(&config.server.cors_allowed_origins) {
+        Some(cors) => ui_app.layer(cors),
+        None => ui_app,
+    };
 
     let env = config.server.environment.trim().to_lowercase();
     let ztna_enabled = config.security.ztna.as_ref().is_some_and(|z| z.enabled);
@@ -1223,95 +1233,127 @@ fn wire_error_response(
     (status, headers, err.message).into_response()
 }
 
-/// Validates that the request originates from the same host as the server.
-/// This prevents external access to REST endpoints that are intended only
-/// for the embedded Web UI.
-fn is_request_from_ui(headers: &HeaderMap, config: &crate::config::ServerConfig) -> bool {
-    let host_port = format!("{}:{}", config.host, config.webui_port);
-    let localhost = format!("127.0.0.1:{}", config.webui_port);
-    let localhost6 = format!("[::1]:{}", config.webui_port);
-    let localhost_name = format!("localhost:{}", config.webui_port);
+/// `host[:port]` of an `Origin` value (`scheme://host[:port]`), lowercased.
+fn origin_authority(origin: &str) -> Option<String> {
+    let (_, rest) = origin.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    (!authority.is_empty()).then(|| authority.to_ascii_lowercase())
+}
 
-    // Check Host header
-    if let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok())
-        && (host == host_port || host == localhost || host == localhost6 || host == localhost_name)
-    {
-        return true;
+fn is_loopback_authority(authority: &str) -> bool {
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.rsplit_once(':').map_or(authority, |(h, _)| h)
+    };
+    host == "localhost" || host == "::1" || host.starts_with("127.")
+}
+
+/// Browser-facing request checks for the HTTP API and dashboard, then
+/// security headers on every response.
+///
+/// - With `security.mode = "none"` the `Host` must be loopback or the
+///   configured host, so a page that rebinds its DNS name to 127.0.0.1 cannot
+///   reach an unauthenticated development server.
+/// - A request carrying an `Origin` (every browser fetch and WebSocket) must
+///   come from this server's own origin or from `server.cors_allowed_origins`.
+///   This stops other sites from driving the API or opening the WebSocket with
+///   the user's session. Non-browser clients send no `Origin` and are
+///   unaffected; they still need a session or auth key.
+async fn http_guard(
+    State(state): State<Arc<ServerState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let headers = request.headers();
+    let host = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .map(|h| h.to_ascii_lowercase());
+    let server = &state.config.server;
+
+    if state.config.security.mode == "none" {
+        let configured = format!("{}:{}", server.host, server.webui_port).to_ascii_lowercase();
+        let ok = host
+            .as_deref()
+            .is_some_and(|h| is_loopback_authority(h) || h == configured);
+        if !ok {
+            return (StatusCode::FORBIDDEN, "Host not allowed").into_response();
+        }
     }
 
-    // Check Origin header (set by browsers)
     if let Some(origin) = headers.get(header::ORIGIN).and_then(|h| h.to_str().ok()) {
-        let origin_clean = origin
-            .trim_start_matches("http://")
-            .trim_start_matches("https://");
-        if origin_clean == host_port
-            || origin_clean == localhost
-            || origin_clean == localhost6
-            || origin_clean == localhost_name
-        {
-            return true;
+        let same_origin = origin_authority(origin).is_some_and(|a| Some(&a) == host.as_ref());
+        let listed = server
+            .cors_allowed_origins
+            .iter()
+            .any(|allowed| allowed.trim_end_matches('/').eq_ignore_ascii_case(origin));
+        if !same_origin && !listed {
+            return (StatusCode::FORBIDDEN, "Origin not allowed").into_response();
         }
     }
 
-    // Check Referer header (fallback)
-    if let Some(referer) = headers.get(header::REFERER).and_then(|h| h.to_str().ok())
-        && let Some(after) = referer.split("://").nth(1)
-    {
-        let authority = after.split('/').next().unwrap_or("");
-        if authority == host_port
-            || authority == localhost
-            || authority == localhost6
-            || authority == localhost_name
-        {
-            return true;
-        }
+    let mut response = next.run(request).await;
+    let h = response.headers_mut();
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::X_FRAME_OPTIONS,
+        header::HeaderValue::from_static("DENY"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        header::HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; \
+             style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; \
+             font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; \
+             connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; \
+             form-action 'self'; frame-ancestors 'none'",
+        ),
+    );
+    response
+}
+
+/// CORS for `server.cors_allowed_origins`. Empty: no CORS headers at all, so
+/// browsers only allow same-origin calls (all the bundled dashboard needs).
+fn cors_layer(origins: &[String]) -> Option<CorsLayer> {
+    let parsed: Vec<header::HeaderValue> = origins
+        .iter()
+        .filter_map(|o| header::HeaderValue::from_str(o.trim_end_matches('/')).ok())
+        .collect();
+    if parsed.is_empty() {
+        return None;
     }
-
-    false
+    Some(
+        CorsLayer::new()
+            .allow_origin(parsed)
+            .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
+            .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
+            .allow_credentials(true),
+    )
 }
 
-// WebSocket handler
-#[derive(Deserialize)]
-struct WsParams {
-    token: Option<String>,
-}
-
+// WebSocket handler. The session comes from the `liven_session` cookie (the
+// dashboard) or an `Authorization: Bearer <session>` header (other clients),
+// never from the URL, where it would end up in proxy and access logs.
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<ServerState>>,
-    AxumQuery(params): AxumQuery<WsParams>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    // Extract session token and role for per-query re-validation
     let (session_token, session_role) = if state.config.security.mode == "auth_key" {
-        let token = if let Some(t) = params.token {
-            let sessions = state.sessions.lock().unwrap();
-            if sessions.contains_key(&t) {
-                Some(t)
-            } else {
-                None
-            }
-        } else if let Some(cookie_val) = extract_session_cookie(&headers) {
-            let sessions = state.sessions.lock().unwrap();
-            if sessions.contains_key(&cookie_val) {
-                Some(cookie_val)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        if let Some(tok) = token {
-            let sessions = state.sessions.lock().unwrap();
-            let role = sessions
-                .get(&tok)
-                .map(|s| s.role.clone())
-                .unwrap_or_default();
-            (Some(tok), role)
-        } else {
+        // Same checks as every REST call: idle and absolute timeouts, and the
+        // role re-read from auth_keys (a revoked key is refused).
+        let Ok((_, role, _)) = validate_session_and_slide(&state, &headers) else {
             return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
-        }
+        };
+        (session_id_from_headers(&headers), role)
     } else {
         (None, "admin".to_string())
     };
@@ -1615,6 +1657,20 @@ fn json_to_datavalue(val: serde_json::Value) -> DataValue {
     }
 }
 
+/// The session id from the `liven_session` cookie, else from an
+/// `Authorization: Bearer <id>` header.
+fn session_id_from_headers(headers: &HeaderMap) -> Option<String> {
+    if let Some(cookie_val) = extract_session_cookie(headers) {
+        return Some(cookie_val);
+    }
+    let auth_header = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let token = auth_header
+        .strip_prefix("Bearer ")
+        .unwrap_or(auth_header)
+        .trim();
+    (!token.is_empty()).then(|| token.to_string())
+}
+
 fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
     let cookie_header = headers.get(header::COOKIE)?.to_str().ok()?;
     for cookie in cookie_header.split(';') {
@@ -1634,19 +1690,7 @@ pub fn validate_session_and_slide(
         return Ok(("admin".to_string(), "admin".to_string(), HeaderMap::new()));
     }
 
-    let session_id = if let Some(cookie_val) = extract_session_cookie(headers) {
-        cookie_val
-    } else if let Some(auth_header) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-    {
-        let token = if auth_header.starts_with("Bearer ") {
-            &auth_header["Bearer ".len()..]
-        } else {
-            auth_header
-        };
-        token.trim().to_string()
-    } else {
+    let Some(session_id) = session_id_from_headers(headers) else {
         return Err(StatusCode::UNAUTHORIZED);
     };
 
@@ -1658,8 +1702,8 @@ pub fn validate_session_and_slide(
             return Err(StatusCode::UNAUTHORIZED);
         }
 
-        // 8 hours absolute timeout (28800 seconds)
-        if session.last_seen.elapsed() > Duration::from_secs(28800) {
+        // 8 hours absolute timeout (28800 seconds), counted from creation.
+        if session.created_at.elapsed() > Duration::from_secs(28800) {
             sessions.remove(&session_id);
             return Err(StatusCode::UNAUTHORIZED);
         }
@@ -1705,12 +1749,8 @@ struct SystemLoginRequest {
 
 async fn system_auth_login_handler(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
     Json(payload): Json<SystemLoginRequest>,
 ) -> Response {
-    if !is_request_from_ui(&headers, &state.config.server) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     let token = payload.token.trim();
     if token.is_empty() {
         return (StatusCode::BAD_REQUEST, "Authorization key cannot be empty").into_response();
@@ -1766,6 +1806,7 @@ async fn system_auth_login_handler(
                         role: role.clone(),
                         auth_key_hash: auth_rec.auth_key.clone(),
                         last_seen: std::time::Instant::now(),
+                        created_at: std::time::Instant::now(),
                     },
                 );
             }
@@ -1808,9 +1849,6 @@ async fn system_auth_status_handler(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if !is_request_from_ui(&headers, &state.config.server) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     if let Some(cookie_val) = extract_session_cookie(&headers) {
         let mut sessions = state.sessions.lock().unwrap();
         if let Some(session) = sessions.get_mut(&cookie_val) {
@@ -2508,15 +2546,9 @@ async fn static_handler(uri: axum::http::Uri) -> impl IntoResponse {
     }
 }
 
-async fn system_config_handler(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    // Allow UI requests to fetch config without authentication
-    // This is necessary for the UI to determine the security mode before authenticating
-    if !is_request_from_ui(&headers, &state.config.server) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
+async fn system_config_handler(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    // Public: the dashboard reads the security mode here before logging in.
+    // Browser requests from other origins are refused by `http_guard`.
 
     let config = state.config.clone();
 
@@ -2584,6 +2616,7 @@ mod tests {
                 role: "admin".to_string(),
                 auth_key_hash: key_hash.clone(),
                 last_seen: std::time::Instant::now(),
+                created_at: std::time::Instant::now(),
             },
         );
 
