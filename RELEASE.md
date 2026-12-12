@@ -20,8 +20,8 @@ git tag v0.0.2
 ## Step 2: Build and test
 
 ```bash
-# Full build with embedded UI
-cargo build --release
+# Full server build with embedded UI
+cargo build --release --features full
 
 # Run all tests
 cargo test --tests

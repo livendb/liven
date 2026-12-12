@@ -38,9 +38,10 @@ path = "src/main.rs"
 [features]
 # The default build is the pure-Rust embedded set. Server, TUI and TLS are
 # opt-in so `liven` as a library does not compile any C (aws-lc-sys).
-# Use `--features full` or `--features server[,tls]` for a server build.
+# Use `--features full` for the server binary: it is what releases, the
+# Docker image and `cargo install liven --features full` ship.
 default = ["integrity"]
-full = ["server", "tui", "tls", "integrity"]
+full = ["server", "tui", "tls", "integrity", "crypto", "pqc"]
 # Test-only crash injection and power-loss simulation hooks. OFF in release
 # binaries: without it, no env reads and no hot-path checks are compiled in.
 # Enabled automatically for `cargo test` and `cargo bench` through the self

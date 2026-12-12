@@ -36,8 +36,8 @@
 Liven is a database built for data that moves. It ingests streaming data, transforms it on the fly, and stores it durably — all with a single pipeline query language. One binary.
 
 ```sh
-# Install via crates.io
-cargo install liven
+# Install via crates.io (server binary)
+cargo install liven --features full
 
 # One-liner install
 curl --proto '=https' --tlsv1.2 -sSfL https://livendb.com/install | sh
@@ -87,7 +87,7 @@ curl --proto '=https' --tlsv1.2 -sSfL https://livendb.com/install | sh
 docker run -p 43121:43121 -p 43120:43120 ghcr.io/livendb/liven
 
 # Or build from source
-cargo build --release
+cargo build --release --features full
 ./target/release/liven start
 # → Open http://localhost:43120
 # → Admin auth key printed on first start — save it
@@ -477,14 +477,17 @@ Stored in `<data_directory>/liven.key` (mode 0600). Override with `LIVEN_SECURIT
 
 Liven uses Cargo feature flags for modular builds.
 
-The `default` feature enables everything by pulling in `full`, which bundles all three optional capabilities.
+The `default` feature set is the pure-Rust embedded library (`integrity` only). The server binary needs `full`.
 
-| Feature  | What's included                               |
-| -------- | --------------------------------------------- |
-| `full`   | All features below (enabled by default)       |
-| `server` | REST API + WebSocket + embedded Web UI + mTLS |
-| `tui`    | Interactive terminal dashboard                |
-| `tls`    | mTLS support with X.509 certificates          |
+| Feature     | What's included                                                     |
+| ----------- | ------------------------------------------------------------------- |
+| `full`      | Everything below: the server binary that releases and Docker ship  |
+| `server`    | REST API + WebSocket + embedded Web UI + mTLS                       |
+| `tui`       | Interactive terminal dashboard                                      |
+| `tls`       | mTLS support with X.509 certificates                                |
+| `integrity` | Signed integrity anchors (enabled by default)                       |
+| `crypto`    | At-rest encryption, per-tenant keys and crypto-shredding            |
+| `pqc`       | Hybrid post-quantum master-key recovery export (implies `crypto`)   |
 
 ```sh
 # Minimal embedded build (no server, no TUI, no TLS)

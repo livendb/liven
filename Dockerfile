@@ -21,7 +21,7 @@ COPY tests ./tests
 COPY --from=ui-builder /ui/dist ./ui/dist
 
 # Build release binary
-RUN cargo build --release --locked && \
+RUN cargo build --release --locked --features full && \
     strip target/release/liven
 
 # ── Runtime stage ──

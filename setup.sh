@@ -33,7 +33,7 @@ if [ "$OS" != "Linux" ] && [ "$OS" != "Darwin" ]; then
     echo "         LIVEN Windows Deployment Instructions            "
     echo "============================================================"
     echo "For Windows execution: "
-    echo "1. Build LIVEN using: cargo build --release"
+    echo "1. Build LIVEN using: cargo build --release --features full"
     echo "2. Run binary via PowerShell: .\target\release\liven.exe start"
     echo "3. Default configurations will be loaded from liven.toml."
     echo "============================================================"

@@ -204,7 +204,25 @@ jobs:
           echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
 
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        # `full` = server, TUI, TLS, encryption and post-quantum key export.
+        # The default feature set is the embedded library only: a binary built
+        # without `full` cannot run `liven start`.
+        run: cargo build --release --features full --target ${{ matrix.target }}
+
+      - name: Verify release binary is a full server build
+        shell: bash
+        run: |
+          bin=target/${{ matrix.target }}/release/liven
+          [ -f "$bin" ] || bin="$bin.exe"
+          if strings "$bin" | grep -q "requires the 'server' feature"; then
+            echo "::error::release binary was built without the server feature"
+            exit 1
+          fi
+          if strings "$bin" | grep -q "encryption requires a build with the 'crypto' feature"; then
+            echo "::error::release binary was built without the crypto feature"
+            exit 1
+          fi
+          echo 'release binary includes server and crypto'
 
       - name: Stage runtime config alongside binary
         shell: bash
