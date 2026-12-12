@@ -127,6 +127,10 @@ pub trait Cipher: sealed::Sealed + Send + Sync {
     /// backup shred ledger so a restore cannot bring those keys back.
     fn shredded_keys(&self) -> Vec<(String, u32)>;
 
+    /// Give `tenant` a new data key for new writes; older keys stay readable.
+    /// Returns the new key index.
+    fn rotate_tenant_key(&self, tenant: &str) -> crate::error::Result<u32>;
+
     /// Tenants whose key was destroyed but whose on-disk purge has not been
     /// confirmed complete. Resumed on open.
     fn pending_purges(&self) -> Vec<String>;

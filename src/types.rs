@@ -228,6 +228,10 @@ pub enum Query {
     ShredTenant {
         tenant: String,
     },
+    /// Give a tenant a new data key for new writes (admin only).
+    RotateTenantKey {
+        tenant: String,
+    },
     /// Real-time subscription query: executes the pipeline historically
     /// then streams matching live records. Used via .listen() suffix.
     Listen {
@@ -259,6 +263,7 @@ impl Query {
             Query::Status => "status",
             Query::Backup { .. } => "backup",
             Query::ShredTenant { .. } => "shred_tenant",
+            Query::RotateTenantKey { .. } => "rotate_tenant_key",
             Query::Listen { .. } => "listen",
             Query::Explain { .. } => "explain",
         }
@@ -361,6 +366,12 @@ impl Query {
             Query::ShredTenant { tenant } => {
                 format!(
                     "shred_tenant({})",
+                    serde_json::Value::String(tenant.clone())
+                )
+            }
+            Query::RotateTenantKey { tenant } => {
+                format!(
+                    "rotate_tenant_key({})",
                     serde_json::Value::String(tenant.clone())
                 )
             }

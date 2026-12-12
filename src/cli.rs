@@ -306,7 +306,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         "keys" => {
             if args.len() < 3 {
                 eprintln!(
-                    "usage: liven keys <init|integrity-init|recovery-init|recovery-export|recovery-rewrap> ..."
+                    "usage: liven keys <init|integrity-init|rotate-master|rotate-tenant|recovery-init|recovery-export|recovery-rewrap> ..."
                 );
                 exit(2);
             }
@@ -367,6 +367,178 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     }
+                }
+                #[cfg(feature = "crypto")]
+                "rotate-master" => {
+                    // Rewrites key files: the database must not be open.
+                    if is_server_running() {
+                        return Err("stop the server before rotating the master key".into());
+                    }
+                    let config = load_config(&args)?;
+                    if config.security.encryption.provider != "local" {
+                        return Err("rotate-master applies to the local key provider; rotate a Vault Transit key in Vault (vault write -f transit/keys/<name>/rotate)".into());
+                    }
+                    let mut new_key_path: Option<PathBuf> = None;
+                    let mut i = 3;
+                    while i < args.len() {
+                        if args[i] == "--new-key" && i + 1 < args.len() {
+                            new_key_path = Some(PathBuf::from(&args[i + 1]));
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    let data_dir = PathBuf::from(&config.storage.data_directory);
+                    let env_key = env::var("LIVEN_MASTER_KEY")
+                        .ok()
+                        .filter(|v| !v.trim().is_empty());
+                    let current_path = config
+                        .security
+                        .encryption
+                        .master_key_path
+                        .as_ref()
+                        .map(PathBuf::from);
+                    let old = match (&env_key, &current_path) {
+                        (Some(value), _) => liven::crypto::MasterKey::from_base64(value)?,
+                        (None, Some(path)) => liven::crypto::MasterKey::from_file(path)?,
+                        (None, None) => {
+                            return Err("no master key configured (security.encryption.master_key_path or LIVEN_MASTER_KEY)".into());
+                        }
+                    };
+                    // Where the new key comes from, and whether we swap files.
+                    let (new, staged) = match (&new_key_path, &env_key, &current_path) {
+                        (Some(path), _, _) => (liven::crypto::MasterKey::from_file(path)?, None),
+                        (None, Some(_), _) => {
+                            return Err("the master key comes from LIVEN_MASTER_KEY: create a new key file, run `liven keys rotate-master --new-key <file>`, then put the new key in your secret store".into());
+                        }
+                        (None, None, Some(path)) => {
+                            let staged = PathBuf::from(format!("{}.new", path.display()));
+                            let key = if staged.exists() {
+                                // Resuming an interrupted rotation.
+                                liven::crypto::MasterKey::from_file(&staged)?
+                            } else {
+                                let key = liven::crypto::MasterKey::generate();
+                                key.save(&staged)?;
+                                key
+                            };
+                            (key, Some((path.clone(), staged)))
+                        }
+                        (None, None, None) => unreachable!("handled above"),
+                    };
+                    let report = match liven::crypto::rotate_master_key(&data_dir, &old, &new) {
+                        Ok(report) => Some(report),
+                        // Already rotated by an interrupted run: the registry
+                        // opens with the new key.
+                        Err(e)
+                            if liven::crypto::open_with_provider(
+                                &data_dir,
+                                Arc::new(liven::crypto::LocalKeyProvider::from_master(&new)),
+                                "new master key".to_string(),
+                            )
+                            .is_ok() =>
+                        {
+                            eprintln!(
+                                "note: the registry already uses the new key ({e}); finishing"
+                            );
+                            None
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    if let Some((path, staged)) = staged {
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        let retired = PathBuf::from(format!("{}.old-{ts}", path.display()));
+                        old.save(&retired)?;
+                        std::fs::rename(&staged, &path)?;
+                        if let Some(parent) = path.parent() {
+                            std::fs::File::open(parent)?.sync_all()?;
+                        }
+                        println!(
+                            "previous master key kept at {} (needed to restore older backups)",
+                            retired.display()
+                        );
+                        println!("new master key installed at {}", path.display());
+                    } else {
+                        println!(
+                            "the data keys are now wrapped by the key in {}; point security.encryption.master_key_path (or LIVEN_MASTER_KEY) at it before starting",
+                            new_key_path
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default()
+                        );
+                    }
+                    if let Some(report) = report {
+                        println!(
+                            "master key rotated: {} data key(s) re-wrapped ({} -> {})",
+                            report.rewrapped, report.old_fingerprint, report.new_fingerprint
+                        );
+                    }
+                }
+                #[cfg(feature = "crypto")]
+                "rotate-tenant" => {
+                    let config = load_config(&args)?;
+                    let mut tenant: Option<String> = None;
+                    let mut auth_key: Option<String> = None;
+                    let mut i = 3;
+                    while i < args.len() {
+                        let arg = args[i].as_str();
+                        if (arg == "--auth-key" || arg == "-k") && i + 1 < args.len() {
+                            auth_key = Some(args[i + 1].clone());
+                            i += 2;
+                        } else if arg == "--config" {
+                            i += 2;
+                        } else if !arg.starts_with('-') && tenant.is_none() {
+                            tenant = Some(arg.to_string());
+                            i += 1;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    let Some(tenant) = tenant else {
+                        eprintln!(
+                            "usage: liven keys rotate-tenant <tenant> [--auth-key <key>] [--config <path>]"
+                        );
+                        exit(2);
+                    };
+                    let index = if is_server_running() {
+                        let db_addr = format!("{}:{}", config.server.host, config.server.db_port);
+                        let addr = match &auth_key {
+                            Some(key) => format!("{db_addr}?auth_key={key}"),
+                            None => db_addr,
+                        };
+                        let mut client =
+                            liven::client::LivenClient::connect_with_id(&addr, "liven-cli-rotate")
+                                .await
+                                .map_err(|e| format!("connect to the running server: {e}"))?;
+                        let query = liven::types::Query::RotateTenantKey {
+                            tenant: tenant.clone(),
+                        }
+                        .to_dsl_string();
+                        let records = client
+                            .query(&query)
+                            .await
+                            .map_err(|e| format!("rotation failed: {e}"))?;
+                        records
+                            .first()
+                            .and_then(|r| match &r.value {
+                                DataValue::String(s) => {
+                                    serde_json::from_str::<serde_json::Value>(s).ok()
+                                }
+                                _ => None,
+                            })
+                            .and_then(|v| v["key_index"].as_u64())
+                            .unwrap_or_default() as u32
+                    } else {
+                        let engine =
+                            build_storage_options(&config, storage::RecoveryMode::Default, false)?
+                                .open()?;
+                        engine.rotate_tenant_key(&tenant)?
+                    };
+                    println!(
+                        "tenant '{tenant}' now writes with key {index}; older keys stay readable"
+                    );
                 }
                 #[cfg(feature = "integrity")]
                 "integrity-init" => {

@@ -4329,6 +4329,18 @@ impl StorageEngine {
         Ok(())
     }
 
+    /// Give `tenant` a new data key: new writes use it, existing data stays
+    /// readable with the older keys (which are shredded with the tenant).
+    /// Returns the new key index. Needs a configured cipher.
+    pub fn rotate_tenant_key(&self, tenant: &str) -> crate::error::Result<u32> {
+        let Some(cipher) = self.cipher.as_deref() else {
+            return Err(LivenError::Config(
+                "rotate_tenant_key requires a configured cipher".to_string(),
+            ));
+        };
+        cipher.rotate_tenant_key(tenant)
+    }
+
     /// Remove every index entry under `tenant`'s root namespace, roll the active
     /// segment over, then compact. The rollover is what guarantees the tenant's
     /// frames are no longer in the active segment, so compaction can delete every

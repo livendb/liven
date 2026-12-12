@@ -701,6 +701,13 @@ impl Liven {
         self.engine.shred_tenant(tenant)
     }
 
+    /// Give `tenant` a new encryption key for new writes. Existing data stays
+    /// readable with the older keys, which [`Liven::shred_tenant`] also
+    /// destroys. Returns the new key index. Needs encryption to be enabled.
+    pub fn rotate_tenant_key(&self, tenant: &str) -> crate::error::Result<u32> {
+        self.engine.rotate_tenant_key(tenant)
+    }
+
     /// Set (or with `None`, clear) the maximum age of records in `stream_name`
     /// for this process. The setting lives in memory: it is not written to the
     /// data directory, so set retention in [`LivenConfig::retention_streams`]

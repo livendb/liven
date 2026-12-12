@@ -1189,7 +1189,8 @@ pub fn check_query_capabilities(query_str: &str, capabilities: u8) -> bool {
                 (capabilities & crate::security::CAP_ROOT) == crate::security::CAP_ROOT
             }
             // Irreversibly destroys a tenant's data: administrators only.
-            crate::types::Query::ShredTenant { .. } => {
+            crate::types::Query::ShredTenant { .. }
+            | crate::types::Query::RotateTenantKey { .. } => {
                 (capabilities & crate::security::CAP_ROOT) == crate::security::CAP_ROOT
             }
             crate::types::Query::Pipeline(stages) => {

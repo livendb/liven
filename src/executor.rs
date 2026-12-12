@@ -1024,6 +1024,15 @@ pub fn execute_explain(engine: &StorageEngine, query: &Query) -> Vec<Record> {
             ));
         }
 
+        Query::RotateTenantKey { .. } => {
+            steps.push(make_step(
+                0,
+                "rotate_tenant_key",
+                "O(1)",
+                "Creates and activates a new data key for the tenant; old keys stay readable.",
+            ));
+        }
+
         Query::Explain { .. } => {
             steps.push(make_step(
                 0,
@@ -1943,6 +1952,24 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                 flags: 0,
                 namespace: Vec::new(),
                 stream_name: "shred_tenant".to_string(),
+                key: crate::storage::key::StreamKey::from_str_truncated(tenant),
+                value: DataValue::String(value.to_string()),
+            }])
+        }
+        Query::RotateTenantKey { tenant } => {
+            let index = run_blocking(|| engine.rotate_tenant_key(tenant))?;
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
+            let value = serde_json::json!({ "tenant": tenant, "key_index": index });
+            Ok(vec![Record {
+                sequence_id: 0,
+                timestamp,
+                type_tag: 5,
+                flags: 0,
+                namespace: Vec::new(),
+                stream_name: "rotate_tenant_key".to_string(),
                 key: crate::storage::key::StreamKey::from_str_truncated(tenant),
                 value: DataValue::String(value.to_string()),
             }])

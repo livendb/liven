@@ -107,6 +107,8 @@ pub enum CryptoError {
     UnknownKey(u32),
     #[error("key {0} has been shredded")]
     KeyShredded(u32),
+    #[error("tenant '{0}' has no active key to rotate")]
+    UnknownTenant(String),
     #[error("key file is corrupt: {0}")]
     CorruptKeyFile(String),
     #[error("key unwrap failed (wrong master key or tampered key file)")]
@@ -1073,6 +1075,8 @@ impl KeyRegistry {
         let keys_dir = data_dir.join("keys");
         fs::create_dir_all(&keys_dir)?;
         sync_dir(data_dir)?;
+        // Finish (or discard) an interrupted master-key rotation first.
+        recover_rotation(&keys_dir)?;
         let manifest_path = keys_dir.join("manifest.log");
 
         let events = read_manifest(&manifest_path, provider.as_ref(), key_source)?;
@@ -1329,6 +1333,21 @@ impl KeyRegistry {
             .any(|e| e.tenant == tenant && e.status == KeyStatus::Active);
         self.mark_purge_pending_locked(&mut state, tenant, !targets.is_empty() && !still_active)?;
         Ok((targets, still_active))
+    }
+
+    /// Create a new data key for `tenant` and make it the active one for new
+    /// writes. Older keys stay readable (and are shredded with the tenant).
+    /// Fails if the tenant has no key yet. Returns the new key index.
+    pub fn rotate_tenant(&self, tenant: &str) -> Result<u32> {
+        let mut state = self.state.lock().unwrap();
+        if !state
+            .entries
+            .iter()
+            .any(|e| e.tenant == tenant && e.status == KeyStatus::Active)
+        {
+            return Err(CryptoError::UnknownTenant(tenant.to_string()));
+        }
+        self.create_locked(&mut state, tenant)
     }
 
     /// Every `(tenant, index)` whose key is destroyed or being destroyed.
@@ -1723,6 +1742,16 @@ impl Cipher for OpenedCrypto {
         self.registry.shredded_keys()
     }
 
+    fn rotate_tenant_key(&self, tenant: &str) -> crate::error::Result<u32> {
+        let index = self
+            .registry
+            .rotate_tenant(tenant)
+            .map_err(|e| LivenError::Encryption(e.to_string()))?;
+        // The cached tenant -> key mapping must move to the new key.
+        self.forget_tenant(tenant);
+        Ok(index)
+    }
+
     fn pending_purges(&self) -> Vec<String> {
         self.registry.pending_purges()
     }
@@ -1866,6 +1895,157 @@ fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         sync_dir(parent)?;
     }
+    Ok(())
+}
+
+// ───────────────────────── master-key rotation ─────────────────────────
+
+/// Staging directory (inside `keys/`) for a master-key rotation.
+const ROTATE_DIR: &str = "rotate";
+/// Written last in [`ROTATE_DIR`]: once it exists the rotation is committed and
+/// is rolled forward on the next open.
+const ROTATE_COMMIT: &str = "COMMIT";
+
+/// Summary of [`rotate_master_key`].
+#[derive(Debug, Clone)]
+pub struct MasterRotationReport {
+    /// Data keys re-wrapped under the new master key.
+    pub rewrapped: usize,
+    pub old_fingerprint: String,
+    pub new_fingerprint: String,
+}
+
+/// Re-wrap every active data key under `new_master` and re-authenticate the
+/// key manifest with it. The data itself is not rewritten (it is encrypted
+/// with the data keys, which do not change). Run it with the database closed.
+///
+/// Crash-safe: the new key files and manifest are written and fsynced in
+/// `keys/rotate/`, then `keys/rotate/COMMIT` is written; only then are they
+/// renamed into place. A crash before `COMMIT` leaves the old state (the staging
+/// directory is discarded on the next open); a crash after it is rolled forward
+/// on the next open, which then needs the **new** master key.
+///
+/// Backups taken before the rotation still need the old master key.
+pub fn rotate_master_key(
+    data_dir: &Path,
+    old_master: &MasterKey,
+    new_master: &MasterKey,
+) -> Result<MasterRotationReport> {
+    let old = LocalKeyProvider::from_master(old_master);
+    let new = LocalKeyProvider::from_master(new_master);
+    let keys_dir = data_dir.join("keys");
+    if old.provider_id() == new.provider_id() {
+        return Err(CryptoError::InvalidMasterKey(
+            "the new master key is the same as the current one".to_string(),
+        ));
+    }
+    if keys_dir.is_dir() {
+        recover_rotation(&keys_dir)?;
+    }
+    if !keys_dir.join("manifest.log").exists() {
+        // No data key exists yet: nothing is wrapped by the old key.
+        return Ok(MasterRotationReport {
+            rewrapped: 0,
+            old_fingerprint: old.provider_id().to_string(),
+            new_fingerprint: new.provider_id().to_string(),
+        });
+    }
+
+    // Opening with the old key verifies every manifest line and the key ids.
+    let old_provider: Arc<dyn KeyProvider> = Arc::new(old);
+    let registry = KeyRegistry::open(data_dir, old_provider.clone(), "current master key")?;
+    let events = read_manifest(
+        &keys_dir.join("manifest.log"),
+        old_provider.as_ref(),
+        "current master key",
+    )?;
+    let entries = registry.entries();
+    drop(registry);
+
+    let staging = keys_dir.join(ROTATE_DIR);
+    fs::create_dir(&staging)?;
+    let mut rewrapped = 0usize;
+    for entry in entries.iter().filter(|e| e.status == KeyStatus::Active) {
+        let raw = fs::read(keys_dir.join(format!("{}.key", entry.index)))?;
+        let (_suite, _id, blob) = decode_key_file(&raw)?;
+        let aad = KeyRegistry::aad(entry.index, &entry.tenant);
+        let dek = old_provider.unwrap(&blob, &aad)?;
+        let wrapped = new.wrap(&dek, &aad)?;
+        let mut out = Vec::with_capacity(12 + new.provider_id().len() + wrapped.len());
+        out.extend_from_slice(KEY_FILE_MAGIC);
+        out.push(KEY_FORMAT_VERSION);
+        out.extend_from_slice(&new.wrap_suite().to_be_bytes());
+        out.extend_from_slice(&(new.provider_id().len() as u16).to_be_bytes());
+        out.extend_from_slice(new.provider_id().as_bytes());
+        out.extend_from_slice(&(wrapped.len() as u32).to_be_bytes());
+        out.extend_from_slice(&wrapped);
+        write_atomic_private(&staging.join(format!("{}.key", entry.index)), &out)?;
+        rewrapped += 1;
+    }
+
+    // Same events, the key id updated to the new master, MACed with it.
+    let mut manifest = Vec::new();
+    for mut event in events {
+        if let ManifestEvent::Create { provider_id, .. } = &mut event {
+            *provider_id = new.provider_id().to_string();
+        }
+        let json =
+            serde_json::to_vec(&event).map_err(|e| CryptoError::CorruptManifest(e.to_string()))?;
+        manifest.extend_from_slice(hex(&new.manifest_mac(&json)).as_bytes());
+        manifest.push(b' ');
+        manifest.extend_from_slice(&json);
+        manifest.push(b'\n');
+    }
+    write_atomic_private(&staging.join("manifest.log"), &manifest)?;
+    sync_dir(&staging)?;
+
+    // Commit point.
+    write_atomic_private(&staging.join(ROTATE_COMMIT), b"liven master-key rotation\n")?;
+    sync_dir(&staging)?;
+    roll_forward_rotation(&keys_dir)?;
+
+    Ok(MasterRotationReport {
+        rewrapped,
+        old_fingerprint: old_provider.provider_id().to_string(),
+        new_fingerprint: new.provider_id().to_string(),
+    })
+}
+
+/// Complete a committed rotation, or discard an uncommitted one.
+fn recover_rotation(keys_dir: &Path) -> Result<()> {
+    let staging = keys_dir.join(ROTATE_DIR);
+    if !staging.is_dir() {
+        return Ok(());
+    }
+    if staging.join(ROTATE_COMMIT).exists() {
+        tracing::warn!(
+            "completing an interrupted master-key rotation; the new master key is required"
+        );
+        roll_forward_rotation(keys_dir)
+    } else {
+        tracing::warn!("discarding an uncommitted master-key rotation");
+        fs::remove_dir_all(&staging)?;
+        sync_dir(keys_dir)?;
+        Ok(())
+    }
+}
+
+/// Rename every staged file over its live counterpart (each rename is
+/// atomic), then remove the staging directory. Idempotent.
+fn roll_forward_rotation(keys_dir: &Path) -> Result<()> {
+    let staging = keys_dir.join(ROTATE_DIR);
+    for entry in fs::read_dir(&staging)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == ROTATE_COMMIT || name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        fs::rename(entry.path(), keys_dir.join(&name))?;
+    }
+    sync_dir(keys_dir)?;
+    fs::remove_file(staging.join(ROTATE_COMMIT))?;
+    fs::remove_dir_all(&staging)?;
+    sync_dir(keys_dir)?;
     Ok(())
 }
 

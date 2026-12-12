@@ -992,6 +992,18 @@ pub fn parse_query(input: &str) -> Result<Query, String> {
         return Ok(Query::ShredTenant { tenant });
     }
 
+    // rotate_tenant_key("acme") — new data key for new writes (admin only).
+    if trimmed.starts_with("rotate_tenant_key")
+        && let Ok((remaining, tenant)) = delimited(
+            tuple((tag("rotate_tenant_key"), ws(char('(')))),
+            ws(parse_string_or_ident),
+            char(')'),
+        )(trimmed)
+        && remaining.trim().is_empty()
+    {
+        return Ok(Query::RotateTenantKey { tenant });
+    }
+
     if trimmed == "streams"
         || trimmed == "streams()"
         || (trimmed.starts_with("streams(")
