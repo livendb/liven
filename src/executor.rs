@@ -87,7 +87,7 @@ impl SequenceMatcher {
             None
         } else if self.current_step > 0 {
             // Check window expiry
-            if record.timestamp - self.window_start_ms > self.within_ms as i64 {
+            if record.timestamp.saturating_sub(self.window_start_ms) > ms_to_i64(self.within_ms) {
                 self.reset();
                 // Re-process this record from step 1
                 if evaluate_filter_expr(record, &self.steps[0]) {
@@ -528,6 +528,12 @@ fn attach_score(mut record: Record, score: f64) -> Record {
     obj.insert("_score".to_string(), score_json);
     record.value = DataValue::String(serde_json::Value::Object(obj).to_string());
     record
+}
+
+/// A millisecond count from a query, clamped into `i64` range so timestamp
+/// arithmetic cannot wrap or overflow.
+fn ms_to_i64(ms: u64) -> i64 {
+    ms.min(i64::MAX as u64) as i64
 }
 
 pub fn cosine_similarity(a: &[i8], b: &[i8]) -> Option<f64> {
@@ -1234,7 +1240,7 @@ ordered by ascending sequence_id. Full segment scan: cost is proportional to the
             format!(
                 "Offset page {}. Skips {} records. Full scan still required to reach offset.",
                 page_number,
-                (page_number.saturating_sub(1)) * page_size
+                (page_number.saturating_sub(1)).saturating_mul(*page_size)
             ),
         ),
         PipelineStage::PageCursor { cursor, page_size } => (
@@ -2085,8 +2091,10 @@ pub fn try_apply_pipeline_stages_to_vec(
                             record: r,
                         }))
                     });
+                // `top_k` comes from the query: never size the heap from it
+                // directly (a huge k would abort on allocation).
                 let mut heap: BinaryHeap<Reverse<ScoredCandidate>> =
-                    BinaryHeap::with_capacity(top_k + 1);
+                    BinaryHeap::with_capacity(candidates.len().min(*top_k).saturating_add(1));
                 for candidate in candidates.into_iter().collect::<Result<Vec<_>, _>>()? {
                     let Some(candidate) = candidate else {
                         continue;
@@ -2152,9 +2160,9 @@ pub fn try_apply_pipeline_stages_to_vec(
                 page_size,
             } => {
                 if *page_number > 0 && *page_size > 0 {
-                    let start = (*page_number - 1) * *page_size;
+                    let start = (*page_number - 1).saturating_mul(*page_size);
                     if start < records.len() {
-                        let end = (start + *page_size).min(records.len());
+                        let end = start.saturating_add(*page_size).min(records.len());
                         *records = records[start..end].to_vec();
                     } else {
                         records.clear();
@@ -2323,8 +2331,16 @@ pub fn try_apply_pipeline_stages_to_vec(
 
                 // Group by window start boundary
                 let mut windows: BTreeMap<i64, Vec<Record>> = BTreeMap::new();
+                // A zero-length window would divide by zero. The parser rejects
+                // it, but the typed builder can still construct one.
+                if *duration_ms == 0 {
+                    return Err(LivenError::Query(
+                        "window: duration must be at least 1 ms".to_string(),
+                    ));
+                }
+                let width = ms_to_i64(*duration_ms);
                 for r in records.iter() {
-                    let win_start = (r.timestamp / (*duration_ms as i64)) * (*duration_ms as i64);
+                    let win_start = r.timestamp.div_euclid(width).saturating_mul(width);
                     windows.entry(win_start).or_default().push(r.clone());
                 }
 
@@ -2453,8 +2469,8 @@ pub fn try_apply_pipeline_stages_to_vec(
                             DataValue::UInt(u) => u.to_string(),
                             _ => format!("{:?}", key_val),
                         };
-                        let window_min = record.timestamp - *within_ms as i64;
-                        let window_max = record.timestamp + *within_ms as i64;
+                        let window_min = record.timestamp.saturating_sub(ms_to_i64(*within_ms));
+                        let window_max = record.timestamp.saturating_add(ms_to_i64(*within_ms));
 
                         let mut matched_count = 0u64;
                         let mut merged_value = datavalue_to_json(&record.value);
