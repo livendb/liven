@@ -699,6 +699,12 @@ impl Liven {
         self.engine.shred_tenant(tenant)
     }
 
+    /// Set (or with `None`, clear) the maximum age of records in `stream_name`
+    /// for this process. The setting lives in memory: it is not written to the
+    /// data directory, so set retention in [`LivenConfig::retention_streams`]
+    /// (or `liven.toml`) for it to apply after a restart. It applies to every
+    /// stream with this name, in every namespace. Expiry drops whole segments
+    /// once every record in them is older than the limit.
     pub fn set_stream_retention(&self, stream_name: &str, max_age_ms: Option<u64>) {
         self.engine.set_stream_retention(stream_name, max_age_ms);
     }
