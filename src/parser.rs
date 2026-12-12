@@ -980,6 +980,18 @@ pub fn parse_query(input: &str) -> Result<Query, String> {
         return Ok(Query::Backup { name });
     }
 
+    // shred_tenant("acme") — crypto-shred a tenant (admin only).
+    if trimmed.starts_with("shred_tenant")
+        && let Ok((remaining, tenant)) = delimited(
+            tuple((tag("shred_tenant"), ws(char('(')))),
+            ws(parse_string_or_ident),
+            char(')'),
+        )(trimmed)
+        && remaining.trim().is_empty()
+    {
+        return Ok(Query::ShredTenant { tenant });
+    }
+
     if trimmed == "streams"
         || trimmed == "streams()"
         || (trimmed.starts_with("streams(")

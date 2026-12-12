@@ -223,6 +223,11 @@ pub enum Query {
     Backup {
         name: String,
     },
+    /// Crypto-shred a tenant (admin only): destroy its encryption keys, purge
+    /// its frames and record the shred in the backup shred ledger.
+    ShredTenant {
+        tenant: String,
+    },
     /// Real-time subscription query: executes the pipeline historically
     /// then streams matching live records. Used via .listen() suffix.
     Listen {
@@ -253,6 +258,7 @@ impl Query {
             Query::ListStreams => "list_streams",
             Query::Status => "status",
             Query::Backup { .. } => "backup",
+            Query::ShredTenant { .. } => "shred_tenant",
             Query::Listen { .. } => "listen",
             Query::Explain { .. } => "explain",
         }
@@ -351,6 +357,12 @@ impl Query {
             Query::Status => "status()".to_string(),
             Query::Backup { name } => {
                 format!("backup({})", serde_json::Value::String(name.clone()))
+            }
+            Query::ShredTenant { tenant } => {
+                format!(
+                    "shred_tenant({})",
+                    serde_json::Value::String(tenant.clone())
+                )
             }
             Query::Listen { pipeline } => {
                 let base = Query::Pipeline(pipeline.clone()).to_dsl_string();

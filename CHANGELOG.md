@@ -22,6 +22,28 @@ The path must be outside `storage.data_directory`. Existing directories are
 bootstrapped in the background on first open; set `integrity.enabled = false` to
 defer the migration.
 
+### Fixes from the December review
+
+- **No panics from hostile queries.** Release builds abort on panic, so one
+  query could stop the server or the host app. `window(0, …)` (divide by
+  zero), `limit`/`window` numbers that overflow, `explain(")`, non-ASCII text
+  before `.update/.delete/.insert`, a huge `vector_search` k and overflowing
+  `page`/`correlate`/`sequence` arithmetic are now errors or saturate.
+  `tests/query_panic_tests.rs` pins them and mutation-fuzzes the parser.
+- **Release binaries and the Docker image are full server builds again.** Since
+  the default feature set became the embedded library, `cargo build --release`
+  produced a binary that could not run `liven start`. Releases, Dockerfiles and
+  docs now use `--features full`, and CI fails a release build without server
+  or crypto. `full` now includes `crypto` and `pqc`.
+- **Shredded tenants stay shredded across restore (increment 5b).** A shred
+  ledger (`shred-ledger.log`) in the backup root and in every backup target
+  lists destroyed keys; restore destroys them in the restored registry and
+  purges tenants left without a key. See docs/backup.md.
+- **Shredding is reachable.** `Liven::shred_tenant`, the admin-only query
+  `shred_tenant("<tenant>")` (REST, WebSocket, native) and
+  `liven shred-tenant <tenant> --yes`. `LivenConfig::backup_root` lets embedded
+  users record shreds where their backups live.
+
 ### Phase 2 — verified restore and backup hardening (increment 5a)
 
 - **Verified restore**: `liven restore --from <manifest> --to <new-dir>` /

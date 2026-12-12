@@ -1015,6 +1015,15 @@ pub fn execute_explain(engine: &StorageEngine, query: &Query) -> Vec<Record> {
             ));
         }
 
+        Query::ShredTenant { .. } => {
+            steps.push(make_step(
+                0,
+                "shred_tenant",
+                "O(n)",
+                "Destroys the tenant's keys, then rolls over and compacts to purge its frames.",
+            ));
+        }
+
         Query::Explain { .. } => {
             steps.push(make_step(
                 0,
@@ -1917,6 +1926,24 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                 namespace: Vec::new(),
                 stream_name: "backup".to_string(),
                 key: crate::storage::key::StreamKey::from_str_truncated(name),
+                value: DataValue::String(value.to_string()),
+            }])
+        }
+        Query::ShredTenant { tenant } => {
+            run_blocking(|| engine.shred_tenant(tenant))?;
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
+            let value = serde_json::json!({ "tenant": tenant, "shredded": true });
+            Ok(vec![Record {
+                sequence_id: 0,
+                timestamp,
+                type_tag: 5,
+                flags: 0,
+                namespace: Vec::new(),
+                stream_name: "shred_tenant".to_string(),
+                key: crate::storage::key::StreamKey::from_str_truncated(tenant),
                 value: DataValue::String(value.to_string()),
             }])
         }

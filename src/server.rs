@@ -1085,6 +1085,10 @@ pub fn check_query_capabilities(query_str: &str, capabilities: u8) -> bool {
             crate::types::Query::Backup { .. } => {
                 (capabilities & crate::security::CAP_ROOT) == crate::security::CAP_ROOT
             }
+            // Irreversibly destroys a tenant's data: administrators only.
+            crate::types::Query::ShredTenant { .. } => {
+                (capabilities & crate::security::CAP_ROOT) == crate::security::CAP_ROOT
+            }
             crate::types::Query::Pipeline(stages) => {
                 let mut requires_delete = false;
                 for stage in &stages {

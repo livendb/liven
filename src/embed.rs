@@ -75,6 +75,10 @@ pub struct LivenConfig {
     /// Integrity manifest, content-hash verification and anchor settings.
     /// Default: enabled at corruption-detection level.
     pub integrity: crate::integrity::IntegrityOptions,
+    /// Directory for named backups and the backup shred ledger. Set it so a
+    /// shred is recorded where your backups live and restoring an older
+    /// backup keeps the tenant shredded. Default: `None`.
+    pub backup_root: Option<std::path::PathBuf>,
 }
 
 impl Default for LivenConfig {
@@ -113,6 +117,7 @@ impl Default for LivenConfig {
             encryption_allow_key_in_data_dir: false,
             encrypt_metadata: false,
             integrity: crate::integrity::IntegrityOptions::default(),
+            backup_root: None,
         }
     }
 }
@@ -162,8 +167,7 @@ impl Liven {
         for issue in crate::security::inspect_permissions(&data_dir, &[]) {
             tracing::warn!("{}", issue.message);
         }
-        #[cfg_attr(not(feature = "crypto"), allow(unused_mut))]
-        let mut options = StorageOptions::new(&data_dir)
+        let options = StorageOptions::new(&data_dir)
             .segment_size(segment_size)
             .recovery_mode(crate::storage::RecoveryMode::Default)
             .max_streams_per_namespace(streams_per_namespace)
@@ -179,6 +183,11 @@ impl Liven {
             .format_version(config.format_version)
             .scan_threads(config.scan_threads)
             .integrity(config.integrity.clone());
+        #[cfg_attr(not(feature = "crypto"), allow(unused_mut))]
+        let mut options = match &config.backup_root {
+            Some(root) => options.backup_root(root.clone()),
+            None => options,
+        };
 
         if config.encryption_mode.encrypts_writes() {
             #[cfg(feature = "crypto")]
@@ -681,6 +690,15 @@ impl Liven {
     }
 
     /// Sets or clears a per-stream retention max-age (milliseconds).
+    /// Crypto-shred `tenant` (the first namespace component): destroy its
+    /// encryption keys so its data can never be read again, purge its frames
+    /// from every segment, and record the shred in the backup shred ledger
+    /// (when a backup root is configured) so restoring an older backup keeps
+    /// it shredded. Irreversible. Needs encryption to be enabled.
+    pub fn shred_tenant(&self, tenant: &str) -> crate::error::Result<()> {
+        self.engine.shred_tenant(tenant)
+    }
+
     pub fn set_stream_retention(&self, stream_name: &str, max_age_ms: Option<u64>) {
         self.engine.set_stream_retention(stream_name, max_age_ms);
     }

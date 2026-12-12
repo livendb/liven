@@ -293,3 +293,69 @@ fn ledger_ignores_a_torn_final_line_but_rejects_a_corrupt_one() {
     .unwrap();
     assert!(read_shred_ledger(&path).is_err());
 }
+
+/// The embedded API and the `shred_tenant("...")` query both shred, and the
+/// shred reaches the backup root ledger.
+#[test]
+fn embedded_api_and_query_shred_a_tenant() {
+    let e = env();
+    let cfg = liven::embed::LivenConfig {
+        encryption_mode: EncryptionMode::On,
+        encryption_master_key_path: Some(e.key.clone()),
+        backup_root: Some(e.backups.clone()),
+        ..Default::default()
+    };
+    let db = liven::Liven::open_with_config(&e.data, cfg).unwrap();
+    let acme = db.namespace(&["acme"]);
+    let globex = db.namespace(&["globex"]);
+    acme.insert("notes", "a", serde_json::json!({"v": 1}))
+        .unwrap();
+    globex
+        .insert("notes", "g", serde_json::json!({"v": 2}))
+        .unwrap();
+
+    db.shred_tenant("acme").unwrap();
+    assert!(acme.get("notes", "a").unwrap().is_empty());
+
+    let records = db.query(r#"shred_tenant("globex")"#).unwrap();
+    assert_eq!(records.len(), 1);
+    assert!(globex.get("notes", "g").unwrap().is_empty());
+
+    let ledger = read_shred_ledger(&e.backups.join(SHRED_LEDGER)).unwrap();
+    let tenants: std::collections::BTreeSet<&str> =
+        ledger.iter().map(|entry| entry.tenant.as_str()).collect();
+    assert_eq!(tenants, ["acme", "globex"].into_iter().collect());
+}
+
+#[test]
+fn shred_query_round_trips_and_explains() {
+    use liven::parser::parse_query;
+    use liven::types::Query;
+    let q = parse_query(r#"shred_tenant("acme")"#).unwrap();
+    assert!(matches!(&q, Query::ShredTenant { tenant } if tenant == "acme"));
+    assert_eq!(
+        parse_query(&q.to_dsl_string()).unwrap().to_dsl_string(),
+        q.to_dsl_string()
+    );
+    // Trailing input is not silently accepted as a shred.
+    assert!(!matches!(
+        parse_query(r#"shred_tenant("acme") | limit(1)"#),
+        Ok(Query::ShredTenant { .. })
+    ));
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn shred_query_requires_admin() {
+    use liven::security::{CAP_DELETE, CAP_INSERT, CAP_READ, CAP_ROOT};
+    use liven::server::check_query_capabilities;
+    let q = r#"shred_tenant("acme")"#;
+    assert!(check_query_capabilities(q, CAP_ROOT));
+    for caps in [
+        CAP_READ,
+        CAP_READ | CAP_INSERT,
+        CAP_READ | CAP_INSERT | CAP_DELETE,
+    ] {
+        assert!(!check_query_capabilities(q, caps), "caps {caps:#x}");
+    }
+}

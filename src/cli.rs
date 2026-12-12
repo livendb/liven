@@ -246,6 +246,12 @@ fn print_usage() {
     println!(
         "                         [--trusted-key <file.pub>]... [--shred-ledger <file>]... [--verify-only] [--allow-untrusted] [--config <path>]"
     );
+    println!(
+        "  liven shred-tenant      Irreversibly erase a tenant (destroys its keys, purges its data). <tenant> --yes"
+    );
+    println!(
+        "                         [--auth-key <key>] (online via the running server; admin key required)"
+    );
     println!();
     println!("Options:");
     println!("  --no-ui                Disable starting the Web UI");
@@ -803,6 +809,69 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     exit(2);
                 }
             }
+        }
+        "shred-tenant" => {
+            let config = load_config(&args)?;
+            let mut tenant: Option<String> = None;
+            let mut auth_key: Option<String> = None;
+            let mut confirmed = false;
+            let mut i = 2;
+            while i < args.len() {
+                let arg = args[i].as_str();
+                let next = args.get(i + 1).cloned();
+                match arg {
+                    "--auth-key" | "-k" if next.is_some() => {
+                        auth_key = next;
+                        i += 2;
+                    }
+                    "--config" if next.is_some() => i += 2,
+                    "--yes" => {
+                        confirmed = true;
+                        i += 1;
+                    }
+                    _ if !arg.starts_with('-') && tenant.is_none() => {
+                        tenant = Some(arg.to_string());
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            let usage =
+                "usage: liven shred-tenant <tenant> --yes [--auth-key <key>] [--config <path>]";
+            let Some(tenant) = tenant else {
+                eprintln!("{usage}");
+                exit(2);
+            };
+            if !confirmed {
+                eprintln!(
+                    "shred-tenant destroys every encryption key of tenant '{tenant}' and purges its data. This cannot be undone.\nRe-run with --yes to confirm.\n{usage}"
+                );
+                exit(2);
+            }
+            if is_server_running() {
+                let db_addr = format!("{}:{}", config.server.host, config.server.db_port);
+                let addr = match &auth_key {
+                    Some(key) => format!("{db_addr}?auth_key={key}"),
+                    None => db_addr,
+                };
+                let mut client =
+                    liven::client::LivenClient::connect_with_id(&addr, "liven-cli-shred")
+                        .await
+                        .map_err(|e| format!("connect to the running server: {e}"))?;
+                let query = liven::types::Query::ShredTenant {
+                    tenant: tenant.clone(),
+                }
+                .to_dsl_string();
+                client
+                    .query(&query)
+                    .await
+                    .map_err(|e| format!("shred failed: {e}"))?;
+            } else {
+                let engine = build_storage_options(&config, storage::RecoveryMode::Default, false)?
+                    .open()?;
+                engine.shred_tenant(&tenant)?;
+            }
+            println!("Tenant '{tenant}' shredded: its keys are destroyed and its data purged.");
         }
         "restore" => {
             let mut from: Option<PathBuf> = None;
