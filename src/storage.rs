@@ -8228,7 +8228,11 @@ impl StorageEngine {
     /// without a backup root or cipher).
     fn sync_root_shred_ledger(&self) -> crate::error::Result<()> {
         if let (Some(root), Some(cipher)) = (&self.backup_root, self.cipher.as_deref()) {
-            crate::backup::sync_shred_ledger(root, &cipher.shredded_keys())?;
+            crate::backup::sync_shred_ledger(
+                root,
+                &cipher.shredded_keys(),
+                self.integrity.as_deref(),
+            )?;
         }
         Ok(())
     }

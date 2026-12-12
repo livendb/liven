@@ -359,3 +359,70 @@ fn shred_query_requires_admin() {
         assert!(!check_query_capabilities(q, caps), "caps {caps:#x}");
     }
 }
+
+/// At tamper level the ledger is signed; a trusted restore applies signed
+/// entries and refuses a forged, unsigned one.
+#[cfg(feature = "integrity")]
+#[test]
+fn signed_ledger_entries_are_required_under_a_trust_policy() {
+    use liven::backup::{TrustPolicy, load_trusted_key};
+    use liven::integrity::{IntegrityLevel, IntegrityOptions, init_signing_key};
+
+    let e = env();
+    let keys = e.out.join("keys");
+    fs::create_dir_all(&keys).unwrap();
+    let (signing, public) = init_signing_key(&keys.join("integrity.key"), None).unwrap();
+    let tamper = |anchor: &Path| IntegrityOptions {
+        level: IntegrityLevel::TamperEvidence,
+        signing_key_path: Some(signing.clone()),
+        external_anchor_path: Some(anchor.to_path_buf()),
+        ..Default::default()
+    };
+    let engine = StorageOptions::new(&e.data)
+        .format_version(2)
+        .segment_size(4096)
+        .encryption_mode(EncryptionMode::On)
+        .cipher(cipher_for(&e.data, &e.key))
+        .backup_root(&e.backups)
+        .integrity(tamper(&e.out.join("live.anchor")))
+        .open()
+        .unwrap();
+    seed(&engine, "acme", "secret");
+    seed(&engine, "other", "keep");
+    let target = e.backups.join("nightly");
+    engine.backup_to(&target, BackupOptions::default()).unwrap();
+    engine.shred_tenant("acme").unwrap();
+    drop(engine);
+
+    let ledger = read_shred_ledger(&e.backups.join(SHRED_LEDGER)).unwrap();
+    assert!(
+        ledger.iter().all(|entry| entry.signature.is_some()),
+        "{ledger:?}"
+    );
+
+    let pinned = load_trusted_key(&public).unwrap();
+    let trusted = |anchor: &str| {
+        let mut options = restore_options(&e.key);
+        options.trust = TrustPolicy {
+            trusted_keys: vec![pinned],
+            require_trusted_signature: true,
+        };
+        options.integrity = Some(tamper(&e.out.join(anchor)));
+        options
+    };
+    let manifest = manifests(&target).pop().unwrap();
+    let report = restore_backup(&manifest, &e.out.join("db1"), &trusted("r1.anchor")).unwrap();
+    assert_eq!(report.shredded_tenants, vec!["acme".to_string()]);
+
+    // Someone with write access to the backup root adds an unsigned entry
+    // to erase "other".
+    let mut text = fs::read_to_string(e.backups.join(SHRED_LEDGER)).unwrap();
+    text.push_str("{\"tenant\":\"other\",\"index\":2,\"recorded_ms\":1}\n");
+    fs::write(e.backups.join(SHRED_LEDGER), text).unwrap();
+    let err = restore_backup(&manifest, &e.out.join("db2"), &trusted("r2.anchor")).unwrap_err();
+    assert!(
+        format!("{err}").contains("not signed by a pinned key"),
+        "{err}"
+    );
+    assert!(!e.out.join("db2").exists());
+}

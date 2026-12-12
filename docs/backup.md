@@ -175,11 +175,18 @@ registry; a tenant left with no active key is purged during the open, as a live
 shred would. The report lists the tenants it kept shredded. Only keys are
 matched, so a tenant re-created after its shred keeps its new data.
 
+At tamper-evidence level every ledger entry is signed with the integrity key
+(Ed25519 or hybrid). A restore that requires a trusted signature (`--trusted-key`)
+refuses any ledger entry that is unsigned or signed by a key it has not pinned,
+so nobody who can write to the backup target can force a tenant to be erased.
+
 Limits: without a configured `[backup] root`, a shred reaches older targets only
-when the next backup into that target runs. The ledger is not signed: anyone
-who can write to the backup target can add entries (forcing extra erasure) or
-remove them. An encrypted backup with an applicable ledger needs the key
-provider (`--config`); without it restore fails closed.
+when the next backup into that target runs. Deleting entries from the ledger
+cannot be detected from the ledger itself; keep the backup root on storage the
+database host can write and attackers cannot. Without a signing key the entries
+are unsigned and a restore without a trust policy applies them as they are. An
+encrypted backup with an applicable ledger needs the key provider (`--config`);
+without it restore fails closed.
 
 ## Crash behaviour
 

@@ -31,8 +31,10 @@
 //! active key, its frames are purged during the open, exactly as a live shred
 //! does. The engine appends to the ledger in the backup root on every shred and
 //! each backup syncs it into its target, so a backup taken *before* a shred
-//! cannot bring the tenant back. The ledger is not signed: whoever can write to
-//! the backup target can add entries (forcing extra erasure) or remove them.
+//! cannot bring the tenant back. At tamper-evidence level each entry is signed
+//! with the integrity key, and a restore that requires a trusted signature
+//! refuses any entry not signed by a pinned key. Removing entries cannot be
+//! detected from the ledger alone.
 //!
 //! Not restored: the index snapshot (a cache; the restored database rebuilds
 //! it) and repair/torn sidecars.
@@ -443,6 +445,26 @@ fn collect_shred_ledgers(
         }
         let entries: Vec<ShredLedgerEntry> = read_shred_ledger(&path)?;
         for entry in entries {
+            // Under a trust policy every applied entry must be signed by a
+            // pinned key: an unsigned or foreign entry could force erasure of a
+            // tenant that was never shredded.
+            if options.trust.require_trusted_signature {
+                let signer = entry.verified_signer().map_err(|e| {
+                    LivenError::Integrity(format!(
+                        "shred ledger {} entry for tenant '{}': {e}",
+                        path.display(),
+                        entry.tenant
+                    ))
+                })?;
+                if !signer.is_some_and(|k| options.trust.trusted_keys.contains(&k)) {
+                    return Err(LivenError::Integrity(format!(
+                        "shred ledger {} has an entry for tenant '{}' that is not signed by a \
+                         pinned key; refusing to apply it",
+                        path.display(),
+                        entry.tenant
+                    )));
+                }
+            }
             let indices = by_tenant.entry(entry.tenant).or_default();
             if !indices.contains(&entry.index) {
                 indices.push(entry.index);

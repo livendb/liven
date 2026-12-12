@@ -309,7 +309,11 @@ pub(crate) fn backup_engine(
     // Record every destroyed key in the target's shred ledger first, so this
     // target can never restore a key that was shredded before (or during) it.
     if let Some(cipher) = engine.cipher_ref() {
-        sync_shred_ledger(target, &cipher.shredded_keys())?;
+        sync_shred_ledger(
+            target,
+            &cipher.shredded_keys(),
+            engine.integrity_ref().map(|i| i.as_ref()),
+        )?;
     }
     let started = std::time::Instant::now();
     let (_read, cut) = engine.backup_barrier()?;
@@ -981,12 +985,51 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> crate::error::Result<()> {
 /// before a shred cannot bring that key (and the tenant's data) back.
 pub const SHRED_LEDGER: &str = "shred-ledger.log";
 
-/// One destroyed key in the shred ledger (one JSON object per line).
+/// One destroyed key in the shred ledger (one JSON object per line). Entries
+/// are signed with the integrity signing key when the database has one
+/// (tamper-evidence level); restore checks them against its [`TrustPolicy`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShredLedgerEntry {
     pub tenant: String,
     pub index: u32,
     pub recorded_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite: Option<u8>,
+    /// Hex public key of the signer (Ed25519 or hybrid).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    /// Base64 signature over [`ShredLedgerEntry::signed_bytes`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+}
+
+impl ShredLedgerEntry {
+    /// The bytes a ledger signature covers.
+    pub fn signed_bytes(&self) -> Vec<u8> {
+        format!(
+            "liven/shred-ledger/v1\n{}\n{}\n{}",
+            self.tenant, self.index, self.recorded_ms
+        )
+        .into_bytes()
+    }
+
+    /// Id of the key that validly signed this entry (see
+    /// [`crate::integrity::public_key_id`]), or `None` if it is unsigned.
+    pub fn verified_signer(&self) -> crate::error::Result<Option<[u8; 32]>> {
+        let (Some(suite), Some(public), Some(signature)) = (
+            self.suite,
+            self.public_key.as_deref(),
+            self.signature.as_deref(),
+        ) else {
+            return Ok(None);
+        };
+        let public = crate::security::hex_decode(public).map_err(|_| {
+            LivenError::Integrity("shred ledger entry has a malformed public key".to_string())
+        })?;
+        let signature = base64_decode(signature)?;
+        crate::integrity::verify_with_public_key(suite, &public, &self.signed_bytes(), &signature)?;
+        Ok(Some(crate::integrity::public_key_id(&public)))
+    }
 }
 
 /// Read a shred ledger. A missing file is an empty ledger. A torn final line
@@ -1027,7 +1070,11 @@ pub fn read_shred_ledger(path: &Path) -> crate::error::Result<Vec<ShredLedgerEnt
 
 /// Append to `<dir>/shred-ledger.log` every `(tenant, index)` it does not list
 /// yet. Idempotent. Returns how many entries were added.
-pub(crate) fn sync_shred_ledger(dir: &Path, keys: &[(String, u32)]) -> crate::error::Result<usize> {
+pub(crate) fn sync_shred_ledger(
+    dir: &Path,
+    keys: &[(String, u32)],
+    signer: Option<&crate::integrity::Integrity>,
+) -> crate::error::Result<usize> {
     if keys.is_empty() {
         return Ok(0);
     }
@@ -1043,11 +1090,22 @@ pub(crate) fn sync_shred_ledger(dir: &Path, keys: &[(String, u32)]) -> crate::er
         if known.contains(&(tenant.clone(), *index)) {
             continue;
         }
-        let entry = ShredLedgerEntry {
+        let mut entry = ShredLedgerEntry {
             tenant: tenant.clone(),
             index: *index,
             recorded_ms,
+            suite: None,
+            public_key: None,
+            signature: None,
         };
+        if let Some(integrity) = signer
+            && let Some(signed) = integrity.sign_message(&entry.signed_bytes())?
+            && let Some(public) = signed.public_key
+        {
+            entry.suite = Some(signed.suite);
+            entry.public_key = Some(hex(&public));
+            entry.signature = Some(base64_encode(&signed.signature));
+        }
         lines.push_str(
             &serde_json::to_string(&entry)
                 .map_err(|e| LivenError::Storage(format!("shred ledger encoding: {e}")))?,
