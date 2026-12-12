@@ -114,6 +114,19 @@ pub trait Cipher: sealed::Sealed + Send + Sync {
     /// drop the tenant's index entries and compact to purge its frames.
     fn shred_tenant(&self, tenant: &str) -> crate::error::Result<()>;
 
+    /// Destroy only the listed keys of `tenant` (restore applies the backup
+    /// shred ledger with this). Returns the indices destroyed now and whether
+    /// the tenant still has an active key.
+    fn shred_key_indices(
+        &self,
+        tenant: &str,
+        indices: &[u32],
+    ) -> crate::error::Result<(Vec<u32>, bool)>;
+
+    /// Every `(tenant, key index)` whose key is destroyed. Recorded in the
+    /// backup shred ledger so a restore cannot bring those keys back.
+    fn shredded_keys(&self) -> Vec<(String, u32)>;
+
     /// Tenants whose key was destroyed but whose on-disk purge has not been
     /// confirmed complete. Resumed on open.
     fn pending_purges(&self) -> Vec<String>;

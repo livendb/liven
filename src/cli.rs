@@ -244,7 +244,7 @@ fn print_usage() {
         "  liven restore           Verified restore into a new directory. Options: --from <manifest> --to <dir>"
     );
     println!(
-        "                         [--trusted-key <file.pub>]... [--verify-only] [--allow-untrusted] [--config <path>]"
+        "                         [--trusted-key <file.pub>]... [--shred-ledger <file>]... [--verify-only] [--allow-untrusted] [--config <path>]"
     );
     println!();
     println!("Options:");
@@ -810,6 +810,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             let mut verify_only = false;
             let mut allow_untrusted = false;
             let mut trusted_paths: Vec<PathBuf> = Vec::new();
+            let mut shred_ledgers: Vec<PathBuf> = Vec::new();
             let mut i = 2;
             while i < args.len() {
                 let arg = args[i].as_str();
@@ -827,6 +828,10 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                         trusted_paths.extend(next.map(PathBuf::from));
                         i += 2;
                     }
+                    "--shred-ledger" if next.is_some() => {
+                        shred_ledgers.extend(next.map(PathBuf::from));
+                        i += 2;
+                    }
                     "--verify-only" => {
                         verify_only = true;
                         i += 1;
@@ -838,7 +843,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     _ => i += 1,
                 }
             }
-            let usage = "usage: liven restore --from <backups/ID.manifest> --to <new-dir> [--trusted-key <file.pub>]... [--verify-only] [--allow-untrusted] [--config <path>]";
+            let usage = "usage: liven restore --from <backups/ID.manifest> --to <new-dir> [--trusted-key <file.pub>]... [--shred-ledger <file>]... [--verify-only] [--allow-untrusted] [--config <path>]";
             let (Some(from), Some(to)) = (from, to) else {
                 eprintln!("{usage}");
                 exit(2);
@@ -855,6 +860,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     "liven restore ({})",
                     env::var("USER").unwrap_or_else(|_| "unknown".into())
                 )),
+                shred_ledgers,
                 ..Default::default()
             };
             for path in &trusted_paths {
@@ -912,6 +918,19 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 ),
                 None => println!("  signed by:       (unsigned)"),
+            }
+            if report.shred_ledgers.is_empty() {
+                println!("  shred ledger:    none found");
+            } else {
+                for path in &report.shred_ledgers {
+                    println!("  shred ledger:    {}", path.display());
+                }
+            }
+            if !report.shredded_tenants.is_empty() {
+                println!(
+                    "  kept shredded:   {} (shredded after this backup was taken)",
+                    report.shredded_tenants.join(", ")
+                );
             }
         }
         #[cfg(feature = "server")]

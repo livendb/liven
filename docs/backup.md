@@ -145,7 +145,8 @@ into the backup target, the live database or an existing directory:
    atomically rename the staging directory into place.
 
 Options: `--trusted-key <file.pub>` (repeatable; pins signers and requires a
-trusted signature), `--verify-only` (run steps 1–4, install nothing),
+trusted signature), `--shred-ledger <file>` (repeatable; an extra shred ledger
+to apply), `--verify-only` (run steps 1–4, install nothing),
 `--config <path>` (key provider for encrypted backups, integrity settings and
 signing key for tamper-level backups). With `integrity.level = "tamper"` in the
 config, restore refuses to run without `--trusted-key` unless
@@ -154,6 +155,29 @@ config, restore refuses to run without `--trusted-key` unless
 Not restored: the index snapshot (a cache; the restored database rebuilds it)
 and repair/torn sidecars. The restored database is a new lineage: give it its
 own `integrity.external_anchor_path`.
+
+## Shredded tenants stay shredded
+
+A backup taken before `shred_tenant` still holds the tenant's key. To stop a
+restore from bringing it back, destroyed keys are recorded in a **shred
+ledger** (`shred-ledger.log`, one JSON line per `(tenant, key index)`):
+
+- the engine appends to `<backup root>/shred-ledger.log` after every shred, and
+  catches up on open (a crash can fall between the shred and the ledger write);
+- every backup first syncs all destroyed keys into `<target>/shred-ledger.log`.
+
+Restore reads the ledger in the target, in the target's parent directory (the
+backup root for named backups) and any `--shred-ledger <file>` given. Before the
+strict open it destroys every listed key that is still active in the restored
+registry; a tenant left with no active key is purged during the open, as a live
+shred would. The report lists the tenants it kept shredded. Only keys are
+matched, so a tenant re-created after its shred keeps its new data.
+
+Limits: without a configured `[backup] root`, a shred reaches older targets only
+when the next backup into that target runs. The ledger is not signed: anyone
+who can write to the backup target can add entries (forcing extra erasure) or
+remove them. An encrypted backup with an applicable ledger needs the key
+provider (`--config`); without it restore fails closed.
 
 ## Crash behaviour
 
@@ -167,6 +191,7 @@ directory is renamed into place.
 | `backup_after_manifest_sign` | complete manifest and files; verifies |
 | `backup_after_target_fsync` | complete manifest and files; verifies |
 | `restore_after_segments` | no destination; a staging directory may remain; retry works |
+| `restore_after_ledger_shred` | no destination; a staging directory may remain; retry works |
 | `restore_after_verify` | no destination; a staging directory may remain; retry works |
 | `restore_after_rename` | complete, verified destination |
 

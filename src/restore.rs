@@ -24,9 +24,18 @@
 //! verified one; at worst a hidden `.<dest>.restore-*` staging directory is
 //! left behind for the operator to delete.
 //!
+//! Shredded tenants stay shredded. Before the strict open, every key listed in
+//! a shred ledger (`shred-ledger.log` in the backup target, in its parent
+//! directory, and any extra ledger passed in [`RestoreOptions::shred_ledgers`])
+//! is destroyed in the restored key registry. If that leaves the tenant with no
+//! active key, its frames are purged during the open, exactly as a live shred
+//! does. The engine appends to the ledger in the backup root on every shred and
+//! each backup syncs it into its target, so a backup taken *before* a shred
+//! cannot bring the tenant back. The ledger is not signed: whoever can write to
+//! the backup target can add entries (forcing extra erasure) or remove them.
+//!
 //! Not restored: the index snapshot (a cache; the restored database rebuilds
-//! it) and repair/torn sidecars. Shred-journal semantics (refusing to
-//! resurrect a tenant shredded after the backup) arrive in increment 5b.
+//! it) and repair/torn sidecars.
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -35,8 +44,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::backup::{
-    BACKUP_MANIFEST_MAGIC, TrustPolicy, VerifiedBackup, object_path, safe_name, safe_relative,
-    verify_backup_with,
+    BACKUP_MANIFEST_MAGIC, SHRED_LEDGER, ShredLedgerEntry, TrustPolicy, VerifiedBackup,
+    object_path, read_shred_ledger, safe_name, safe_relative, verify_backup_with,
 };
 use crate::cipher::{Cipher, EncryptionMode};
 use crate::error::LivenError;
@@ -65,6 +74,9 @@ pub struct RestoreOptions {
     pub integrity: Option<IntegrityOptions>,
     /// Recorded in the `restore` integrity event.
     pub operator: Option<String>,
+    /// Extra shred ledgers to apply, besides the ones found next to the backup
+    /// (for example a copy kept with the live database).
+    pub shred_ledgers: Vec<PathBuf>,
 }
 
 impl std::fmt::Debug for RestoreOptions {
@@ -75,6 +87,7 @@ impl std::fmt::Debug for RestoreOptions {
             .field("cipher", &self.cipher.as_ref().map(|_| "<factory>"))
             .field("integrity", &self.integrity)
             .field("operator", &self.operator)
+            .field("shred_ledgers", &self.shred_ledgers)
             .finish()
     }
 }
@@ -93,6 +106,11 @@ pub struct RestoreReport {
     /// Whether that key matched a pinned key.
     pub signer_trusted: bool,
     pub verified_only: bool,
+    /// Ledger files that were found and applied.
+    pub shred_ledgers: Vec<PathBuf>,
+    /// Tenants with at least one key destroyed by this restore because a
+    /// ledger lists it (the backup predates their shred).
+    pub shredded_tenants: Vec<String>,
 }
 
 /// Restore the backup described by `manifest_path` into `destination`, which
@@ -129,8 +147,9 @@ pub fn restore_backup(
     //    filesystem, so the final rename is atomic).
     let staging = staging_path(destination)?;
     fs::create_dir(&staging).map_err(LivenError::Io)?;
-    let result = stage_and_verify(&verified, &staging, options);
-    let (segments, bytes) = match result {
+    let ledgers = collect_shred_ledgers(&verified.target, options)?;
+    let result = stage_and_verify(&verified, &staging, options, &ledgers);
+    let (segments, bytes, shredded_tenants) = match result {
         Ok(stats) => stats,
         Err(e) => {
             let _ = fs::remove_dir_all(&staging);
@@ -149,6 +168,8 @@ pub fn restore_backup(
         signer_key: verified.signer_key,
         signer_trusted: verified.trusted,
         verified_only: options.verify_only,
+        shred_ledgers: ledgers.files.clone(),
+        shredded_tenants,
     };
     if options.verify_only {
         fs::remove_dir_all(&staging).map_err(LivenError::Io)?;
@@ -247,7 +268,8 @@ fn stage_and_verify(
     verified: &VerifiedBackup,
     staging: &Path,
     options: &RestoreOptions,
-) -> crate::error::Result<(usize, u64)> {
+    ledgers: &ShredLedgers,
+) -> crate::error::Result<(usize, u64, Vec<String>)> {
     let body = &verified.manifest.body;
     let target = &verified.target;
     let mut bytes = 0u64;
@@ -305,11 +327,30 @@ fn stage_and_verify(
     }
     sync_data_dir(staging).map_err(LivenError::Io)?;
 
-    // 4. Strict recovery over exactly what was copied.
+    // 4. Strict recovery over exactly what was copied, after destroying every
+    //    key a shred ledger lists (so recovery already skips those frames, and
+    //    the open purges tenants left without a key).
     let cipher = match &options.cipher {
         Some(factory) => Some(factory(staging)?),
         None => None,
     };
+    let mut shredded_tenants = Vec::new();
+    if !ledgers.by_tenant.is_empty() && !body.keys.files.is_empty() {
+        let Some(cipher) = cipher.as_deref() else {
+            return Err(LivenError::Config(
+                "this backup holds encryption keys and a shred ledger lists destroyed keys; \
+                 restore needs the key provider to apply it"
+                    .to_string(),
+            ));
+        };
+        for (tenant, indices) in &ledgers.by_tenant {
+            let (shredded, _still_active) = cipher.shred_key_indices(tenant, indices)?;
+            if !shredded.is_empty() {
+                shredded_tenants.push(tenant.clone());
+            }
+        }
+        test_crash_point("restore_after_ledger_shred");
+    }
     let mut integrity = options.integrity.clone().unwrap_or_default();
     integrity.enabled = integrity.enabled && body.integrity.is_some();
     integrity.verify_on_open = VerifyOnOpen::Full;
@@ -366,7 +407,49 @@ fn stage_and_verify(
     }
     drop(engine);
     sync_data_dir(staging).map_err(LivenError::Io)?;
-    Ok((body.segments.len(), bytes))
+    Ok((body.segments.len(), bytes, shredded_tenants))
+}
+
+/// Destroyed keys from every shred ledger that applies to a backup target.
+struct ShredLedgers {
+    files: Vec<PathBuf>,
+    by_tenant: std::collections::BTreeMap<String, Vec<u32>>,
+}
+
+fn collect_shred_ledgers(
+    target: &Path,
+    options: &RestoreOptions,
+) -> crate::error::Result<ShredLedgers> {
+    let mut candidates = vec![target.join(SHRED_LEDGER)];
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        candidates.push(parent.join(SHRED_LEDGER));
+    }
+    for extra in &options.shred_ledgers {
+        if !extra.is_file() {
+            return Err(LivenError::Config(format!(
+                "shred ledger {} does not exist",
+                extra.display()
+            )));
+        }
+        candidates.push(extra.clone());
+    }
+    let mut files = Vec::new();
+    let mut by_tenant: std::collections::BTreeMap<String, Vec<u32>> = Default::default();
+    let mut seen = HashSet::new();
+    for path in candidates {
+        if !path.is_file() || !seen.insert(path.clone()) {
+            continue;
+        }
+        let entries: Vec<ShredLedgerEntry> = read_shred_ledger(&path)?;
+        for entry in entries {
+            let indices = by_tenant.entry(entry.tenant).or_default();
+            if !indices.contains(&entry.index) {
+                indices.push(entry.index);
+            }
+        }
+        files.push(path);
+    }
+    Ok(ShredLedgers { files, by_tenant })
 }
 
 /// Stream `src` to a new file `dst`, hashing the bytes actually written, and

@@ -17,6 +17,7 @@
 //!                                        integrity.log prefix, anchors,
 //!                                        snapshot, shred.log
 //!   backups/<backup_id>.manifest         signed; maps names to objects
+//!   shred-ledger.log                     destroyed tenant keys (see restore)
 //! ```
 //!
 //! Every file is content-addressed, so a later backup into the same target
@@ -292,6 +293,11 @@ pub(crate) fn backup_engine(
     // The barrier returns the backup read lock, held for the whole copy.
     // Compaction/retention take the write side only to unlink, after their
     // maintenance lock (lock order maintenance → backup; see `backup_lock`).
+    // Record every destroyed key in the target's shred ledger first, so this
+    // target can never restore a key that was shredded before (or during) it.
+    if let Some(cipher) = engine.cipher_ref() {
+        sync_shred_ledger(target, &cipher.shredded_keys())?;
+    }
     let started = std::time::Instant::now();
     let (_read, cut) = engine.backup_barrier()?;
     let barrier_micros = started.elapsed().as_micros() as u64;
@@ -923,6 +929,111 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> crate::error::Result<()> {
     }
     sync_data_dir(dir).map_err(LivenError::Io)?;
     Ok(())
+}
+
+/// File name of the shred ledger, kept in a backup target and in the backup
+/// root. It lists every destroyed tenant key, so restoring a backup taken
+/// before a shred cannot bring that key (and the tenant's data) back.
+pub const SHRED_LEDGER: &str = "shred-ledger.log";
+
+/// One destroyed key in the shred ledger (one JSON object per line).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShredLedgerEntry {
+    pub tenant: String,
+    pub index: u32,
+    pub recorded_ms: i64,
+}
+
+/// Read a shred ledger. A missing file is an empty ledger. A torn final line
+/// (a crash mid-append) is ignored; any other unreadable line fails closed.
+pub fn read_shred_ledger(path: &Path) -> crate::error::Result<Vec<ShredLedgerEntry>> {
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(LivenError::Io(e)),
+    };
+    let text = String::from_utf8_lossy(&raw);
+    let complete = text.ends_with('\n');
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::with_capacity(lines.len());
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<ShredLedgerEntry>(line) {
+            Ok(entry) => out.push(entry),
+            Err(_) if i + 1 == lines.len() && !complete => {
+                warn!(
+                    "ignoring torn final line in shred ledger {}",
+                    path.display()
+                );
+            }
+            Err(e) => {
+                return Err(LivenError::Integrity(format!(
+                    "shred ledger {} line {} is unreadable: {e}",
+                    path.display(),
+                    i + 1
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Append to `<dir>/shred-ledger.log` every `(tenant, index)` it does not list
+/// yet. Idempotent. Returns how many entries were added.
+pub(crate) fn sync_shred_ledger(dir: &Path, keys: &[(String, u32)]) -> crate::error::Result<usize> {
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let path = dir.join(SHRED_LEDGER);
+    let known: std::collections::HashSet<(String, u32)> = read_shred_ledger(&path)?
+        .into_iter()
+        .map(|e| (e.tenant, e.index))
+        .collect();
+    let recorded_ms = now_ms();
+    let mut lines = String::new();
+    let mut added = 0usize;
+    for (tenant, index) in keys {
+        if known.contains(&(tenant.clone(), *index)) {
+            continue;
+        }
+        let entry = ShredLedgerEntry {
+            tenant: tenant.clone(),
+            index: *index,
+            recorded_ms,
+        };
+        lines.push_str(
+            &serde_json::to_string(&entry)
+                .map_err(|e| LivenError::Storage(format!("shred ledger encoding: {e}")))?,
+        );
+        lines.push('\n');
+        added += 1;
+    }
+    if added == 0 {
+        return Ok(0);
+    }
+    fs::create_dir_all(dir).map_err(LivenError::Io)?;
+    let existed = path.exists();
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(LivenError::Io)?;
+    // A previous crash may have left a torn line without a newline: start on a
+    // fresh line so the new entries parse.
+    if existed && file.metadata().map_err(LivenError::Io)?.len() > 0 {
+        let raw = fs::read(&path).map_err(LivenError::Io)?;
+        if raw.last() != Some(&b'\n') {
+            file.write_all(b"\n").map_err(LivenError::Io)?;
+        }
+    }
+    file.write_all(lines.as_bytes()).map_err(LivenError::Io)?;
+    file.sync_all().map_err(LivenError::Io)?;
+    if !existed {
+        sync_data_dir(dir).map_err(LivenError::Io)?;
+    }
+    Ok(added)
 }
 
 fn hex(bytes: &[u8]) -> String {

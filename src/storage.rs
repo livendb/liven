@@ -951,6 +951,12 @@ impl StorageOptions {
             Ordering::SeqCst,
         );
         engine.backup_root = self.backup_root;
+        // Catch up the backup shred ledger (a crash may have hit between a shred
+        // and its ledger write). Never blocks startup: the backup root may be on
+        // storage that is not mounted yet.
+        if let Err(e) = engine.sync_root_shred_ledger() {
+            warn!("could not sync the backup shred ledger: {e}");
+        }
         Ok(engine)
     }
 }
@@ -4311,6 +4317,15 @@ impl StorageEngine {
         self.purge_tenant_frames(tenant)?;
         test_crash_point("shred_after_purge");
         cipher.mark_purge_complete(tenant)?;
+        // Backups taken before this shred still hold the key. The ledger in the
+        // backup root is what stops a restore from bringing it back.
+        self.sync_root_shred_ledger().map_err(|e| {
+            LivenError::Storage(format!(
+                "tenant '{tenant}' is shredded here, but recording it in the backup shred \
+                 ledger failed ({e}); older backups could restore it. Fix the backup root \
+                 and run a backup (which re-syncs the ledger)"
+            ))
+        })?;
         Ok(())
     }
 
@@ -8191,6 +8206,19 @@ impl StorageEngine {
 
     pub(crate) fn integrity_ref(&self) -> Option<&Arc<Integrity>> {
         self.integrity.as_ref()
+    }
+
+    pub(crate) fn cipher_ref(&self) -> Option<&Arc<dyn Cipher>> {
+        self.cipher.as_ref()
+    }
+
+    /// Record every destroyed key in `<backup_root>/shred-ledger.log` (no-op
+    /// without a backup root or cipher).
+    fn sync_root_shred_ledger(&self) -> crate::error::Result<()> {
+        if let (Some(root), Some(cipher)) = (&self.backup_root, self.cipher.as_deref()) {
+            crate::backup::sync_shred_ledger(root, &cipher.shredded_keys())?;
+        }
+        Ok(())
     }
 
     /// Online backup into `<backup_root>/<name>` (the `backup("<name>")`

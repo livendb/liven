@@ -1299,7 +1299,55 @@ impl KeyRegistry {
             .filter(|e| e.tenant == tenant && e.status == KeyStatus::Active)
             .map(|e| e.index)
             .collect();
-        for &index in &indices {
+        self.shred_locked(&mut state, tenant, &indices)?;
+        // The key is gone, so the data is already unreadable. Record that the
+        // frames still need to be physically purged; `open` resumes this.
+        self.mark_purge_pending_locked(&mut state, tenant, !indices.is_empty())?;
+        Ok(indices)
+    }
+
+    /// Shred only the listed DEKs of `tenant` (used by restore to apply the
+    /// backup shred ledger). An index that is unknown, belongs to another
+    /// tenant or is already shredded is ignored. Returns the indices shredded
+    /// now and whether `tenant` still has an active key afterwards. When it has
+    /// none, the tenant's frames are marked for purge exactly as [`Self::shred`]
+    /// does.
+    pub fn shred_indices(&self, tenant: &str, indices: &[u32]) -> Result<(Vec<u32>, bool)> {
+        let mut state = self.state.lock().unwrap();
+        let targets: Vec<u32> = state
+            .entries
+            .iter()
+            .filter(|e| {
+                e.tenant == tenant && e.status == KeyStatus::Active && indices.contains(&e.index)
+            })
+            .map(|e| e.index)
+            .collect();
+        self.shred_locked(&mut state, tenant, &targets)?;
+        let still_active = state
+            .entries
+            .iter()
+            .any(|e| e.tenant == tenant && e.status == KeyStatus::Active);
+        self.mark_purge_pending_locked(&mut state, tenant, !targets.is_empty() && !still_active)?;
+        Ok((targets, still_active))
+    }
+
+    /// Every `(tenant, index)` whose key is destroyed or being destroyed.
+    pub fn shredded_keys(&self) -> Vec<(String, u32)> {
+        let mut out: Vec<(String, u32)> = self
+            .state
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .filter(|e| e.status != KeyStatus::Active)
+            .map(|e| (e.tenant.clone(), e.index))
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn shred_locked(&self, state: &mut RegistryState, tenant: &str, indices: &[u32]) -> Result<()> {
+        for &index in indices {
             let at_ms = now_ms();
             // 1) intent durable, 2) delete key, 3) done durable.
             self.append_event(&ManifestEvent::ShredIntent {
@@ -1323,17 +1371,23 @@ impl KeyRegistry {
                 e.status = KeyStatus::Shredded;
             }
         }
-        // The key is gone, so the data is already unreadable. Record that the
-        // frames still need to be physically purged; `open` resumes this.
-        if !indices.is_empty() && !state.pending_purges.contains(tenant) {
-            let at_ms = now_ms();
+        Ok(())
+    }
+
+    fn mark_purge_pending_locked(
+        &self,
+        state: &mut RegistryState,
+        tenant: &str,
+        needed: bool,
+    ) -> Result<()> {
+        if needed && !state.pending_purges.contains(tenant) {
             self.append_event(&ManifestEvent::PurgePending {
                 tenant: tenant.to_string(),
-                at_ms,
+                at_ms: now_ms(),
             })?;
             state.pending_purges.insert(tenant.to_string());
         }
-        Ok(indices)
+        Ok(())
     }
 
     /// Tenants whose key is destroyed but whose frames may still be on disk.
@@ -1648,6 +1702,25 @@ impl Cipher for OpenedCrypto {
             .map_err(|e| LivenError::Encryption(e.to_string()))?;
         self.forget_tenant(tenant);
         Ok(())
+    }
+
+    fn shred_key_indices(
+        &self,
+        tenant: &str,
+        indices: &[u32],
+    ) -> crate::error::Result<(Vec<u32>, bool)> {
+        let out = self
+            .registry
+            .shred_indices(tenant, indices)
+            .map_err(|e| LivenError::Encryption(e.to_string()))?;
+        if !out.0.is_empty() {
+            self.forget_tenant(tenant);
+        }
+        Ok(out)
+    }
+
+    fn shredded_keys(&self) -> Vec<(String, u32)> {
+        self.registry.shredded_keys()
     }
 
     fn pending_purges(&self) -> Vec<String> {
