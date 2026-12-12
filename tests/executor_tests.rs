@@ -262,7 +262,11 @@ fn test_pipeline_delete_optimizations() {
 
 #[test]
 fn test_status_query() {
-    let temp_dir = format!("./data_test_status_{}", std::process::id());
+    let temp_dir = format!(
+        "{}/data_test_status_{}",
+        std::env::temp_dir().display(),
+        std::process::id()
+    );
     let engine = StorageOptions::new(&temp_dir)
         .segment_size(1024 * 1024)
         .recovery_mode(RecoveryMode::Default)

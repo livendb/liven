@@ -1600,7 +1600,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             }
             let timestamp = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_millis() as i64;
             Ok(vec![Record {
                 sequence_id: 1,
@@ -1639,7 +1639,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             }
             let timestamp = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_millis() as i64;
             Ok(vec![Record {
                 sequence_id: 1,
@@ -1670,7 +1670,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             }
             let timestamp = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_millis() as i64;
             Ok(vec![Record {
                 sequence_id: 1,
@@ -1704,7 +1704,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             engine.remove_stream(stream_name);
             let timestamp = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_millis() as i64;
             Ok(vec![Record {
                 sequence_id: 1,
@@ -1764,7 +1764,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             }
             let timestamp = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_millis() as i64;
             Ok(vec![Record {
                 sequence_id: 1,
@@ -1831,7 +1831,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
 
             let timestamp = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_millis() as i64;
             Ok(vec![Record {
                 sequence_id: 1,
@@ -1851,7 +1851,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             let streams = engine.list_streams();
             let timestamp = std::time::SystemTime::now()
                 .duration_since(std::time::SystemTime::UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_millis() as i64;
             let records = streams
                 .into_iter()
@@ -1875,7 +1875,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
 
             let timestamp = std::time::SystemTime::now()
                 .duration_since(std::time::SystemTime::UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_millis() as i64;
 
             let index = engine.index_usage();
@@ -2157,7 +2157,7 @@ pub fn try_apply_pipeline_stages_to_vec(
                     .unwrap_or_else(|| "stream".to_string());
                 let timestamp = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
+                    .unwrap_or_default()
                     .as_millis() as i64;
                 *records = vec![Record {
                     sequence_id: 1,
@@ -2221,7 +2221,7 @@ pub fn try_apply_pipeline_stages_to_vec(
                 let mut grouped_records = Vec::new();
                 let timestamp = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
+                    .unwrap_or_default()
                     .as_millis() as i64;
 
                 for (group_key, group_records) in groups {

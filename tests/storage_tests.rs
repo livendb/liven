@@ -20,7 +20,8 @@ fn test_payload_serialization() {
 #[test]
 fn test_storage_engine_lifecycle() {
     let path = format!(
-        "./data_liven_test_{}",
+        "{}/data_liven_test_{}",
+        std::env::temp_dir().display(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -107,7 +108,8 @@ fn test_storage_engine_lifecycle() {
 #[test]
 fn test_compaction() {
     let path = format!(
-        "./data_liven_test_compaction_{}",
+        "{}/data_liven_test_compaction_{}",
+        std::env::temp_dir().display(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

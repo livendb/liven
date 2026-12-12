@@ -17,7 +17,8 @@ use std::time::Duration;
 #[tokio::test]
 async fn test_client_protocol_prefixes() {
     let test_dir = format!(
-        "./data_liven_prefix_test_{}",
+        "{}/data_liven_prefix_test_{}",
+        std::env::temp_dir().display(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -119,7 +120,8 @@ async fn test_client_listen_stream() {
     use futures_util::StreamExt;
 
     let test_dir = format!(
-        "./data_liven_listen_test_{}",
+        "{}/data_liven_listen_test_{}",
+        std::env::temp_dir().display(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
