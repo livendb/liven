@@ -146,7 +146,7 @@ fn build_storage_options(
         options = options.backup_root(config.backup.root.trim());
     }
 
-    let encryption_mode = liven::cipher::EncryptionMode::parse(&config.security.encryption.mode)
+    let encryption_mode = liven::cipher::EncryptionMode::parse(&config.effective_encryption_mode())
         .unwrap_or(liven::cipher::EncryptionMode::Off);
     if encryption_mode.encrypts_writes() {
         #[cfg(feature = "crypto")]
@@ -955,7 +955,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 #[cfg(feature = "crypto")]
                 {
                     let mode =
-                        liven::cipher::EncryptionMode::parse(&config.security.encryption.mode)
+                        liven::cipher::EncryptionMode::parse(&config.effective_encryption_mode())
                             .unwrap_or(liven::cipher::EncryptionMode::Off);
                     if mode != liven::cipher::EncryptionMode::Off {
                         let config = config.clone();
@@ -1017,7 +1017,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Running repair on data directory: {}", data_directory);
 
                 let encryption_mode =
-                    liven::cipher::EncryptionMode::parse(&config.security.encryption.mode)
+                    liven::cipher::EncryptionMode::parse(&config.effective_encryption_mode())
                         .unwrap_or(liven::cipher::EncryptionMode::Off);
                 #[cfg_attr(not(feature = "crypto"), allow(unused_mut))]
                 let mut cipher: Option<Arc<dyn liven::cipher::Cipher>> = None;
@@ -1549,7 +1549,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             };
             #[cfg_attr(not(feature = "crypto"), allow(unused_variables))]
             let import_mode =
-                liven::cipher::EncryptionMode::parse(&config.security.encryption.mode)
+                liven::cipher::EncryptionMode::parse(&config.effective_encryption_mode())
                     .unwrap_or(liven::cipher::EncryptionMode::Off);
             #[cfg(feature = "crypto")]
             let import_cipher: Option<Arc<dyn liven::cipher::Cipher>> =
@@ -1792,7 +1792,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             let export_mode =
-                liven::cipher::EncryptionMode::parse(&config.security.encryption.mode)
+                liven::cipher::EncryptionMode::parse(&config.effective_encryption_mode())
                     .unwrap_or(liven::cipher::EncryptionMode::Off);
             let allow_plaintext_export = args.contains(&"--allow-plaintext-export".to_string());
             #[cfg(feature = "crypto")]

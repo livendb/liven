@@ -298,3 +298,53 @@ fn production_without_tls_needs_an_explicit_opt_out() {
     config.server.environment = "development".to_string();
     assert!(config.validate_security_with(false).is_ok());
 }
+
+#[cfg(feature = "crypto")]
+#[test]
+fn encryption_auto_turns_on_for_new_folders_only() {
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    let mut config = AppConfig::from_embedded(data.to_str().unwrap(), 32, 16, 16, 64, 4096);
+    assert_eq!(config.security.encryption.mode, "auto");
+    assert!(config.security.encryption.encrypt_metadata);
+
+    // Missing or empty folder: new, so encrypted.
+    assert_eq!(config.effective_encryption_mode(), "on");
+    std::fs::create_dir_all(&data).unwrap();
+    assert_eq!(config.effective_encryption_mode(), "on");
+
+    // An existing plaintext folder keeps its setting.
+    std::fs::write(data.join("00000000000000000001.liven"), b"x").unwrap();
+    assert_eq!(config.effective_encryption_mode(), "off");
+
+    // A folder that already has a key registry stays encrypted, even before
+    // the first key is written (the registry directory is the marker).
+    std::fs::create_dir_all(data.join("keys")).unwrap();
+    assert_eq!(config.effective_encryption_mode(), "on");
+
+    // Explicit values win.
+    config.security.encryption.mode = "off".to_string();
+    assert_eq!(config.effective_encryption_mode(), "off");
+}
+
+#[cfg(feature = "crypto")]
+#[test]
+fn new_folder_gets_a_master_key_path_next_to_the_config() {
+    if std::env::var("LIVEN_MASTER_KEY").is_ok() {
+        return; // an env key source takes precedence
+    }
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("liven.toml");
+    std::fs::write(
+        &path,
+        "[server]\nenvironment = \"development\"\n[storage]\ndata_directory = \"./data\"\n",
+    )
+    .unwrap();
+    let config = AppConfig::load_from(Some(&path)).unwrap();
+    assert_eq!(config.effective_encryption_mode(), "on");
+    assert_eq!(
+        config.security.encryption.master_key_path.as_deref(),
+        Some(dir.path().join("master.key").to_string_lossy().as_ref())
+    );
+    assert!(config.validate().is_ok());
+}

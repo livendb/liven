@@ -25,5 +25,12 @@ max_scan_results = 100000
 [security]
 mode = "auth_key"
 
+# Encryption is off in the image on purpose: a master key generated inside the
+# container would be lost when the container is recreated, and the data with
+# it. To encrypt, pass the key as a secret (LIVEN_MASTER_KEY, base64 of 32
+# bytes) or mount it and set master_key_path, then set mode = "on".
+[security.encryption]
+mode = "off"
+
 [security.ztna]
 enabled = false

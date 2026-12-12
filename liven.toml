@@ -143,11 +143,16 @@ check_interval_secs = 60
 # [security]
 # mode = "none"  # Auto-disabled for development
 #
-# At-rest encryption (see docs/threat-model.md and docs/vault-transit.md):
+# At-rest encryption (see docs/threat-model.md and docs/vault-transit.md).
+# Default mode "auto": a brand-new data folder is encrypted, with the master key
+# created as master.key next to this file on first start (back it up: without
+# it the data cannot be read). An existing plaintext folder stays plaintext
+# until you set mode = "on".
 # [security.encryption]
-# mode = "required"        # off | on | required
+# mode = "auto"            # auto | off | on | required
 # provider = "local"       # local | vault
 # master_key_path = "/etc/liven/master.key"
+# encrypt_metadata = true  # also hide stream names, keys and namespaces
 
 # --- Production Profile ---
 # For server deployments

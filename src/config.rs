@@ -240,22 +240,32 @@ pub struct EncryptionConfig {
     pub provider: String,
     #[serde(default)]
     pub vault: Option<VaultEncryptionConfig>,
+    /// `auto` (default), `off`, `on` or `required`. `auto` encrypts a brand-new
+    /// data folder (and keeps encrypting one that already has a key registry);
+    /// an existing plaintext folder stays plaintext. See
+    /// [`AppConfig::effective_encryption_mode`].
     #[serde(default = "default_encryption_mode")]
     pub mode: String,
-    /// Explicit master-key file. Server mode requires `LIVEN_MASTER_KEY` or this
-    /// path; there is no implicit default location.
+    /// Master-key file. If unset while encryption is on, `liven.toml` loading
+    /// uses `master.key` next to the config file (created on first start for a
+    /// brand-new data folder). `LIVEN_MASTER_KEY` takes precedence.
     pub master_key_path: Option<String>,
     /// Allow the master key to live inside the data directory (discouraged).
     #[serde(default)]
     pub allow_key_in_data_dir: bool,
-    /// Hide the stream/key/namespace metadata inside the envelope as well.
-    /// Recovery then needs the key to index these frames.
-    #[serde(default)]
+    /// Hide the stream/key/namespace metadata inside the envelope as well, so
+    /// keys such as user IDs are not readable on disk. Recovery then needs the
+    /// key to index these frames. Default: true.
+    #[serde(default = "default_encrypt_metadata")]
     pub encrypt_metadata: bool,
 }
 
+fn default_encrypt_metadata() -> bool {
+    true
+}
+
 fn default_encryption_mode() -> String {
-    "off".to_string()
+    "auto".to_string()
 }
 
 fn default_encryption_provider() -> String {
@@ -293,7 +303,7 @@ impl Default for EncryptionConfig {
             mode: default_encryption_mode(),
             master_key_path: None,
             allow_key_in_data_dir: false,
-            encrypt_metadata: false,
+            encrypt_metadata: true,
         }
     }
 }
@@ -710,6 +720,42 @@ impl AppConfig {
         if let Some(value) = config.security.encryption.master_key_path.as_mut() {
             *value = resolve_path(&base_dir, value);
         }
+        // Encryption on (explicitly or by `auto` for a new folder) with a local
+        // key and no key source: keep the master key next to the config file,
+        // outside the data folder. It is created on first start only for a
+        // brand-new data folder; an existing key registry with a missing key
+        // fails closed.
+        let env_master_key = std::env::var("LIVEN_MASTER_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        if config.effective_encryption_mode() != "off"
+            && config.security.encryption.provider == "local"
+            && config.security.encryption.master_key_path.is_none()
+            && env_master_key.is_none()
+        {
+            let key_path = base_dir.join("master.key");
+            tracing::info!(
+                "at-rest encryption is on; master key: {} (back this file up: without it the \
+                 data cannot be read)",
+                key_path.display()
+            );
+            config.security.encryption.master_key_path =
+                Some(key_path.to_string_lossy().to_string());
+        } else if config
+            .security
+            .encryption
+            .mode
+            .trim()
+            .eq_ignore_ascii_case("auto")
+            && config.effective_encryption_mode() == "off"
+            && cfg!(feature = "crypto")
+        {
+            tracing::warn!(
+                "data at rest in {} is not encrypted (it predates encryption-by-default). Set \
+                 security.encryption.mode = \"on\" to encrypt new writes",
+                config.storage.data_directory
+            );
+        }
         if let Some(value) = config.integrity.external_anchor_path.as_mut() {
             *value = resolve_path(&base_dir, value);
         }
@@ -793,13 +839,15 @@ impl AppConfig {
         self.integrity
             .to_options()
             .map_err(|e| format!("integrity: {e}"))?;
-        let encryption_mode = crate::cipher::EncryptionMode::parse(&self.security.encryption.mode)
-            .ok_or_else(|| {
-                format!(
-                    "security.encryption.mode = '{}': use off, on or required",
-                    self.security.encryption.mode
-                )
-            })?;
+        let encryption_mode = crate::cipher::EncryptionMode::parse(
+            &self.effective_encryption_mode(),
+        )
+        .ok_or_else(|| {
+            format!(
+                "security.encryption.mode = '{}': use auto, off, on or required",
+                self.security.encryption.mode
+            )
+        })?;
         if encryption_mode.encrypts_writes() {
             if self.storage.format_version == 1 {
                 return Err(
@@ -970,6 +1018,39 @@ fn auto_security_mode(environment: &str) -> &'static str {
         // Production and unknown environments default to the secure mode.
         _ => "auth_key",
     }
+}
+
+impl AppConfig {
+    /// `security.encryption.mode` with `auto` resolved against the data folder:
+    /// `on` when the folder is brand new (no segments yet) or already has a key
+    /// registry directory (`keys/`, created when encryption first opens it),
+    /// `off` for an existing plaintext folder, and `off` in a build
+    /// without the `crypto` feature or with `storage.format_version = 1`.
+    /// Explicit values are returned unchanged (lowercased).
+    pub fn effective_encryption_mode(&self) -> String {
+        let mode = self.security.encryption.mode.trim().to_ascii_lowercase();
+        if mode != "auto" {
+            return mode;
+        }
+        if !cfg!(feature = "crypto") || self.storage.format_version == 1 {
+            return "off".to_string();
+        }
+        let data = Path::new(&self.storage.data_directory);
+        if data.join("keys").is_dir() || !has_segments(data) {
+            "on".to_string()
+        } else {
+            "off".to_string()
+        }
+    }
+}
+
+/// True when `dir` holds at least one `.liven` segment file.
+fn has_segments(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries
+            .filter_map(|e| e.ok())
+            .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("liven"))
+    })
 }
 
 fn file_mentions(path: &std::path::Path, needle: &str) -> bool {

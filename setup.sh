@@ -75,6 +75,9 @@ data_directory = "/var/lib/liven"
 [security]
 mode = "auth_key"
 
+# At-rest encryption is on for this new data folder (mode "auto"). The master
+# key is created at /etc/liven/master.key on first start: back it up.
+
 [security.ztna]
 enabled = true
 cert_path = "/etc/liven/certs/server.crt"

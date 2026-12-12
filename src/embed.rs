@@ -70,7 +70,9 @@ pub struct LivenConfig {
     pub encryption_master_key_path: Option<std::path::PathBuf>,
     /// Allow the master key to live inside the data directory (discouraged).
     pub encryption_allow_key_in_data_dir: bool,
-    /// Hide stream/key/namespace metadata inside the envelope as well.
+    /// Hide stream/key/namespace metadata inside the envelope as well, so keys
+    /// such as user IDs are not readable on disk. Default: true (applies when
+    /// encryption is on).
     pub encrypt_metadata: bool,
     /// Integrity manifest, content-hash verification and anchor settings.
     /// Default: enabled at corruption-detection level.
@@ -115,7 +117,7 @@ impl Default for LivenConfig {
             encryption_mode: crate::cipher::EncryptionMode::Off,
             encryption_master_key_path: None,
             encryption_allow_key_in_data_dir: false,
-            encrypt_metadata: false,
+            encrypt_metadata: true,
             integrity: crate::integrity::IntegrityOptions::default(),
             backup_root: None,
         }
