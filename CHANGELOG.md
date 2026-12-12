@@ -22,6 +22,26 @@ The path must be outside `storage.data_directory`. Existing directories are
 bootstrapped in the background on first open; set `integrity.enabled = false` to
 defer the migration.
 
+### Agent memory
+
+- `Liven::memory(namespace)` / `MemoryStore`: remember (text, embedding,
+  metadata, TTL), recall by meaning through an HNSW index, recall with a
+  filter applied inside the search, forget, history, and recall as of a past
+  time. HTTP: `/api/memory/remember`, `/recall`, `/forget`. See
+  docs/agent-memory.md.
+
+### Security and operations (December)
+
+- Native protocol: frame size cap, authentication timeout, pending-connection
+  cap, v0 detection fixed. Production refuses to start without TLS unless
+  `server.allow_insecure_transport = true`.
+- HTTP: no permissive CORS, origin and Host guard (also for the WebSocket),
+  security headers, no session token in URLs, 8-hour session lifetime enforced.
+- Encryption on by default for new server data folders (`mode = "auto"`),
+  metadata encrypted by default.
+- Hybrid Ed25519 + ML-DSA-65 signing for new integrity keys; signed shred
+  ledger; tenant and master key rotation.
+
 ### Fixes from the December review
 
 - **No panics from hostile queries.** Release builds abort on panic, so one

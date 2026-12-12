@@ -73,13 +73,14 @@ previous note (0.1.4, October) is in git history.
 
 ## 4. Agent-memory building blocks
 
-Present: namespaces (tenant isolation, per-namespace RAM quota), an int8 `Vector` type,
-brute-force top-k `vector_search` / `vector_filter`, `history()`, live subscriptions, per-tenant
-crypto-shredding.
+Present (`docs/agent-memory.md`): `Liven::memory(namespace)` with remember / recall /
+recall_filtered / forget / history / recall_as_of, per-memory expiry, f32 embeddings (stored
+as int8), an HNSW index with filtering inside the search, and HTTP endpoints
+`/api/memory/{remember,recall,forget}`. Also: namespaces with per-namespace RAM quota,
+brute-force `vector_search` in the query language, live subscriptions, crypto-shredding.
 
-Not yet built: an approximate nearest-neighbour index (search scores every record and errors
-above `max_scan_results`, default 100,000), float vector input, a remember/recall/forget API, an
-"as of time T" query, per-record expiry, an MCP server.
+Not yet built: an MCP server (needs an embedding source), memory operations in the native
+query language and client libraries, a persisted index (it is rebuilt on first use).
 
 ---
 
