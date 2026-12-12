@@ -656,6 +656,21 @@ impl Liven {
     }
 
     /// A namespace-scoped handle (insert/get/upsert/delete/scan/list_keys).
+    /// Memories for an agent or user in `namespace` (stream `memories`). See
+    /// [`crate::memory`].
+    pub fn memory(&self, namespace: &[&str]) -> crate::memory::MemoryStore {
+        self.memory_in(namespace, crate::memory::DEFAULT_MEMORY_STREAM)
+    }
+
+    /// Memories in a named stream of `namespace`.
+    pub fn memory_in(&self, namespace: &[&str], stream: &str) -> crate::memory::MemoryStore {
+        crate::memory::MemoryStore::new(
+            Arc::clone(&self.engine),
+            namespace.iter().map(|s| (*s).to_string()).collect(),
+            stream,
+        )
+    }
+
     pub fn namespace(&self, namespace: &[&str]) -> LivenNamespace {
         LivenNamespace {
             engine: Arc::clone(&self.engine),

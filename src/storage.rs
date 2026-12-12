@@ -465,6 +465,8 @@ pub struct StorageEngine {
     backup_lock: Arc<RwLock<()>>,
     /// Root for online `backup("<name>")` queries (`None`: disabled).
     pub backup_root: Option<PathBuf>,
+    /// Vector indexes of memory stores (rebuildable caches).
+    pub(crate) memory_indexes: crate::memory::IndexRegistry,
     retention: Arc<Mutex<RetentionPolicy>>,
     pub max_connections: usize,
     pub broadcast_capacity: usize,
@@ -1207,6 +1209,7 @@ impl StorageEngine {
             maintenance_lock: maintenance_lock.clone(),
             backup_lock: backup_lock.clone(),
             backup_root: None,
+            memory_indexes: Default::default(),
             retention: retention.clone(),
             max_connections,
             broadcast_capacity,
@@ -1628,6 +1631,7 @@ impl StorageEngine {
             maintenance_lock: Arc::new(Mutex::new(())),
             backup_lock: Arc::new(RwLock::new(())),
             backup_root: None,
+            memory_indexes: Default::default(),
             retention: Arc::new(Mutex::new(RetentionPolicy::default())),
             max_connections: 1,
             broadcast_capacity: 4096,
@@ -4317,6 +4321,7 @@ impl StorageEngine {
         self.purge_tenant_frames(tenant)?;
         test_crash_point("shred_after_purge");
         cipher.mark_purge_complete(tenant)?;
+        self.memory_indexes.forget_tenant(tenant);
         // Backups taken before this shred still hold the key. The ledger in the
         // backup root is what stops a restore from bringing it back.
         self.sync_root_shred_ledger().map_err(|e| {
@@ -4799,6 +4804,35 @@ impl StorageEngine {
     }
 
     /// Namespace-aware [`scan_live_stream`](Self::scan_live_stream).
+    /// Visit every live record of one namespaced stream, without the
+    /// `max_scan_results` cap (used to build derived structures such as the
+    /// memory vector index).
+    pub(crate) fn for_each_live_ns(
+        &self,
+        namespace: &[String],
+        stream_name: &str,
+        mut visit: impl FnMut(Record),
+    ) -> crate::error::Result<()> {
+        use std::ops::Bound;
+        let Ok(prefix) = IndexKey::stream_prefix(namespace, stream_name) else {
+            return Ok(());
+        };
+        for entry in self
+            .skipmap
+            .range::<IndexKey, _>((Bound::Included(&prefix), Bound::Unbounded))
+        {
+            if !prefix.is_prefix_of(entry.key()) {
+                break;
+            }
+            // A record compacted away between the range step and the read is
+            // simply skipped.
+            if let Ok(record) = self.read_record(*entry.value()) {
+                visit(record);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn scan_live_stream_ns(
         &self,
         namespace: &[String],
