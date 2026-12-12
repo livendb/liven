@@ -2380,7 +2380,9 @@ struct MemoryForgetRequest {
     id: String,
 }
 
-/// Authenticate the request and check it carries `needed` capabilities.
+/// Authenticate the request and check it carries `needed` capabilities. The
+/// error is the ready-to-send response (axum handlers return it directly).
+#[allow(clippy::result_large_err)]
 fn memory_auth(
     state: &ServerState,
     headers: &HeaderMap,
