@@ -141,9 +141,17 @@ warn_only_read_only = true
 An anchor (and the external anchor) is written at every segment seal and on a
 clean shutdown, in addition to `anchor_interval`.
 
-`liven keys integrity-init [--path <file>] [--pub <file>]` creates a local
-Ed25519 signing key (0600) and its public-key sidecar. The key must be outside
+`liven keys integrity-init [--path <file>] [--pub <file>] [--classical]` creates
+a local signing key (0600) and its public-key sidecar. The key must be outside
 the data directory.
+
+New keys are **hybrid Ed25519 + ML-DSA-65** in builds with the `pqc` feature
+(`--features full`): anchors and backup manifests carry both signatures and
+verify only if both do, so they stay unforgeable unless both schemes are broken.
+The key file is 64 bytes (two seeds), the public key 1984 bytes, and each
+signature about 3.4 KB (Ed25519: 64 bytes). `--classical` creates an Ed25519 key
+instead. Existing Ed25519 keys keep working; the key file's length selects the
+scheme. Vault Transit signing stays Ed25519.
 
 For Vault Transit, use an `ed25519` key and set `vault_signing_key`; the
 address, token/token-file, mount and namespace come from

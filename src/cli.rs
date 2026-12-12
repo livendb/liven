@@ -373,9 +373,13 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     let config = load_config(&args)?;
                     let mut key_path: Option<PathBuf> = None;
                     let mut public_path: Option<PathBuf> = None;
+                    let mut kind = liven::integrity::SigningKeyKind::default_for_build();
                     let mut i = 3;
                     while i < args.len() {
-                        if args[i] == "--path" && i + 1 < args.len() {
+                        if args[i] == "--classical" {
+                            kind = liven::integrity::SigningKeyKind::Ed25519;
+                            i += 1;
+                        } else if args[i] == "--path" && i + 1 < args.len() {
                             key_path = Some(PathBuf::from(&args[i + 1]));
                             i += 2;
                         } else if args[i] == "--pub" && i + 1 < args.len() {
@@ -403,9 +407,18 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                         );
                         exit(1);
                     }
-                    match liven::integrity::init_signing_key(&path, public_path.as_deref()) {
+                    match liven::integrity::init_signing_key_with(
+                        &path,
+                        public_path.as_deref(),
+                        kind,
+                    ) {
                         Ok((private, public)) => println!(
-                            "created integrity signing key {} (0600), public {}",
+                            "created {} integrity signing key {} (0600), public {}",
+                            match kind {
+                                liven::integrity::SigningKeyKind::Hybrid =>
+                                    "hybrid Ed25519 + ML-DSA-65",
+                                liven::integrity::SigningKeyKind::Ed25519 => "Ed25519",
+                            },
                             private.display(),
                             public.display()
                         ),
@@ -978,7 +991,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             println!("  bytes:           {}", report.bytes);
             match report.signer_key {
                 Some(key) => println!(
-                    "  signed by:       ed25519:{} ({})",
+                    "  signed by:       key {} ({})",
                     liven::security::hex_encode(&key),
                     if report.signer_trusted {
                         "pinned"

@@ -101,7 +101,8 @@ pub struct RestoreReport {
     pub destination: Option<PathBuf>,
     pub segments: usize,
     pub bytes: u64,
-    /// The public key that validly signed the manifest, if any.
+    /// Id of the key that validly signed the manifest, if any: the Ed25519
+    /// public key, or the BLAKE3 fingerprint of a hybrid key.
     pub signer_key: Option<[u8; 32]>,
     /// Whether that key matched a pinned key.
     pub signer_trusted: bool,

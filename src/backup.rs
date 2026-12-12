@@ -229,33 +229,46 @@ pub struct VerifiedBackup {
     pub manifest: BackupManifest,
     /// Backup target root.
     pub target: PathBuf,
-    /// Public key that validly signed the manifest, if signed.
+    /// Id of the key that validly signed the manifest, if signed: the Ed25519
+    /// public key, or the BLAKE3 fingerprint of a hybrid key.
     pub signer_key: Option<[u8; 32]>,
     /// Whether `signer_key` is one of the policy's pinned keys.
     pub trusted: bool,
 }
 
-/// Read a pinned public key: 32 raw bytes (the `.pub` file written by
-/// `liven keys integrity-init`), 64 hex characters, or `ed25519:<hex>`.
+/// Read a pinned public key (the `.pub` file written by `liven keys
+/// integrity-init`) and return the 32-byte id a [`TrustPolicy`] holds: an
+/// Ed25519 key as is (32 raw bytes, hex or `ed25519:<hex>`), or the BLAKE3
+/// fingerprint of a hybrid Ed25519 + ML-DSA-65 key (1984 raw bytes or hex, or
+/// `hybrid:<hex fingerprint>`).
 pub fn load_trusted_key(path: &Path) -> crate::error::Result<[u8; 32]> {
     let raw = fs::read(path)
         .map_err(|e| LivenError::Config(format!("trusted key {}: {e}", path.display())))?;
     parse_trusted_key(&raw).ok_or_else(|| {
         LivenError::Config(format!(
-            "trusted key {} is not a 32-byte Ed25519 public key (raw, hex or ed25519:<hex>)",
+            "trusted key {} is not an Ed25519 or hybrid public key",
             path.display()
         ))
     })
 }
 
+const HYBRID_PUBLIC_KEY_LEN: usize = 32 + 1952;
+
 fn parse_trusted_key(raw: &[u8]) -> Option<[u8; 32]> {
-    if raw.len() == 32 {
-        return raw.try_into().ok();
+    if raw.len() == 32 || raw.len() == HYBRID_PUBLIC_KEY_LEN {
+        return Some(crate::integrity::public_key_id(raw));
     }
     let text = std::str::from_utf8(raw).ok()?.trim();
-    let text = text.strip_prefix("ed25519:").unwrap_or(text);
+    let text = text
+        .strip_prefix("ed25519:")
+        .or_else(|| text.strip_prefix("hybrid:"))
+        .unwrap_or(text);
     let bytes = crate::security::hex_decode(text).ok()?;
-    bytes.try_into().ok()
+    match bytes.len() {
+        32 => bytes.try_into().ok(),
+        HYBRID_PUBLIC_KEY_LEN => Some(crate::integrity::public_key_id(&bytes)),
+        _ => None,
+    }
 }
 
 impl BackupManifest {
@@ -622,15 +635,25 @@ pub fn verify_backup_with(
 /// Check the signature and return the public key that produced it (`None` for
 /// unsigned manifests). Verification is fully offline for every suite.
 fn verify_signature(manifest: &BackupManifest) -> crate::error::Result<Option<[u8; 32]>> {
-    let recorded = manifest
+    let recorded_raw: Option<Vec<u8>> = manifest
         .signer_public_key
         .as_deref()
         .map(|h| {
-            parse_trusted_key(h.as_bytes()).ok_or_else(|| {
+            crate::security::hex_decode(h.trim()).map_err(|_| {
                 LivenError::Integrity("manifest signer_public_key is malformed".to_string())
             })
         })
         .transpose()?;
+    let recorded: Option<[u8; 32]> = match &recorded_raw {
+        Some(raw) if raw.len() == 32 => Some(raw.as_slice().try_into().expect("32 bytes")),
+        Some(raw) if raw.len() == HYBRID_PUBLIC_KEY_LEN => None,
+        Some(_) => {
+            return Err(LivenError::Integrity(
+                "manifest signer_public_key has an unexpected length".to_string(),
+            ));
+        }
+        None => None,
+    };
     match manifest.suite {
         ANCHOR_SUITE_NONE => {
             if !manifest.signature.is_empty() {
@@ -672,6 +695,28 @@ fn verify_signature(manifest: &BackupManifest) -> crate::error::Result<Option<[u
             let (_version, raw) = crate::integrity::parse_vault_signature(&vault_sig)?;
             verify_ed25519(&key, &manifest.signed_bytes()?, &raw)?;
             Ok(Some(key))
+        }
+        crate::integrity::ANCHOR_SUITE_HYBRID_ED25519_MLDSA65 => {
+            let Some(public) = recorded_raw.filter(|k| k.len() == HYBRID_PUBLIC_KEY_LEN) else {
+                return Err(LivenError::Integrity(
+                    "hybrid-signed manifest does not record its public key".to_string(),
+                ));
+            };
+            let id = crate::integrity::public_key_id(&public);
+            let expected_signer = format!("hybrid:{}", hex(&id));
+            if manifest.signer != expected_signer {
+                return Err(LivenError::Integrity(
+                    "manifest signer and signer_public_key disagree".to_string(),
+                ));
+            }
+            let signature = base64_decode(&manifest.signature)?;
+            crate::integrity::verify_with_public_key(
+                manifest.suite,
+                &public,
+                &manifest.signed_bytes()?,
+                &signature,
+            )?;
+            Ok(Some(id))
         }
         other => Err(LivenError::Integrity(format!(
             "unknown backup manifest signature suite {other}"

@@ -33,6 +33,17 @@ pub const ANCHOR_MAGIC: &str = "LIVANCH1";
 pub const ANCHOR_SUITE_NONE: u8 = 0;
 pub const ANCHOR_SUITE_ED25519: u8 = 1;
 pub const ANCHOR_SUITE_VAULT_ED25519: u8 = 2;
+/// Hybrid Ed25519 + ML-DSA-65: both signatures must verify.
+pub const ANCHOR_SUITE_HYBRID_ED25519_MLDSA65: u8 = 3;
+
+/// The 32-byte identity a verifier pins for a public key: the Ed25519 key
+/// itself, or the BLAKE3 hash of a hybrid verify key (1984 bytes).
+pub fn public_key_id(public_key: &[u8]) -> [u8; 32] {
+    match <[u8; 32]>::try_from(public_key) {
+        Ok(ed25519) => ed25519,
+        Err(_) => *blake3::hash(public_key).as_bytes(),
+    }
+}
 
 const ANCHOR_DOMAIN: &[u8] = b"liven/integrity-anchor/v1\0";
 const ZERO_HASH: [u8; 32] = [0u8; 32];
@@ -466,9 +477,10 @@ pub trait IntegritySigner: Send + Sync {
     fn signer_id(&self) -> String;
     fn sign(&self, message: &[u8]) -> crate::error::Result<Vec<u8>>;
     fn verify(&self, message: &[u8], signature: &[u8]) -> crate::error::Result<()>;
-    /// The raw Ed25519 public key that verifies `signature`, so a verifier can
-    /// check it offline against a pinned copy. `None` when unknown.
-    fn public_key_for(&self, _signature: &[u8]) -> crate::error::Result<Option<[u8; 32]>> {
+    /// The public key that verifies `signature` (32 bytes for Ed25519, 1984 for
+    /// hybrid), so a verifier can check it offline against a pinned copy.
+    /// `None` when unknown.
+    fn public_key_for(&self, _signature: &[u8]) -> crate::error::Result<Option<Vec<u8>>> {
         Ok(None)
     }
 }
@@ -480,7 +492,7 @@ pub struct SignedMessage {
     pub suite: u8,
     pub signer: String,
     pub signature: Vec<u8>,
-    pub public_key: Option<[u8; 32]>,
+    pub public_key: Option<Vec<u8>>,
 }
 
 #[cfg(feature = "integrity")]
@@ -526,8 +538,113 @@ impl IntegritySigner for Ed25519Signer {
             .map_err(|_| LivenError::Integrity("anchor signature verification failed".to_string()))
     }
 
-    fn public_key_for(&self, _signature: &[u8]) -> crate::error::Result<Option<[u8; 32]>> {
-        Ok(Some(self.key.verifying_key().to_bytes()))
+    fn public_key_for(&self, _signature: &[u8]) -> crate::error::Result<Option<Vec<u8>>> {
+        Ok(Some(self.key.verifying_key().to_bytes().to_vec()))
+    }
+}
+
+/// Hybrid Ed25519 + ML-DSA-65 signer: anchors and manifests stay unforgeable
+/// unless *both* schemes are broken.
+#[cfg(all(feature = "integrity", feature = "pqc"))]
+struct HybridSigner {
+    key: crate::pqc::HybridSigningKey,
+    public: crate::pqc::HybridVerifyKey,
+    id: String,
+}
+
+#[cfg(all(feature = "integrity", feature = "pqc"))]
+impl HybridSigner {
+    fn from_bytes(bytes: &[u8]) -> crate::error::Result<Self> {
+        let key = crate::pqc::HybridSigningKey::from_bytes(bytes)
+            .map_err(|e| LivenError::Config(format!("hybrid integrity signing key: {e}")))?;
+        let public = key.public();
+        let id = format!("hybrid:{}", hex(&public_key_id(public.as_bytes())));
+        Ok(Self { key, public, id })
+    }
+}
+
+#[cfg(all(feature = "integrity", feature = "pqc"))]
+impl IntegritySigner for HybridSigner {
+    fn suite(&self) -> u8 {
+        ANCHOR_SUITE_HYBRID_ED25519_MLDSA65
+    }
+
+    fn signer_id(&self) -> String {
+        self.id.clone()
+    }
+
+    fn sign(&self, message: &[u8]) -> crate::error::Result<Vec<u8>> {
+        Ok(self.key.sign(message))
+    }
+
+    fn verify(&self, message: &[u8], signature: &[u8]) -> crate::error::Result<()> {
+        self.public
+            .verify(message, signature)
+            .map_err(|_| LivenError::Integrity("anchor signature verification failed".to_string()))
+    }
+
+    fn public_key_for(&self, _signature: &[u8]) -> crate::error::Result<Option<Vec<u8>>> {
+        Ok(Some(self.public.as_bytes().to_vec()))
+    }
+}
+
+/// Verify `signature` over `message` against `public_key` for `suite`
+/// (offline: no configured signer needed). Vault signatures are passed as the
+/// raw `vault:v<N>:<base64>` bytes.
+pub fn verify_with_public_key(
+    suite: u8,
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> crate::error::Result<()> {
+    let bad = || LivenError::Integrity("signature verification failed".to_string());
+    match suite {
+        ANCHOR_SUITE_ED25519 | ANCHOR_SUITE_VAULT_ED25519 => {
+            #[cfg(feature = "integrity")]
+            {
+                use ed25519_dalek::{Signature, VerifyingKey};
+                let raw;
+                let signature = if suite == ANCHOR_SUITE_VAULT_ED25519 {
+                    raw = parse_vault_signature(signature)?.1;
+                    raw.as_slice()
+                } else {
+                    signature
+                };
+                let key: [u8; 32] = public_key.try_into().map_err(|_| bad())?;
+                let sig: [u8; 64] = signature.try_into().map_err(|_| bad())?;
+                VerifyingKey::from_bytes(&key)
+                    .map_err(|_| bad())?
+                    .verify_strict(message, &Signature::from_bytes(&sig))
+                    .map_err(|_| bad())
+            }
+            #[cfg(not(feature = "integrity"))]
+            {
+                let _ = (public_key, message, signature);
+                Err(LivenError::Config(
+                    "verifying Ed25519 signatures requires the 'integrity' feature".to_string(),
+                ))
+            }
+        }
+        ANCHOR_SUITE_HYBRID_ED25519_MLDSA65 => {
+            #[cfg(feature = "pqc")]
+            {
+                crate::pqc::HybridVerifyKey::from_bytes(public_key)
+                    .map_err(|_| bad())?
+                    .verify(message, signature)
+                    .map_err(|_| bad())
+            }
+            #[cfg(not(feature = "pqc"))]
+            {
+                let _ = (public_key, message, signature);
+                Err(LivenError::Config(
+                    "verifying hybrid post-quantum signatures requires the 'pqc' feature"
+                        .to_string(),
+                ))
+            }
+        }
+        other => Err(LivenError::Integrity(format!(
+            "unknown signature suite {other}"
+        ))),
     }
 }
 
@@ -569,13 +686,13 @@ impl IntegritySigner for VaultEd25519Signer {
 
     /// Look up the public key of the Transit key version that produced
     /// `signature` (`vault:v<N>:...`), so the signature can be verified offline.
-    fn public_key_for(&self, signature: &[u8]) -> crate::error::Result<Option<[u8; 32]>> {
+    fn public_key_for(&self, signature: &[u8]) -> crate::error::Result<Option<Vec<u8>>> {
         let (version, _) = parse_vault_signature(signature)?;
         let key = self
             .client
             .transit_public_key(version)
             .map_err(|e| LivenError::Integrity(format!("Vault Transit key lookup failed: {e}")))?;
-        Ok(Some(key))
+        Ok(Some(key.to_vec()))
     }
 }
 
@@ -1637,10 +1754,29 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> crate::error::Result<()> {
 
 #[cfg(feature = "integrity")]
 fn local_signer(material: Vec<u8>) -> crate::error::Result<Option<Arc<dyn IntegritySigner>>> {
-    let seed: [u8; 32] = material
-        .try_into()
-        .map_err(|_| LivenError::Config("integrity signing key must be 32 bytes".to_string()))?;
-    Ok(Some(Arc::new(Ed25519Signer::from_seed(seed))))
+    match material.len() {
+        32 => {
+            let seed: [u8; 32] = material.try_into().expect("length checked");
+            Ok(Some(Arc::new(Ed25519Signer::from_seed(seed))))
+        }
+        64 => {
+            #[cfg(feature = "pqc")]
+            {
+                Ok(Some(Arc::new(HybridSigner::from_bytes(&material)?)))
+            }
+            #[cfg(not(feature = "pqc"))]
+            {
+                Err(LivenError::Config(
+                    "this integrity signing key is a hybrid post-quantum key; it needs a build \
+                     with the 'pqc' feature"
+                        .to_string(),
+                ))
+            }
+        }
+        n => Err(LivenError::Config(format!(
+            "integrity signing key must be 32 bytes (Ed25519) or 64 bytes (hybrid), got {n}"
+        ))),
+    }
 }
 
 #[cfg(feature = "integrity")]
@@ -1723,6 +1859,12 @@ fn decode_key_material(raw: &[u8]) -> crate::error::Result<Vec<u8>> {
     if raw.len() == 32 {
         return Ok(raw.to_vec());
     }
+    // 64 raw bytes is a hybrid key (two seeds), unless it is the hex text of an
+    // Ed25519 seed (all 64 bytes are hex digits; for random seeds that has a
+    // probability far below 2^-200).
+    if raw.len() == 64 && !raw.iter().all(u8::is_ascii_hexdigit) {
+        return Ok(raw.to_vec());
+    }
     let trimmed = raw
         .strip_suffix(b"\n")
         .and_then(|v| v.strip_suffix(b"\r").or(Some(v)))
@@ -1741,7 +1883,7 @@ fn decode_key_material(raw: &[u8]) -> crate::error::Result<Vec<u8>> {
                 .collect::<String>()
         ))
     })?;
-    if text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if (text.len() == 64 || text.len() == 128) && text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return decode_hex(text);
     }
     base64_decode(text).map_err(|_| {
@@ -1893,12 +2035,46 @@ pub fn default_signing_key_path() -> PathBuf {
     }
 }
 
-/// Create a new Ed25519 signing key and its public-key sidecar. The key file is
-/// written with 0600 permissions and is never placed in the data directory.
+/// Kind of integrity signing key to create.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SigningKeyKind {
+    /// Ed25519 (32-byte seed, 32-byte public key, 64-byte signatures).
+    Ed25519,
+    /// Hybrid Ed25519 + ML-DSA-65 (64-byte seeds, 1984-byte public key,
+    /// ~3.4 KB signatures). Needs the `pqc` feature.
+    Hybrid,
+}
+
+impl SigningKeyKind {
+    /// Hybrid when the build has the `pqc` feature, Ed25519 otherwise.
+    pub fn default_for_build() -> Self {
+        if cfg!(feature = "pqc") {
+            SigningKeyKind::Hybrid
+        } else {
+            SigningKeyKind::Ed25519
+        }
+    }
+}
+
+/// Create a new integrity signing key (hybrid post-quantum when the build has
+/// `pqc`, Ed25519 otherwise) and its public-key sidecar. See
+/// [`init_signing_key_with`].
 #[cfg(feature = "integrity")]
 pub fn init_signing_key(
     path: &Path,
     public_path: Option<&Path>,
+) -> crate::error::Result<(PathBuf, PathBuf)> {
+    init_signing_key_with(path, public_path, SigningKeyKind::default_for_build())
+}
+
+/// Create a new signing key of `kind` and its public-key sidecar (the file a
+/// verifier pins). The key file is written with 0600 permissions, never
+/// overwrites an existing file and is never placed in the data directory.
+#[cfg(feature = "integrity")]
+pub fn init_signing_key_with(
+    path: &Path,
+    public_path: Option<&Path>,
+    kind: SigningKeyKind,
 ) -> crate::error::Result<(PathBuf, PathBuf)> {
     use rand::RngCore;
     if path.exists() {
@@ -1907,14 +2083,32 @@ pub fn init_signing_key(
             path.display()
         )));
     }
-    let mut seed = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut seed);
-    let signer = Ed25519Signer::from_seed(seed);
     let public = public_path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| path.with_extension("pub"));
-    write_private_file(path, &seed)?;
-    write_atomic(&public, &signer.key.verifying_key().to_bytes())?;
+    match kind {
+        SigningKeyKind::Ed25519 => {
+            let mut seed = [0u8; 32];
+            rand::thread_rng().fill_bytes(&mut seed);
+            let signer = Ed25519Signer::from_seed(seed);
+            write_private_file(path, &seed)?;
+            write_atomic(&public, &signer.key.verifying_key().to_bytes())?;
+        }
+        SigningKeyKind::Hybrid => {
+            #[cfg(feature = "pqc")]
+            {
+                let (key, verify) = crate::pqc::HybridSigningKey::generate();
+                write_private_file(path, key.to_bytes().as_ref())?;
+                write_atomic(&public, verify.as_bytes())?;
+            }
+            #[cfg(not(feature = "pqc"))]
+            {
+                return Err(LivenError::Config(
+                    "hybrid signing keys need a build with the 'pqc' feature".to_string(),
+                ));
+            }
+        }
+    }
     Ok((path.to_path_buf(), public))
 }
 
@@ -2067,11 +2261,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for i in 0..512 {
             let path = dir.path().join(format!("k{i}.key"));
-            init_signing_key(&path, None).unwrap();
+            let kind = if i % 2 == 0 {
+                SigningKeyKind::Ed25519
+            } else {
+                SigningKeyKind::default_for_build()
+            };
+            init_signing_key_with(&path, None, kind).unwrap();
             let raw = fs::read(&path).unwrap();
             let material = decode_key_material(&raw)
                 .unwrap_or_else(|e| panic!("key {i} ({:02x?}) failed to load: {e}", raw));
-            assert_eq!(material.len(), 32);
+            let expected = if kind == SigningKeyKind::Ed25519 {
+                32
+            } else {
+                64
+            };
+            assert_eq!(material.len(), expected);
+            assert!(local_signer(material).is_ok());
         }
     }
 }

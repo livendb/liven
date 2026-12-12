@@ -264,6 +264,7 @@ mod trust {
             serde_json::from_slice(&fs::read(manifest_path).unwrap()).unwrap();
         let message = serde_json::to_vec(&manifest.body).unwrap();
         let public = key.verifying_key().to_bytes();
+        manifest.suite = liven::integrity::ANCHOR_SUITE_ED25519;
         manifest.signer = format!("ed25519:{}", liven::security::hex_encode(&public));
         manifest.signer_public_key = Some(liven::security::hex_encode(&public));
         manifest.signature =
@@ -281,7 +282,14 @@ mod trust {
         let anchor = keys.path().join("integrity.anchor");
         let (_, public_path) = init_signing_key(&signing, None).unwrap();
         let attacker = keys.path().join("attacker.key");
-        init_signing_key(&attacker, None).unwrap();
+        // The attacker's key is Ed25519 (`resign` signs with ed25519-dalek); the
+        // genuine key is whatever this build creates by default.
+        liven::integrity::init_signing_key_with(
+            &attacker,
+            None,
+            liven::integrity::SigningKeyKind::Ed25519,
+        )
+        .unwrap();
 
         let engine = StorageOptions::new(dir.path())
             .segment_size(SEG)

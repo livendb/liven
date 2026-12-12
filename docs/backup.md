@@ -91,8 +91,10 @@ comes from a pinned key: `verify_backup_with(path, &TrustPolicy { trusted_keys,
 require_trusted_signature: true })` refuses unsigned manifests and any signer
 whose public key is not pinned. `verify_backup(path)` checks structure and
 signature consistency only and is documented as such. Pin the `.pub` file
-written by `liven keys integrity-init` (raw 32 bytes, 64 hex characters or
-`ed25519:<hex>`), or a Vault Transit key's public key.
+written by `liven keys integrity-init`: an Ed25519 key (raw 32 bytes, 64 hex
+characters or `ed25519:<hex>`) or a hybrid key (raw 1984 bytes or hex), or a
+Vault Transit key's public key. A hybrid key is pinned by its 32-byte BLAKE3
+fingerprint, which is also what `RestoreReport::signer_key` reports.
 
 Every copied file is written through a uniquely named temporary file, fsynced,
 renamed, and its directory fsynced. After the manifest is written, every file

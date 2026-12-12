@@ -39,6 +39,10 @@ const ED25519_PUB_LEN: usize = 32;
 const ED25519_SIG_LEN: usize = 64;
 const MLDSA65_VK_LEN: usize = 1952;
 const MLDSA65_SIG_LEN: usize = 3309;
+/// Length of a [`HybridVerifyKey`] (`ed25519_pub || mldsa65_vk`).
+pub const HYBRID_VERIFY_KEY_LEN: usize = ED25519_PUB_LEN + MLDSA65_VK_LEN;
+/// Length of a [`HybridSigningKey`] (two 32-byte seeds).
+pub const HYBRID_SIGNING_KEY_LEN: usize = 64;
 
 /// Errors from the optional PQC layer.
 #[derive(Debug, thiserror::Error)]
