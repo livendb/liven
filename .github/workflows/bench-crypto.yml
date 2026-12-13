@@ -1,0 +1,60 @@
+name: Crypto and read benchmarks (Linux x86_64)
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly, Monday 04:00 UTC (after the load benchmark).
+    - cron: "0 4 * * 1"
+  push:
+    branches: [main]
+    paths:
+      - "src/crypto.rs"
+      - "src/pqc.rs"
+      - "src/storage.rs"
+      - "src/executor.rs"
+      - "benches/write_path_bench.rs"
+      - "benches/crypto_bench.rs"
+      - "scripts/run-bench-linux.sh"
+      - ".github/workflows/bench-crypto.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crypto-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  crypto-bench:
+    name: Write/read/encryption benchmarks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      # Reproducible x86-64 baseline (GitHub runners support v2).
+      RUSTFLAGS: "-C target-cpu=x86-64-v2"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: crypto-bench
+
+      - name: Run benchmarks
+        shell: bash
+        run: ./scripts/run-bench-linux.sh
+
+      - name: Upload benchmark report
+        uses: actions/upload-artifact@v4
+        with:
+          name: crypto-bench-report
+          path: bench-results/*-linux-x86_64-crypto.md
+          if-no-files-found: error

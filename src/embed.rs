@@ -6,19 +6,37 @@ use tokio::sync::broadcast;
 
 use crate::executor::execute_query;
 use crate::parser::parse_query;
-use crate::storage::StorageEngine;
+use crate::storage::{StorageEngine, StorageOptions};
 use crate::types::Record;
 
 /// Configuration for an embedded LIVEN instance.
 /// All fields have sensible defaults for embedded use.
 #[derive(Debug, Clone)]
 pub struct LivenConfig {
-    /// Maximum number of concurrent streams. Default: 32.
+    /// Deprecated alias for [`LivenConfig::max_streams_per_namespace`].
+    /// Default: 1024 (the cap was previously 32).
     pub max_streams: usize,
+    /// Soft cap on distinct streams per namespace. `0` (default) means
+    /// "use `max_streams`". When non-zero it overrides `max_streams`.
+    pub max_streams_per_namespace: usize,
+    /// Maximum caller-key length in bytes. Default: 1024.
+    pub max_key_bytes: usize,
+    /// Maximum length of one namespace path component. Default: 256.
+    pub max_namespace_component_bytes: usize,
+    /// Optional per-namespace index RAM quota in megabytes. `None` (default)
+    /// applies only the global `max_index_ram_mb` budget.
+    pub max_namespace_index_ram_mb: Option<u64>,
     /// Maximum in-memory index size in megabytes. Default: 16.
     pub max_index_ram_mb: usize,
     /// Maximum segment file size in megabytes. Default: 16.
     pub max_segment_mb: usize,
+    /// On-disk segment format for newly created files. Default: 2.
+    /// `1` keeps writing headerless segments for one release.
+    pub format_version: u8,
+    /// How often to write an index snapshot, in seconds. `0` disables the
+    /// periodic snapshot thread (rollover/compaction/retention still snapshot).
+    /// Default: 600.
+    pub snapshot_interval_secs: u64,
     /// Maximum number of cached file descriptors. Default: 64.
     pub max_open_fds: usize,
     /// Broadcast channel capacity for real-time subscriptions. Default: 4096.
@@ -37,10 +55,32 @@ pub struct LivenConfig {
     pub commit_max_batch_size: usize,
     /// Index usage percentage at which the high-water metric flips. Default: 90.
     pub index_high_water_percent: u8,
+    /// Dedicated scan-decryption thread count. `0` (default) uses a
+    /// conservative auto value; scans never use Rayon's global pool.
+    pub scan_threads: usize,
     /// Fallback retention max-age in seconds. `0` disables retention.
     pub retention_default_secs: u64,
     /// Per-stream retention overrides in seconds.
     pub retention_streams: HashMap<String, u64>,
+    /// At-rest encryption mode. Default: `Off`. `On`/`Required` need the
+    /// `crypto` feature and a master key.
+    pub encryption_mode: crate::cipher::EncryptionMode,
+    /// Explicit master-key file. `None` uses the embedded default location
+    /// (which must not be inside the data directory).
+    pub encryption_master_key_path: Option<std::path::PathBuf>,
+    /// Allow the master key to live inside the data directory (discouraged).
+    pub encryption_allow_key_in_data_dir: bool,
+    /// Hide stream/key/namespace metadata inside the envelope as well, so keys
+    /// such as user IDs are not readable on disk. Default: true (applies when
+    /// encryption is on).
+    pub encrypt_metadata: bool,
+    /// Integrity manifest, content-hash verification and anchor settings.
+    /// Default: enabled at corruption-detection level.
+    pub integrity: crate::integrity::IntegrityOptions,
+    /// Directory for named backups and the backup shred ledger. Set it so a
+    /// shred is recorded where your backups live and restoring an older
+    /// backup keeps the tenant shredded. Default: `None`.
+    pub backup_root: Option<std::path::PathBuf>,
 }
 
 impl Default for LivenConfig {
@@ -53,9 +93,16 @@ impl Default for LivenConfig {
         };
 
         Self {
-            max_streams: 32,
+            max_streams: 1024,
+            max_streams_per_namespace: 0,
+            max_key_bytes: crate::storage::key::DEFAULT_MAX_KEY_BYTES,
+            max_namespace_component_bytes:
+                crate::storage::key::DEFAULT_MAX_NAMESPACE_COMPONENT_BYTES,
+            max_namespace_index_ram_mb: None,
             max_index_ram_mb,
             max_segment_mb: 16,
+            format_version: 2,
+            snapshot_interval_secs: 600,
             max_open_fds: 64,
             broadcast_capacity: 4096,
             compaction_threshold_segments: 4,
@@ -64,8 +111,15 @@ impl Default for LivenConfig {
             commit_drain_window_us: 5000,
             commit_max_batch_size: 2048,
             index_high_water_percent: 90,
+            scan_threads: 0,
             retention_default_secs: 0,
             retention_streams: HashMap::new(),
+            encryption_mode: crate::cipher::EncryptionMode::Off,
+            encryption_master_key_path: None,
+            encryption_allow_key_in_data_dir: false,
+            encrypt_metadata: true,
+            integrity: crate::integrity::IntegrityOptions::default(),
+            backup_root: None,
         }
     }
 }
@@ -81,6 +135,7 @@ impl Default for LivenConfig {
 /// db.query(r#"from("events").insert("e1", {type: "click"})"#)?;
 /// let results = db.query(r#"from("events") | filter(type == "click")"#)?;
 /// assert_eq!(results.len(), 1);
+/// drop(db); // close first: shutdown writes an integrity anchor
 /// let _ = std::fs::remove_dir_all(&dir);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
@@ -102,21 +157,64 @@ impl Liven {
         config: LivenConfig,
     ) -> crate::error::Result<Self> {
         let segment_size = config.max_segment_mb as u64 * 1024 * 1024;
+        let streams_per_namespace = if config.max_streams_per_namespace > 0 {
+            config.max_streams_per_namespace
+        } else {
+            config.max_streams
+        };
         // Supplying the limits up front lets recovery honour them, so a database
         // larger than the standalone defaults can be reopened (see
         // StorageEngine::new_with_limits).
-        let mut engine = StorageEngine::new_with_tuning(
-            path,
-            segment_size,
-            crate::storage::RecoveryMode::Default,
-            config.max_streams,
-            config.max_index_ram_mb as u64 * 1024 * 1024,
-            config.max_open_fds,
-            10_000,
-            config.broadcast_capacity,
-            config.commit_drain_window_us,
-            config.commit_max_batch_size,
-        )?;
+        let data_dir = path.as_ref().to_path_buf();
+        for issue in crate::security::inspect_permissions(&data_dir, &[]) {
+            tracing::warn!("{}", issue.message);
+        }
+        let options = StorageOptions::new(&data_dir)
+            .segment_size(segment_size)
+            .recovery_mode(crate::storage::RecoveryMode::Default)
+            .max_streams_per_namespace(streams_per_namespace)
+            .max_key_bytes(config.max_key_bytes)
+            .max_namespace_component_bytes(config.max_namespace_component_bytes)
+            .namespace_index_ram_mb(config.max_namespace_index_ram_mb)
+            .max_index_ram_bytes(config.max_index_ram_mb as u64 * 1024 * 1024)
+            .max_fds(config.max_open_fds)
+            .max_connections(10_000)
+            .broadcast_capacity(config.broadcast_capacity)
+            .commit_drain_window_us(config.commit_drain_window_us)
+            .commit_max_batch_size(config.commit_max_batch_size)
+            .format_version(config.format_version)
+            .scan_threads(config.scan_threads)
+            .integrity(config.integrity.clone());
+        #[cfg_attr(not(feature = "crypto"), allow(unused_mut))]
+        let mut options = match &config.backup_root {
+            Some(root) => options.backup_root(root.clone()),
+            None => options,
+        };
+
+        if config.encryption_mode.encrypts_writes() {
+            #[cfg(feature = "crypto")]
+            {
+                let key_cfg = crate::crypto::MasterKeyConfig {
+                    path: config.encryption_master_key_path.clone(),
+                    allow_master_key_in_data_dir: config.encryption_allow_key_in_data_dir,
+                    require_explicit_source: false,
+                };
+                let cipher = crate::crypto::open(&data_dir, &key_cfg)
+                    .map_err(|e| crate::error::LivenError::Encryption(e.to_string()))?;
+                options = options
+                    .encryption_mode(config.encryption_mode)
+                    .encrypt_metadata(config.encrypt_metadata)
+                    .cipher(Arc::new(cipher));
+            }
+            #[cfg(not(feature = "crypto"))]
+            {
+                return Err(crate::error::LivenError::Config(
+                    "encryption requires a build with the 'crypto' feature".to_string(),
+                ));
+            }
+        }
+
+        let mut engine = options.open()?;
         engine.set_max_scan_results(config.max_scan_results);
         engine.set_index_high_water_percent(config.index_high_water_percent);
         engine.set_default_retention(config.retention_default_secs.saturating_mul(1000));
@@ -125,9 +223,20 @@ impl Liven {
         }
         engine.compaction_threshold_segments = config.compaction_threshold_segments;
         engine.compaction_threshold_bytes = config.compaction_threshold_bytes;
-        Ok(Self {
-            engine: Arc::new(engine),
-        })
+        let engine = Arc::new(engine);
+        engine.start_snapshot_thread(Duration::from_secs(config.snapshot_interval_secs));
+        Ok(Self { engine })
+    }
+
+    /// Current integrity state (`disabled`, `bootstrapping`, `ready` or
+    /// `degraded`).
+    pub fn integrity_status(&self) -> crate::integrity::IntegrityStatus {
+        self.engine.integrity_status()
+    }
+
+    /// Manifest head `(event_seq, hash)`, or `None` when integrity is disabled.
+    pub fn integrity_head(&self) -> Option<(u64, [u8; 32])> {
+        self.engine.integrity_head()
     }
 
     /// Executes a LIVEN query string and returns matching records.
@@ -546,6 +655,29 @@ impl Liven {
         Arc::clone(&self.engine)
     }
 
+    /// A namespace-scoped handle (insert/get/upsert/delete/scan/list_keys).
+    /// Memories for an agent or user in `namespace` (stream `memories`). See
+    /// [`crate::memory`].
+    pub fn memory(&self, namespace: &[&str]) -> crate::memory::MemoryStore {
+        self.memory_in(namespace, crate::memory::DEFAULT_MEMORY_STREAM)
+    }
+
+    /// Memories in a named stream of `namespace`.
+    pub fn memory_in(&self, namespace: &[&str], stream: &str) -> crate::memory::MemoryStore {
+        crate::memory::MemoryStore::new(
+            Arc::clone(&self.engine),
+            namespace.iter().map(|s| (*s).to_string()).collect(),
+            stream,
+        )
+    }
+
+    pub fn namespace(&self, namespace: &[&str]) -> LivenNamespace {
+        LivenNamespace {
+            engine: Arc::clone(&self.engine),
+            namespace: namespace.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
     /// Returns current database metrics:
     /// `(ram_usage_bytes, disk_size_bytes, segment_count, stream_count)`
     pub fn metrics(&self) -> crate::error::Result<(u64, u64, u64, usize)> {
@@ -559,7 +691,44 @@ impl Liven {
         self.engine.compact()
     }
 
+    /// Write a consistent hot backup into `target` while writes continue.
+    ///
+    /// The backup takes a brief write barrier, then copies sealed segments, the
+    /// current active-segment prefix, the wrapped key registry, the integrity
+    /// manifest prefix, the newest snapshot at or below the cut and the shred
+    /// journal. Every copied file is re-hashed and the manifest is signed before
+    /// success is reported. See [`crate::backup`].
+    pub fn backup_to(
+        &self,
+        target: impl AsRef<Path>,
+        options: crate::backup::BackupOptions,
+    ) -> crate::error::Result<crate::backup::BackupReport> {
+        self.engine.backup_to(target, options)
+    }
+
     /// Sets or clears a per-stream retention max-age (milliseconds).
+    /// Crypto-shred `tenant` (the first namespace component): destroy its
+    /// encryption keys so its data can never be read again, purge its frames
+    /// from every segment, and record the shred in the backup shred ledger
+    /// (when a backup root is configured) so restoring an older backup keeps
+    /// it shredded. Irreversible. Needs encryption to be enabled.
+    pub fn shred_tenant(&self, tenant: &str) -> crate::error::Result<()> {
+        self.engine.shred_tenant(tenant)
+    }
+
+    /// Give `tenant` a new encryption key for new writes. Existing data stays
+    /// readable with the older keys, which [`Liven::shred_tenant`] also
+    /// destroys. Returns the new key index. Needs encryption to be enabled.
+    pub fn rotate_tenant_key(&self, tenant: &str) -> crate::error::Result<u32> {
+        self.engine.rotate_tenant_key(tenant)
+    }
+
+    /// Set (or with `None`, clear) the maximum age of records in `stream_name`
+    /// for this process. The setting lives in memory: it is not written to the
+    /// data directory, so set retention in [`LivenConfig::retention_streams`]
+    /// (or `liven.toml`) for it to apply after a restart. It applies to every
+    /// stream with this name, in every namespace. Expiry drops whole segments
+    /// once every record in them is older than the limit.
     pub fn set_stream_retention(&self, stream_name: &str, max_age_ms: Option<u64>) {
         self.engine.set_stream_retention(stream_name, max_age_ms);
     }
@@ -600,5 +769,101 @@ impl Liven {
                 }
             }
         });
+    }
+}
+
+/// A namespace-scoped view over an embedded [`Liven`] database.
+///
+/// Obtained from [`Liven::namespace`]. Values are `serde_json::Value` (as in the
+/// rest of the embedded API); results are `Vec<Record>` for parity with
+/// [`Liven`]'s convenience methods.
+pub struct LivenNamespace {
+    engine: Arc<StorageEngine>,
+    namespace: Vec<String>,
+}
+
+impl LivenNamespace {
+    /// The namespace path this handle operates on.
+    pub fn namespace(&self) -> &[String] {
+        &self.namespace
+    }
+
+    /// Exact index-RAM bytes currently charged to this namespace.
+    pub fn index_ram_bytes(&self) -> u64 {
+        self.engine
+            .namespace_counter(&self.namespace)
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn insert(
+        &self,
+        stream_name: impl Into<String>,
+        key: impl Into<String>,
+        value: serde_json::Value,
+    ) -> crate::error::Result<Vec<Record>> {
+        let rec = self.engine.insert_ns(
+            &self.namespace,
+            &stream_name.into(),
+            &key.into(),
+            crate::executor::json_to_datavalue(value),
+        )?;
+        Ok(vec![rec])
+    }
+
+    pub fn upsert(
+        &self,
+        stream_name: impl Into<String>,
+        key: impl Into<String>,
+        value: serde_json::Value,
+    ) -> crate::error::Result<Vec<Record>> {
+        let rec = self.engine.replace_ns(
+            &self.namespace,
+            &stream_name.into(),
+            &key.into(),
+            crate::executor::json_to_datavalue(value),
+        )?;
+        Ok(vec![rec])
+    }
+
+    pub fn delete(
+        &self,
+        stream_name: impl Into<String>,
+        key: impl Into<String>,
+    ) -> crate::error::Result<Vec<Record>> {
+        let rec = self.engine.append_ns(
+            &self.namespace,
+            &stream_name.into(),
+            &key.into(),
+            crate::types::DataValue::Null,
+            true,
+        )?;
+        Ok(vec![rec])
+    }
+
+    pub fn get(
+        &self,
+        stream_name: impl Into<String>,
+        key: impl Into<String>,
+    ) -> crate::error::Result<Vec<Record>> {
+        Ok(self
+            .engine
+            .get_ns(&self.namespace, &stream_name.into(), &key.into())?
+            .into_iter()
+            .collect())
+    }
+
+    /// Live records of one stream in this namespace.
+    pub fn scan(
+        &self,
+        stream_name: impl Into<String>,
+        max_records: usize,
+    ) -> crate::error::Result<Vec<Record>> {
+        self.engine
+            .scan_live_stream_ns(&self.namespace, &stream_name.into(), max_records)
+    }
+
+    pub fn list_keys(&self, stream_name: impl Into<String>) -> Vec<String> {
+        self.engine
+            .list_keys_ns(&self.namespace, &stream_name.into())
     }
 }

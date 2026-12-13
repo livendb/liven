@@ -218,6 +218,20 @@ pub enum Query {
     },
     ListStreams,
     Status,
+    /// Online hot backup into `<backup_root>/<name>` (admin only). The root is
+    /// configured on the engine; the query only names a subdirectory.
+    Backup {
+        name: String,
+    },
+    /// Crypto-shred a tenant (admin only): destroy its encryption keys, purge
+    /// its frames and record the shred in the backup shred ledger.
+    ShredTenant {
+        tenant: String,
+    },
+    /// Give a tenant a new data key for new writes (admin only).
+    RotateTenantKey {
+        tenant: String,
+    },
     /// Real-time subscription query: executes the pipeline historically
     /// then streams matching live records. Used via .listen() suffix.
     Listen {
@@ -247,6 +261,9 @@ impl Query {
             Query::PipelineDelete { .. } => "pipeline_delete",
             Query::ListStreams => "list_streams",
             Query::Status => "status",
+            Query::Backup { .. } => "backup",
+            Query::ShredTenant { .. } => "shred_tenant",
+            Query::RotateTenantKey { .. } => "rotate_tenant_key",
             Query::Listen { .. } => "listen",
             Query::Explain { .. } => "explain",
         }
@@ -343,6 +360,21 @@ impl Query {
             }
             Query::ListStreams => "streams()".to_string(),
             Query::Status => "status()".to_string(),
+            Query::Backup { name } => {
+                format!("backup({})", serde_json::Value::String(name.clone()))
+            }
+            Query::ShredTenant { tenant } => {
+                format!(
+                    "shred_tenant({})",
+                    serde_json::Value::String(tenant.clone())
+                )
+            }
+            Query::RotateTenantKey { tenant } => {
+                format!(
+                    "rotate_tenant_key({})",
+                    serde_json::Value::String(tenant.clone())
+                )
+            }
             Query::Listen { pipeline } => {
                 let base = Query::Pipeline(pipeline.clone()).to_dsl_string();
                 format!("{} .listen()", base)
@@ -540,6 +572,14 @@ pub struct Record {
     pub timestamp: i64,
     pub type_tag: u8,
     pub flags: u8,
+    /// Namespace path (`org → user → agent → session`).
+    ///
+    /// Deliberately **not** serialized on any wire surface yet: the native
+    /// MessagePack encoding is a positional array, so adding a field would
+    /// shift every following element and break existing clients. The field is
+    /// populated from payload v2 and exposed when the wire protocol is bumped.
+    #[serde(skip)]
+    pub namespace: Vec<String>,
     pub stream_name: String,
     pub key: crate::storage::key::StreamKey,
     pub value: DataValue,

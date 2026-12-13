@@ -4,10 +4,7 @@ use liven::types::DataValue;
 use tempfile::tempdir;
 
 fn count_prefix(e: &StorageEngine, prefix: &str) -> usize {
-    e.skipmap
-        .iter()
-        .filter(|x| x.key().starts_with(prefix))
-        .count()
+    e.list_keys(prefix.trim_end_matches(':')).len()
 }
 
 #[test]
@@ -60,7 +57,7 @@ fn skipmap_holds_only_the_latest_live_pointer_per_key() {
 }
 
 #[test]
-fn stream_prefix_is_ambiguous_when_names_contain_colon() {
+fn stream_prefix_is_unambiguous_when_names_contain_colon() {
     let dir = tempdir().unwrap();
     let engine = StorageEngine::new(dir.path(), 1 << 20).unwrap();
     engine
@@ -70,12 +67,13 @@ fn stream_prefix_is_ambiguous_when_names_contain_colon() {
         .append("a:b", "k1", DataValue::String("y".into()), false)
         .unwrap();
 
-    let keys = engine.list_keys("a"); // uses prefix "a:"
+    let keys = engine.list_keys("a");
     println!("PROBE RESULT: list_keys(\"a\") = {keys:?}");
-    assert!(keys.iter().any(|k| k == "k1"));
-    // Documents CURRENT behavior: the "a:" prefix also matches stream "a:b".
+    assert_eq!(keys, vec!["k1".to_string()]);
     assert!(
-        keys.iter().any(|k| k == "b:k1"),
-        "prefix 'a:' collides with stream 'a:b' (expected current behavior)"
+        !keys.iter().any(|k| k == "b:k1"),
+        "structured keys must not leak stream 'a:b' into stream 'a'"
     );
+    assert_eq!(engine.scan_live_stream("a", 10).unwrap().len(), 1);
+    assert_eq!(engine.scan_live_stream("a:b", 10).unwrap().len(), 1);
 }

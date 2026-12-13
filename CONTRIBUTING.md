@@ -15,7 +15,7 @@ For the full stack (including the web dashboard):
 
 ```bash
 cd ui && pnpm install --frozen-lockfile && pnpm build && cd ..
-cargo build --release
+cargo build --release --features full
 ```
 
 ## Development Workflow

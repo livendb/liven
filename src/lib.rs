@@ -31,17 +31,26 @@
     clippy::vec_init_then_push
 )]
 #![doc = include_str!("rust-crate-api.md")]
+pub mod backup;
+pub mod cipher;
 pub mod client;
 pub mod codec;
 pub mod config;
+#[cfg(feature = "crypto")]
+pub mod crypto;
 pub mod embed;
 pub mod error;
 pub mod executor;
 pub mod import_export;
+pub mod integrity;
+pub mod memory;
 pub mod parser;
 #[cfg(feature = "test-hooks")]
 mod power_loss;
+#[cfg(feature = "pqc")]
+pub mod pqc;
 pub mod query;
+pub mod restore;
 pub mod security;
 pub mod storage;
 pub mod sysinfo;

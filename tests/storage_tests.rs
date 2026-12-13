@@ -20,7 +20,8 @@ fn test_payload_serialization() {
 #[test]
 fn test_storage_engine_lifecycle() {
     let path = format!(
-        "./data_liven_test_{}",
+        "{}/data_liven_test_{}",
+        std::env::temp_dir().display(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -46,7 +47,7 @@ fn test_storage_engine_lifecycle() {
         .append("test_stream", "k2", DataValue::Int(100), false)
         .unwrap();
 
-    assert_eq!(engine.skipmap.len(), 2);
+    assert_eq!(engine.live_key_count(), 2);
 
     // 3. Point lookup
     let get_r1 = engine.get("test_stream", "k1").unwrap().unwrap();
@@ -69,13 +70,13 @@ fn test_storage_engine_lifecycle() {
         ),
     ];
     engine.append_batch(batch).unwrap();
-    assert_eq!(engine.skipmap.len(), 4);
+    assert_eq!(engine.live_key_count(), 4);
 
     // 5. Restart engine to verify recovery
     drop(engine);
 
     let engine_recovered = StorageEngine::new(&path, 1024 * 1024).unwrap();
-    assert_eq!(engine_recovered.skipmap.len(), 4);
+    assert_eq!(engine_recovered.live_key_count(), 4);
 
     let recovered_r1 = engine_recovered.get("test_stream", "k1").unwrap().unwrap();
     assert_eq!(recovered_r1.value, DataValue::String("v1".to_string()));
@@ -87,7 +88,7 @@ fn test_storage_engine_lifecycle() {
     engine_recovered
         .append("test_stream", "k1", DataValue::Null, true)
         .unwrap();
-    assert_eq!(engine_recovered.skipmap.len(), 3);
+    assert_eq!(engine_recovered.live_key_count(), 3);
     assert!(engine_recovered.get("test_stream", "k1").unwrap().is_none());
 
     // 7. Verify list_streams and list_keys
@@ -107,7 +108,8 @@ fn test_storage_engine_lifecycle() {
 #[test]
 fn test_compaction() {
     let path = format!(
-        "./data_liven_test_compaction_{}",
+        "{}/data_liven_test_compaction_{}",
+        std::env::temp_dir().display(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -271,16 +273,8 @@ fn test_file_descriptor_limits() {
         .unwrap(); // segment 3
 
     // Let's force load a file handle
-    let ptr1 = engine
-        .skipmap
-        .get(&"s1:k1".to_string())
-        .map(|e| *e.value())
-        .unwrap();
-    let ptr2 = engine
-        .skipmap
-        .get(&"s1:k2".to_string())
-        .map(|e| *e.value())
-        .unwrap();
+    let ptr1 = engine.pointer("s1", "k1").unwrap();
+    let ptr2 = engine.pointer("s1", "k2").unwrap();
 
     // Accessing ptr1 will load segment into cache
     let _ = engine.read_record(ptr1).unwrap();
@@ -526,9 +520,26 @@ fn test_recovery_torn_write_truncation() {
     if let Some(last_seg) = segment_files.last() {
         let seg_path = last_seg.path();
         let original_len = std::fs::metadata(&seg_path).unwrap().len();
-        assert!(original_len > 100, "Need enough data; got {}", original_len);
-        // Truncate to 50 bytes - guaranteed mid-frame with 3 records
-        let trunc_len = 50u64;
+        let bytes = std::fs::read(&seg_path).unwrap();
+        let start = if bytes.len() >= 64 && &bytes[..8] == b"LIVENv2\0" {
+            64usize
+        } else {
+            0
+        };
+        // Cut a few bytes into the *second* frame so the first frame survives.
+        let first_len = 26
+            + u32::from_be_bytes([
+                bytes[start + 18],
+                bytes[start + 19],
+                bytes[start + 20],
+                bytes[start + 21],
+            ]) as usize;
+        let trunc_len = (start + first_len + 5) as u64;
+        assert!(
+            trunc_len < original_len,
+            "Need at least two frames; got {} bytes",
+            original_len
+        );
         let file = std::fs::OpenOptions::new()
             .write(true)
             .open(&seg_path)
@@ -570,7 +581,7 @@ fn test_recovery_mid_file_corruption_skips_segment() {
 
     // Create multiple segments with small segment size
     {
-        let engine = StorageEngine::new(&path, 120).unwrap();
+        let engine = StorageEngine::new(&path, 200).unwrap();
         engine
             .append("stream_a", "a1", DataValue::Int(1), false)
             .unwrap();
@@ -596,10 +607,15 @@ fn test_recovery_mid_file_corruption_skips_segment() {
     if segment_files.len() >= 2 {
         let first_path = segment_files.first().unwrap().path();
         let mut data = std::fs::read(&first_path).unwrap();
-        if data.len() > 30 {
-            // Corrupt CRC bytes of first frame
-            data[22] ^= 0xFF;
-            data[23] ^= 0xFF;
+        let start = if data.len() >= 64 && &data[..8] == b"LIVENv2\0" {
+            64usize
+        } else {
+            0
+        };
+        if data.len() > start + 30 {
+            // Corrupt CRC bytes of the first frame
+            data[start + 22] ^= 0xFF;
+            data[start + 23] ^= 0xFF;
             std::fs::write(&first_path, &data).unwrap();
         }
     }

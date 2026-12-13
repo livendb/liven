@@ -2,7 +2,7 @@ use liven::executor::{
     apply_pipeline_stages_to_vec, compare_values, execute_query, extract_field, project_record,
 };
 use liven::parser::parse_query;
-use liven::storage::{RecoveryMode, StorageEngine};
+use liven::storage::{RecoveryMode, StorageEngine, StorageOptions};
 use liven::types::{DataValue, FilterExpr, Op, PipelineStage, Query, Record};
 
 #[test]
@@ -41,6 +41,7 @@ fn test_project_record() {
         timestamp: 12345,
         type_tag: 5,
         flags: 1,
+        namespace: Vec::new(),
         stream_name: "logs".to_string(),
         key: liven::storage::key::StreamKey::from_str_truncated("key1"),
         value: DataValue::String(
@@ -73,6 +74,7 @@ fn test_delete_trash_execution() {
             timestamp: 100,
             type_tag: 1,
             flags: 0x01, // Active key
+            namespace: Vec::new(),
             stream_name: "logs".to_string(),
             key: liven::storage::key::StreamKey::from_str_truncated("k1"),
             value: DataValue::Int(10),
@@ -82,6 +84,7 @@ fn test_delete_trash_execution() {
             timestamp: 200,
             type_tag: 0,
             flags: 0x02, // Deleted value (key tombstone)
+            namespace: Vec::new(),
             stream_name: "logs".to_string(),
             key: liven::storage::key::StreamKey::from_str_truncated("k2"),
             value: DataValue::Null,
@@ -91,6 +94,7 @@ fn test_delete_trash_execution() {
             timestamp: 300,
             type_tag: 0,
             flags: 0x04, // Trashed stream & values
+            namespace: Vec::new(),
             stream_name: "logs".to_string(),
             key: liven::storage::key::StreamKey::from_str_truncated("*"),
             value: DataValue::Null,
@@ -258,20 +262,23 @@ fn test_pipeline_delete_optimizations() {
 
 #[test]
 fn test_status_query() {
-    let temp_dir = format!("./data_test_status_{}", std::process::id());
-    let engine = StorageEngine::new_with_tuning(
-        &temp_dir,
-        1024 * 1024,
-        RecoveryMode::Default,
-        32,
-        16 * 1024 * 1024,
-        64,
-        500,
-        100,
-        5_000,
-        2_048,
-    )
-    .unwrap();
+    let temp_dir = format!(
+        "{}/data_test_status_{}",
+        std::env::temp_dir().display(),
+        std::process::id()
+    );
+    let engine = StorageOptions::new(&temp_dir)
+        .segment_size(1024 * 1024)
+        .recovery_mode(RecoveryMode::Default)
+        .max_streams(32)
+        .max_index_ram_bytes(16 * 1024 * 1024)
+        .max_fds(64)
+        .max_connections(500)
+        .broadcast_capacity(100)
+        .commit_drain_window_us(5_000)
+        .commit_max_batch_size(2_048)
+        .open()
+        .unwrap();
 
     let res = execute_query(&engine, &Query::Status).unwrap();
     assert_eq!(res.len(), 1);
@@ -382,6 +389,7 @@ fn test_correlate_discards_outside_window() {
         timestamp: 1000,
         type_tag: 5,
         flags: 0x01,
+        namespace: Vec::new(),
         stream_name: "transactions".to_string(),
         key: liven::storage::key::StreamKey::from_str_truncated("txn_1"),
         value: DataValue::String(r#"{"user_id": "u1"}"#.to_string()),
@@ -536,6 +544,7 @@ fn test_sequence_window_expired() {
         timestamp: 100,
         type_tag: 5,
         flags: 0x01,
+        namespace: Vec::new(),
         stream_name: "telemetry".to_string(),
         key: liven::storage::key::StreamKey::from_str_truncated("rec_1"),
         value: DataValue::String(r#"{"event": "cpu_spike"}"#.to_string()),
@@ -545,6 +554,7 @@ fn test_sequence_window_expired() {
         timestamp: 700,
         type_tag: 5,
         flags: 0x01,
+        namespace: Vec::new(),
         stream_name: "telemetry".to_string(),
         key: liven::storage::key::StreamKey::from_str_truncated("rec_2"),
         value: DataValue::String(r#"{"event": "memory_leak"}"#.to_string()),
@@ -593,6 +603,7 @@ fn test_sequence_out_of_order_no_false_match() {
         timestamp: 100,
         type_tag: 5,
         flags: 0x01,
+        namespace: Vec::new(),
         stream_name: "telemetry".to_string(),
         key: liven::storage::key::StreamKey::from_str_truncated("rec_1"),
         value: DataValue::String(r#"{"event": "memory_leak"}"#.to_string()),
@@ -602,6 +613,7 @@ fn test_sequence_out_of_order_no_false_match() {
         timestamp: 200,
         type_tag: 5,
         flags: 0x01,
+        namespace: Vec::new(),
         stream_name: "telemetry".to_string(),
         key: liven::storage::key::StreamKey::from_str_truncated("rec_2"),
         value: DataValue::String(r#"{"event": "cpu_spike"}"#.to_string()),
@@ -1069,7 +1081,7 @@ fn test_delete_key_write_lock_serialization() {
     // The key may or may not exist depending on last operation
     let final_state = engine.get("test", "k1").unwrap();
     // Just verify no panic and the result is coherent
-    let in_skipmap = engine.skipmap.contains_key("test:k1");
+    let in_skipmap = engine.contains_key("test", "k1");
     match final_state {
         Some(_) => assert!(in_skipmap, "If get() returns Some, key must be in SkipMap"),
         None => assert!(

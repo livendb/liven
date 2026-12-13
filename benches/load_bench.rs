@@ -15,7 +15,9 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(feature = "server")]
+use std::time::Duration;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const STREAM: &str = "bench";
 
@@ -383,10 +385,10 @@ fn cpu_model() -> String {
     {
         if let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo") {
             for line in cpuinfo.lines() {
-                if let Some(rest) = line.strip_prefix("model name") {
-                    if let Some((_, v)) = rest.split_once(':') {
-                        return v.trim().to_string();
-                    }
+                if let Some(rest) = line.strip_prefix("model name")
+                    && let Some((_, v)) = rest.split_once(':')
+                {
+                    return v.trim().to_string();
                 }
             }
         }
@@ -407,12 +409,11 @@ fn total_ram_mb() -> u64 {
     {
         if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
             for line in meminfo.lines() {
-                if let Some(rest) = line.strip_prefix("MemTotal:") {
-                    if let Some(kb) = rest.split_whitespace().next()
-                        && let Ok(kb) = kb.parse::<u64>()
-                    {
-                        return kb / 1024;
-                    }
+                if let Some(rest) = line.strip_prefix("MemTotal:")
+                    && let Some(kb) = rest.split_whitespace().next()
+                    && let Ok(kb) = kb.parse::<u64>()
+                {
+                    return kb / 1024;
                 }
             }
         }
@@ -625,7 +626,7 @@ fn run_insert(
         disk_bytes,
         rss_bytes: rss_bytes(),
         index_ram_bytes: engine.index_ram_bytes.load(Ordering::Relaxed),
-        skipmap_len: engine.skipmap.len(),
+        skipmap_len: engine.live_key_count(),
     }
 }
 
@@ -646,7 +647,7 @@ fn run_recover(
         rss_after_bytes: rss_bytes(),
         disk_segments,
         disk_bytes,
-        skipmap_len: engine.skipmap.len(),
+        skipmap_len: engine.live_key_count(),
     };
     Ok((engine, result))
 }
@@ -768,29 +769,45 @@ fn start_tcp_server(
             webui_port: 0,
             max_connections: 10_000,
             broadcast_capacity: 4096,
+            max_frame_mb: 64,
+            auth_timeout_secs: 10,
+            idle_timeout_secs: 0,
+            max_pending_connections: 256,
+            allow_insecure_transport: false,
+            cors_allowed_origins: Vec::new(),
         },
         storage: StorageConfig {
             data_directory: data_dir.to_string_lossy().into_owned(),
             max_segment_size_mb: args.segment_mb as usize,
             sync_mode: "always".to_string(),
+            format_version: 2,
+            snapshot_interval_secs: 600,
         },
         limits: LimitsConfig {
             max_concurrent_streams: 64,
+            max_streams_per_namespace: 0,
+            max_key_bytes: 1024,
+            max_namespace_component_bytes: 256,
+            max_namespace_index_ram_mb: None,
             max_open_file_descriptors: args.max_fds,
             max_index_ram_mb: args.max_index_ram_mb,
             max_segment_size_mb: args.segment_mb as usize,
             max_scan_results: 100_000,
 
             index_high_water_percent: 90,
+            scan_threads: 0,
         },
         security: SecurityConfig {
             mode: "none".to_string(),
             auth_key: None,
             master_key: None,
+            encryption: Default::default(),
             ztna: None,
         },
 
         retention: Default::default(),
+        integrity: Default::default(),
+        backup: Default::default(),
     };
 
     let handle = std::thread::spawn(move || {

@@ -21,7 +21,7 @@ COPY tests ./tests
 COPY --from=ui-builder /ui/dist ./ui/dist
 
 # Build release binary
-RUN cargo build --release --locked && \
+RUN cargo build --release --locked --features full && \
     strip target/release/liven
 
 # ── Runtime stage ──
@@ -37,9 +37,9 @@ RUN apt-get update -qq && \
 # Create LIVEN user and directories
 RUN groupadd -r liven && \
     useradd -r -g liven -d /var/lib/liven -s /sbin/nologin liven && \
-    mkdir -p /var/lib/liven /var/log/liven /etc/liven && \
-    chown -R liven:liven /var/lib/liven /var/log/liven && \
-    chmod 700 /var/lib/liven /var/log/liven
+    mkdir -p /var/lib/liven /var/lib/liven-anchor /var/log/liven /etc/liven && \
+    chown -R liven:liven /var/lib/liven /var/lib/liven-anchor /var/log/liven && \
+    chmod 700 /var/lib/liven /var/lib/liven-anchor /var/log/liven
 
 # Copy binary and config
 COPY --from=builder /app/target/release/liven /usr/local/bin/liven
@@ -47,6 +47,10 @@ COPY docker/liven.toml /etc/liven/liven.toml
 
 # Expose ports (db_port, webui_port)
 EXPOSE 43121 43120
+
+# Data and the external integrity anchor are separate volumes: the anchor must
+# outlive the container and live outside the data directory.
+VOLUME ["/var/lib/liven", "/var/lib/liven-anchor"]
 
 # Default config path and persistent working directory
 ENV LIVEN_CONFIG=/etc/liven/liven.toml

@@ -199,7 +199,7 @@ fn live_scan_reads_only_target_stream_frames() {
 
     // Sanity: the whole database really holds 50_500 frames.
     assert_eq!(
-        engine.skipmap.len(),
+        engine.live_key_count(),
         50_500,
         "expected 500 target + 50_000 filler live keys"
     );

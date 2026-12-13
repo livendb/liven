@@ -8,7 +8,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use liven::storage::{serialize_payload_into, StorageEngine};
+use liven::storage::{StorageEngine, serialize_payload_into};
 use liven::types::DataValue;
 use tempfile::tempdir;
 
@@ -62,7 +62,11 @@ fn assert_value(engine: &StorageEngine, key: &str, expected: &str) {
         .get(STREAM, key)
         .unwrap()
         .unwrap_or_else(|| panic!("key {key} missing"));
-    assert_eq!(rec.value, DataValue::String(expected.to_string()), "key {key} changed");
+    assert_eq!(
+        rec.value,
+        DataValue::String(expected.to_string()),
+        "key {key} changed"
+    );
 }
 
 /// A compacted segment with the highest file id must never become active,
@@ -89,7 +93,13 @@ fn active_segment_ignores_compacted_highest_file_id() {
 
     let engine = StorageEngine::new(dir.path(), SEG).unwrap();
     assert_eq!(engine.active_segment_id(), 1);
-    for (k, v) in [("a", "v1"), ("b", "v2"), ("c", "v3"), ("x", "vx"), ("y", "vy")] {
+    for (k, v) in [
+        ("a", "v1"),
+        ("b", "v2"),
+        ("c", "v3"),
+        ("x", "vx"),
+        ("y", "vy"),
+    ] {
         assert_value(&engine, k, v);
     }
 }
@@ -119,7 +129,7 @@ fn active_segment_is_torn_tail_with_highest_seq() {
     let dir = tempdir().unwrap();
     let torn = frame_bytes(4, "d", "v4");
     let cut = torn.len() / 2; // keep a complete header, truncate the payload
-    let frames = vec![
+    let frames = [
         frame_bytes(1, "a", "v1"),
         frame_bytes(2, "b", "v2"),
         frame_bytes(3, "c", "v3"),
@@ -145,5 +155,8 @@ fn active_segment_is_torn_tail_with_highest_seq() {
     for (k, v) in [("a", "v1"), ("b", "v2"), ("c", "v3")] {
         assert_value(&engine, k, v);
     }
-    assert!(engine.get(STREAM, "d").unwrap().is_none(), "torn frame d survived");
+    assert!(
+        engine.get(STREAM, "d").unwrap().is_none(),
+        "torn frame d survived"
+    );
 }

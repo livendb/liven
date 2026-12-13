@@ -63,7 +63,7 @@ case "${OS}" in
   *)
     echo "Unsupported OS: ${OS}"
     echo "LIVEN currently supports Linux and macOS."
-    echo "To build from source: cargo build --release"
+    echo "To build from source: cargo build --release --features full"
     exit 1
     ;;
 esac

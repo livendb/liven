@@ -172,6 +172,7 @@ if [ -w /usr/local/bin ] 2>/dev/null; then
   INSTALL_DIR="/usr/local/bin"
   CONFIG_DIR="/etc/liven"
   DATA_DIR="/var/lib/liven"
+  ANCHOR_DIR="/var/lib/liven-anchor"
   LOG_DIR="/var/log/liven"
   USE_SUDO=""
   SYSTEM_WIDE=true
@@ -180,6 +181,7 @@ else
   INSTALL_DIR="${HOME}/.liven/bin"
   CONFIG_DIR="${HOME}/.liven"
   DATA_DIR="${HOME}/.liven/data"
+  ANCHOR_DIR="${HOME}/.liven/anchor"
   LOG_DIR="${HOME}/.liven/logs"
   USE_SUDO=""
   SYSTEM_WIDE=false
@@ -214,6 +216,9 @@ $USE_SUDO mkdir -p "$LOG_DIR"
 $USE_SUDO chmod 700 "$LOG_DIR"
 $USE_SUDO mkdir -p "$DATA_DIR"
 $USE_SUDO chmod 700 "$DATA_DIR"
+# The external integrity anchor must live outside the data directory.
+$USE_SUDO mkdir -p "$ANCHOR_DIR"
+$USE_SUDO chmod 700 "$ANCHOR_DIR"
 
 # Install binary
 $USE_SUDO cp "$BINARY_PATH" "$INSTALL_DIR/liven"
@@ -234,6 +239,9 @@ webui_port = 43120
 
 [storage]
 data_directory = "$DATA_DIR"
+
+[integrity]
+external_anchor_path = "$ANCHOR_DIR/latest.anchor"
 
 [security]
 mode = "auth_key"
@@ -313,6 +321,9 @@ webui_port = 43120
 
 [storage]
 data_directory = "$DATA_DIR"
+
+[integrity]
+external_anchor_path = "$ANCHOR_DIR/latest.anchor"
 
 [security]
 mode = "none"

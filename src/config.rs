@@ -42,6 +42,43 @@ pub struct ServerConfig {
     pub max_connections: usize,
     #[serde(default = "default_broadcast_capacity")]
     pub broadcast_capacity: usize,
+    /// Largest frame the native protocol accepts, in MiB. A larger declared
+    /// length closes the connection before anything is buffered. Default: 64.
+    #[serde(default = "default_max_frame_mb")]
+    pub max_frame_mb: usize,
+    /// Seconds a new native connection has to authenticate (send `Connect` in
+    /// auth_key mode, finish the TLS handshake with mTLS). Default: 10.
+    #[serde(default = "default_auth_timeout_secs")]
+    pub auth_timeout_secs: u64,
+    /// Close an authenticated native connection after this many seconds
+    /// without a request. `0` (default) never closes idle connections.
+    #[serde(default)]
+    pub idle_timeout_secs: u64,
+    /// Connections allowed to be waiting for authentication at once; further
+    /// ones are closed immediately. Default: 256.
+    #[serde(default = "default_max_pending_connections")]
+    pub max_pending_connections: usize,
+    /// Allow a production server without TLS on the native port (the auth key
+    /// then travels in plain text). Only for deployments that terminate TLS in
+    /// front of LIVEN. Default: false.
+    #[serde(default)]
+    pub allow_insecure_transport: bool,
+    /// Browser origins allowed to call the HTTP API cross-origin. Empty
+    /// (default): same-origin only, which is what the bundled dashboard needs.
+    #[serde(default)]
+    pub cors_allowed_origins: Vec<String>,
+}
+
+fn default_max_frame_mb() -> usize {
+    64
+}
+
+fn default_auth_timeout_secs() -> u64 {
+    10
+}
+
+fn default_max_pending_connections() -> usize {
+    256
 }
 
 fn default_version() -> String {
@@ -62,6 +99,24 @@ pub struct StorageConfig {
     pub max_segment_size_mb: usize,
     #[serde(default = "default_sync_mode")]
     pub sync_mode: String,
+    /// On-disk segment format for files this process creates.
+    /// `2` (default) writes a versioned header; `1` is a one-release escape
+    /// hatch that keeps writing headerless segments. Both are always readable.
+    #[serde(default = "default_format_version")]
+    pub format_version: u8,
+    /// How often to write an index snapshot, in seconds. `0` disables the
+    /// periodic snapshot thread (snapshots are still written after rollover,
+    /// compaction and retention). Default: 600.
+    #[serde(default = "default_snapshot_interval_secs")]
+    pub snapshot_interval_secs: u64,
+}
+
+fn default_snapshot_interval_secs() -> u64 {
+    600
+}
+
+fn default_format_version() -> u8 {
+    2
 }
 
 fn default_sync_mode() -> String {
@@ -70,7 +125,23 @@ fn default_sync_mode() -> String {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LimitsConfig {
+    /// Deprecated alias for `max_streams_per_namespace`. Kept for one release:
+    /// when `max_streams_per_namespace` is `0`, this value is used.
     pub max_concurrent_streams: usize,
+    /// Soft cap on distinct streams per namespace. `0` means "use
+    /// `max_concurrent_streams`". The global index RAM budget is the hard bound.
+    #[serde(default)]
+    pub max_streams_per_namespace: usize,
+    /// Maximum caller-key length in bytes.
+    #[serde(default = "default_max_key_bytes")]
+    pub max_key_bytes: usize,
+    /// Maximum length of one namespace path component in bytes.
+    #[serde(default = "default_max_namespace_component_bytes")]
+    pub max_namespace_component_bytes: usize,
+    /// Optional per-namespace index RAM quota in megabytes. `None` = no
+    /// per-tenant limit (only the global index budget applies).
+    #[serde(default)]
+    pub max_namespace_index_ram_mb: Option<u64>,
     pub max_open_file_descriptors: usize,
     pub max_index_ram_mb: usize,
     pub max_segment_size_mb: usize,
@@ -79,16 +150,45 @@ pub struct LimitsConfig {
     /// Usage percentage at which the index high-water metric flips.
     #[serde(default = "default_index_high_water_percent")]
     pub index_high_water_percent: u8,
+    /// Dedicated scan-decryption thread count. `0` (default) uses a
+    /// conservative auto value. Never uses Rayon's global pool.
+    #[serde(default)]
+    pub scan_threads: usize,
 }
 
 fn default_limits() -> LimitsConfig {
     LimitsConfig {
-        max_concurrent_streams: 32,
+        max_concurrent_streams: 1024,
+        max_streams_per_namespace: 0,
+        max_key_bytes: default_max_key_bytes(),
+        max_namespace_component_bytes: default_max_namespace_component_bytes(),
+        max_namespace_index_ram_mb: None,
         max_open_file_descriptors: 64,
         max_index_ram_mb: 16,
         max_segment_size_mb: 16,
         max_scan_results: 100_000,
         index_high_water_percent: 90,
+        scan_threads: 0,
+    }
+}
+
+fn default_max_key_bytes() -> usize {
+    crate::storage::key::DEFAULT_MAX_KEY_BYTES
+}
+
+fn default_max_namespace_component_bytes() -> usize {
+    crate::storage::key::DEFAULT_MAX_NAMESPACE_COMPONENT_BYTES
+}
+
+impl LimitsConfig {
+    /// Resolve the effective per-namespace stream cap, honouring the deprecated
+    /// `max_concurrent_streams` alias when the new field is unset (`0`).
+    pub fn effective_max_streams_per_namespace(&self) -> usize {
+        if self.max_streams_per_namespace > 0 {
+            self.max_streams_per_namespace
+        } else {
+            self.max_concurrent_streams
+        }
     }
 }
 
@@ -123,8 +223,89 @@ fn default_ztna_enabled() -> bool {
 pub struct SecurityConfig {
     pub mode: String,
     pub auth_key: Option<AuthKeyConfig>,
+    /// Auth-key material (not the at-rest encryption master key).
     pub master_key: Option<String>,
+    #[serde(default)]
+    pub encryption: EncryptionConfig,
     pub ztna: Option<ZtnaConfig>,
+}
+
+/// At-rest encryption settings (Phase 1). `off` keeps plaintext writes;
+/// `on` encrypts new writes and reads both; `required` refuses to start without
+/// a key and reports any remaining plaintext frames.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct EncryptionConfig {
+    /// Key-provider backend: `local` (default) or `vault`.
+    #[serde(default = "default_encryption_provider")]
+    pub provider: String,
+    #[serde(default)]
+    pub vault: Option<VaultEncryptionConfig>,
+    /// `auto` (default), `off`, `on` or `required`. `auto` encrypts a brand-new
+    /// data folder (and keeps encrypting one that already has a key registry);
+    /// an existing plaintext folder stays plaintext. See
+    /// [`AppConfig::effective_encryption_mode`].
+    #[serde(default = "default_encryption_mode")]
+    pub mode: String,
+    /// Master-key file. If unset while encryption is on, `liven.toml` loading
+    /// uses `master.key` next to the config file (created on first start for a
+    /// brand-new data folder). `LIVEN_MASTER_KEY` takes precedence.
+    pub master_key_path: Option<String>,
+    /// Allow the master key to live inside the data directory (discouraged).
+    #[serde(default)]
+    pub allow_key_in_data_dir: bool,
+    /// Hide the stream/key/namespace metadata inside the envelope as well, so
+    /// keys such as user IDs are not readable on disk. Recovery then needs the
+    /// key to index these frames. Default: true.
+    #[serde(default = "default_encrypt_metadata")]
+    pub encrypt_metadata: bool,
+}
+
+fn default_encrypt_metadata() -> bool {
+    true
+}
+
+fn default_encryption_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_encryption_provider() -> String {
+    "local".to_string()
+}
+
+fn default_vault_mount() -> String {
+    "transit".to_string()
+}
+
+/// HashiCorp Vault Transit settings (`security.encryption.provider = "vault"`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct VaultEncryptionConfig {
+    /// Loopback `http://` or `unix://` (Vault Agent). Non-loopback http and
+    /// https are refused by this build.
+    pub address: String,
+    pub token: Option<String>,
+    /// Vault Agent token sink; re-read on 401/403.
+    pub token_file: Option<String>,
+    pub namespace: Option<String>,
+    #[serde(default = "default_vault_mount")]
+    pub mount: String,
+    pub key_name: String,
+    /// Local key used to MAC the key-registry manifest.
+    pub manifest_mac_key_path: Option<String>,
+    #[serde(default)]
+    pub allow_manifest_mac_key_in_data_dir: bool,
+}
+
+impl Default for EncryptionConfig {
+    fn default() -> Self {
+        Self {
+            provider: default_encryption_provider(),
+            vault: None,
+            mode: default_encryption_mode(),
+            master_key_path: None,
+            allow_key_in_data_dir: false,
+            encrypt_metadata: true,
+        }
+    }
 }
 
 /// Default security configuration for embedded mode.
@@ -137,7 +318,144 @@ fn embedded_security_default() -> SecurityConfig {
         mode: "none".to_string(),
         auth_key: None,
         master_key: None,
+        encryption: EncryptionConfig::default(),
         ztna: None,
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct IntegrityConfig {
+    /// Enable the append-only integrity manifest. Default: true.
+    #[serde(default = "default_integrity_enabled")]
+    pub enabled: bool,
+    /// `corruption` (hash chain + external anchors) or `tamper` (signed anchors).
+    #[serde(default = "default_integrity_level")]
+    pub level: String,
+    /// Write a signed anchor every N manifest events. Default: 1024.
+    #[serde(default = "default_integrity_anchor_interval")]
+    pub anchor_interval: u64,
+    /// Latest anchor stored outside the data directory. Mandatory in server mode.
+    pub external_anchor_path: Option<String>,
+    /// Refuse to start without an external anchor (server mode).
+    #[serde(default)]
+    pub require_external_anchor: bool,
+    /// Ed25519 signing key for tamper evidence. Must be outside the data directory.
+    pub signing_key_path: Option<String>,
+    /// Environment variable containing the signing key (raw/hex/base64).
+    pub signing_key_env: Option<String>,
+    /// Vault Transit `ed25519` key used to sign anchors. Uses
+    /// `security.encryption.vault` for the address/token/mount/namespace.
+    pub vault_signing_key: Option<String>,
+    /// Bootstrap existing directories in the background. Default: true.
+    #[serde(default = "default_integrity_bootstrap")]
+    pub bootstrap: bool,
+    /// `cheap` (chain, anchors, segment existence/length), `full` (also verify
+    /// every sealed content hash synchronously), or `off`.
+    #[serde(default = "default_integrity_verify_on_open")]
+    pub verify_on_open: String,
+    /// Run a background content-hash scrub. Default: true.
+    #[serde(default = "default_integrity_scrub")]
+    pub scrub: bool,
+    /// Warn and continue when the data directory is read-only. Default: true.
+    #[serde(default = "default_integrity_warn_read_only")]
+    pub warn_only_read_only: bool,
+}
+
+fn default_integrity_enabled() -> bool {
+    true
+}
+
+fn default_integrity_level() -> String {
+    "corruption".to_string()
+}
+
+fn default_integrity_anchor_interval() -> u64 {
+    1024
+}
+
+fn default_integrity_bootstrap() -> bool {
+    true
+}
+
+fn default_integrity_verify_on_open() -> String {
+    "cheap".to_string()
+}
+
+fn default_integrity_scrub() -> bool {
+    true
+}
+
+fn default_integrity_warn_read_only() -> bool {
+    true
+}
+
+impl Default for IntegrityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            level: default_integrity_level(),
+            anchor_interval: default_integrity_anchor_interval(),
+            external_anchor_path: None,
+            require_external_anchor: false,
+            signing_key_path: None,
+            signing_key_env: None,
+            vault_signing_key: None,
+            bootstrap: true,
+            verify_on_open: "cheap".to_string(),
+            scrub: true,
+            warn_only_read_only: true,
+        }
+    }
+}
+
+impl IntegrityConfig {
+    pub fn to_options(&self) -> Result<crate::integrity::IntegrityOptions, String> {
+        let level = crate::integrity::IntegrityLevel::parse(&self.level).ok_or_else(|| {
+            format!(
+                "integrity.level = '{}': use corruption or tamper",
+                self.level
+            )
+        })?;
+        if level == crate::integrity::IntegrityLevel::TamperEvidence
+            && self.signing_key_path.is_none()
+            && self.signing_key_env.is_none()
+            && self.vault_signing_key.is_none()
+        {
+            return Err(
+                "integrity.level = tamper requires a signing key path, env or vault_signing_key"
+                    .to_string(),
+            );
+        }
+        if self.anchor_interval == 0 {
+            return Err("integrity.anchor_interval must be greater than zero".to_string());
+        }
+        let verify_on_open = crate::integrity::VerifyOnOpen::parse(&self.verify_on_open)
+            .ok_or_else(|| {
+                format!(
+                    "integrity.verify_on_open = '{}': use cheap, full or off",
+                    self.verify_on_open
+                )
+            })?;
+        if self.require_external_anchor && self.external_anchor_path.is_none() {
+            return Err(
+                "integrity.require_external_anchor requires integrity.external_anchor_path"
+                    .to_string(),
+            );
+        }
+        Ok(crate::integrity::IntegrityOptions {
+            enabled: self.enabled,
+            level,
+            anchor_interval: self.anchor_interval,
+            external_anchor_path: self.external_anchor_path.as_ref().map(PathBuf::from),
+            require_external_anchor: self.require_external_anchor,
+            signing_key_path: self.signing_key_path.as_ref().map(PathBuf::from),
+            signing_key_env: self.signing_key_env.clone(),
+            vault_signing: None,
+            bootstrap: self.bootstrap,
+            verify_on_open,
+            scrub: self.scrub,
+            warn_only_read_only: self.warn_only_read_only,
+        })
     }
 }
 
@@ -178,9 +496,43 @@ pub struct AppConfig {
     pub security: SecurityConfig,
     #[serde(default)]
     pub retention: RetentionConfig,
+    #[serde(default)]
+    pub integrity: IntegrityConfig,
+    #[serde(default)]
+    pub backup: BackupConfig,
+}
+
+/// `[backup]`: online backups via the admin-only `backup("<name>")` query.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BackupConfig {
+    /// Directory that online backups are written under, each into
+    /// `<root>/<name>`. Empty (the default) disables online backups. Must not
+    /// overlap the data directory.
+    #[serde(default)]
+    pub root: String,
 }
 
 impl AppConfig {
+    /// Build the runtime integrity options, including Vault Transit signing
+    /// settings inherited from the encryption Vault block.
+    pub fn integrity_options(&self) -> Result<crate::integrity::IntegrityOptions, String> {
+        let mut options = self.integrity.to_options()?;
+        if let Some(key) = &self.integrity.vault_signing_key {
+            let vault = self.security.encryption.vault.as_ref().ok_or_else(|| {
+                "integrity.vault_signing_key requires security.encryption.vault".to_string()
+            })?;
+            options.vault_signing = Some(crate::integrity::VaultSigningConfig {
+                address: vault.address.clone(),
+                token: vault.token.clone(),
+                token_file: vault.token_file.as_ref().map(PathBuf::from),
+                namespace: vault.namespace.clone(),
+                mount: vault.mount.clone(),
+                key_name: key.clone(),
+            });
+        }
+        Ok(options)
+    }
+
     /// Loads config from the default liven.toml file path.
     /// Used by the server binary — reads liven.toml, liven.conf,
     /// and environment variables.
@@ -208,10 +560,20 @@ impl AppConfig {
             .set_default("server.webui_port", 43120)?
             .set_default("server.max_connections", 10000)?
             .set_default("server.broadcast_capacity", 4096)?
+            .set_default("server.max_frame_mb", 64)?
+            .set_default("server.auth_timeout_secs", 10)?
+            .set_default("server.idle_timeout_secs", 0)?
+            .set_default("server.max_pending_connections", 256)?
+            .set_default("server.allow_insecure_transport", false)?
+            .set_default("server.cors_allowed_origins", Vec::<String>::new())?
             .set_default("storage.data_directory", "./data")?
             .set_default("storage.max_segment_size_mb", 10)?
             .set_default("storage.sync_mode", "always")?
-            .set_default("limits.max_concurrent_streams", 32)?
+            .set_default("storage.format_version", 2)?
+            .set_default("limits.max_concurrent_streams", 1024)?
+            .set_default("limits.max_streams_per_namespace", 0)?
+            .set_default("limits.max_key_bytes", 1024)?
+            .set_default("limits.max_namespace_component_bytes", 256)?
             .set_default("limits.max_open_file_descriptors", 64)?
             .set_default("limits.max_index_ram_mb", 16)?
             .set_default("limits.max_segment_size_mb", 16)?
@@ -225,6 +587,13 @@ impl AppConfig {
             .set_default("retention.default_max_age_secs", 0)?
             .set_default("retention.check_interval_secs", 60)?
             .set_default("retention.streams", HashMap::<String, u64>::new())?
+            .set_default("integrity.enabled", true)?
+            .set_default("integrity.level", "corruption")?
+            .set_default("integrity.anchor_interval", 1024)?
+            .set_default("integrity.bootstrap", true)?
+            .set_default("integrity.verify_on_open", "cheap")?
+            .set_default("integrity.scrub", true)?
+            .set_default("integrity.warn_only_read_only", true)?
             // Layer 2: Read and parse local configurations
             .add_source(
                 File::from(std::path::Path::new("liven.toml"))
@@ -348,6 +717,59 @@ impl AppConfig {
                 }
             }
         }
+        if let Some(value) = config.security.encryption.master_key_path.as_mut() {
+            *value = resolve_path(&base_dir, value);
+        }
+        // Encryption on (explicitly or by `auto` for a new folder) with a local
+        // key and no key source: keep the master key next to the config file,
+        // outside the data folder. It is created on first start only for a
+        // brand-new data folder; an existing key registry with a missing key
+        // fails closed.
+        let env_master_key = std::env::var("LIVEN_MASTER_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        if config.effective_encryption_mode() != "off"
+            && config.security.encryption.provider == "local"
+            && config.security.encryption.master_key_path.is_none()
+            && env_master_key.is_none()
+        {
+            let key_path = base_dir.join("master.key");
+            tracing::info!(
+                "at-rest encryption is on; master key: {} (back this file up: without it the \
+                 data cannot be read)",
+                key_path.display()
+            );
+            config.security.encryption.master_key_path =
+                Some(key_path.to_string_lossy().to_string());
+        } else if config
+            .security
+            .encryption
+            .mode
+            .trim()
+            .eq_ignore_ascii_case("auto")
+            && config.effective_encryption_mode() == "off"
+            && cfg!(feature = "crypto")
+        {
+            tracing::warn!(
+                "data at rest in {} is not encrypted (it predates encryption-by-default). Set \
+                 security.encryption.mode = \"on\" to encrypt new writes",
+                config.storage.data_directory
+            );
+        }
+        if let Some(value) = config.integrity.external_anchor_path.as_mut() {
+            *value = resolve_path(&base_dir, value);
+        }
+        if let Some(value) = config.integrity.signing_key_path.as_mut() {
+            *value = resolve_path(&base_dir, value);
+        }
+        if let Some(vault) = config.security.encryption.vault.as_mut() {
+            if let Some(value) = vault.manifest_mac_key_path.as_mut() {
+                *value = resolve_path(&base_dir, value);
+            }
+            if let Some(value) = vault.token_file.as_mut() {
+                *value = resolve_path(&base_dir, value);
+            }
+        }
 
         // Key resolution order:
         // 1. LIVEN_SECURITY_MASTER_KEY
@@ -408,6 +830,66 @@ impl AppConfig {
                 self.storage.sync_mode
             ));
         }
+        if !matches!(self.storage.format_version, 1 | 2) {
+            return Err(format!(
+                "storage.format_version = {}: only 1 and 2 are supported",
+                self.storage.format_version
+            ));
+        }
+        self.integrity
+            .to_options()
+            .map_err(|e| format!("integrity: {e}"))?;
+        let encryption_mode = crate::cipher::EncryptionMode::parse(
+            &self.effective_encryption_mode(),
+        )
+        .ok_or_else(|| {
+            format!(
+                "security.encryption.mode = '{}': use auto, off, on or required",
+                self.security.encryption.mode
+            )
+        })?;
+        if encryption_mode.encrypts_writes() {
+            if self.storage.format_version == 1 {
+                return Err(
+                    "security.encryption.mode requires storage.format_version = 2".to_string(),
+                );
+            }
+            if !cfg!(feature = "crypto") {
+                return Err(
+                    "security.encryption.mode requires a build with the 'crypto' feature"
+                        .to_string(),
+                );
+            }
+            match self.security.encryption.provider.as_str() {
+                "local" => {}
+                "vault" => {
+                    let Some(vault) = self.security.encryption.vault.as_ref() else {
+                        return Err(
+                            "security.encryption.provider = 'vault' requires security.encryption.vault"
+                                .to_string(),
+                        );
+                    };
+                    if vault.key_name.trim().is_empty() {
+                        return Err("security.encryption.vault.key_name is required".to_string());
+                    }
+                    let addr = vault.address.trim();
+                    let loopback = addr.starts_with("http://127.0.0.1")
+                        || addr.starts_with("http://localhost")
+                        || addr.starts_with("http://[::1]")
+                        || addr.starts_with("unix://");
+                    if !loopback {
+                        return Err(format!(
+                            "security.encryption.vault.address = '{addr}': only loopback http:// or unix:// is supported"
+                        ));
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "security.encryption.provider = '{other}': use 'local' or 'vault'"
+                    ));
+                }
+            }
+        }
         let allow_insecure = matches!(
             std::env::var("LIVEN_ALLOW_INSECURE").as_deref(),
             Ok("1") | Ok("true")
@@ -421,10 +903,27 @@ impl AppConfig {
     /// Testable security validation. `allow_insecure` is the explicit override
     /// (normally `LIVEN_ALLOW_INSECURE=1`).
     pub fn validate_security_with(&self, allow_insecure: bool) -> Result<(), String> {
+        let production = self.server.environment.eq_ignore_ascii_case("production");
+        let tls = production && self.security.ztna.as_ref().is_some_and(|ztna| ztna.enabled);
+        // Without TLS the auth key crosses the network in plain text. In
+        // production that needs an explicit decision (TLS terminated in front).
+        if production && !tls && !self.server.allow_insecure_transport {
+            return Err(
+                "refusing to start in production without TLS: auth keys would travel in plain \
+                 text. Enable [security.ztna] (mTLS), or set server.allow_insecure_transport = \
+                 true if TLS is terminated in front of LIVEN."
+                    .to_string(),
+            );
+        }
+        if production && !tls {
+            tracing::warn!(
+                "production without TLS (server.allow_insecure_transport = true): auth keys travel \
+                 in plain text unless TLS is terminated in front of LIVEN"
+            );
+        }
         if self.security.mode != "none" {
             return Ok(());
         }
-        let production = self.server.environment.eq_ignore_ascii_case("production");
         let non_loopback = !is_loopback_host(&self.server.host);
         // Production + ZTNA enforces a client certificate on every native
         // connection, so mode=none is authenticated by mTLS rather than by an
@@ -472,27 +971,43 @@ impl AppConfig {
                 webui_port: 43120,
                 max_connections: 1,
                 broadcast_capacity,
+                max_frame_mb: 64,
+                auth_timeout_secs: 10,
+                idle_timeout_secs: 0,
+                max_pending_connections: 256,
+                allow_insecure_transport: false,
+                cors_allowed_origins: Vec::new(),
             },
             storage: StorageConfig {
                 data_directory: data_directory.to_string(),
                 max_segment_size_mb: max_segment_mb,
                 sync_mode: "always".to_string(),
+                format_version: 2,
+                snapshot_interval_secs: 600,
             },
             limits: LimitsConfig {
                 max_concurrent_streams: max_streams,
+                max_streams_per_namespace: 0,
+                max_key_bytes: default_max_key_bytes(),
+                max_namespace_component_bytes: default_max_namespace_component_bytes(),
+                max_namespace_index_ram_mb: None,
                 max_open_file_descriptors: max_open_fds,
                 max_index_ram_mb,
                 max_segment_size_mb: max_segment_mb,
                 max_scan_results: 100_000,
                 index_high_water_percent: 90,
+                scan_threads: 0,
             },
             security: SecurityConfig {
                 mode: "none".to_string(),
                 auth_key: None,
                 master_key: None,
+                encryption: EncryptionConfig::default(),
                 ztna: None,
             },
             retention: RetentionConfig::default(),
+            integrity: IntegrityConfig::default(),
+            backup: BackupConfig::default(),
         }
     }
 }
@@ -503,6 +1018,39 @@ fn auto_security_mode(environment: &str) -> &'static str {
         // Production and unknown environments default to the secure mode.
         _ => "auth_key",
     }
+}
+
+impl AppConfig {
+    /// `security.encryption.mode` with `auto` resolved against the data folder:
+    /// `on` when the folder is brand new (no segments yet) or already has a key
+    /// registry directory (`keys/`, created when encryption first opens it),
+    /// `off` for an existing plaintext folder, and `off` in a build
+    /// without the `crypto` feature or with `storage.format_version = 1`.
+    /// Explicit values are returned unchanged (lowercased).
+    pub fn effective_encryption_mode(&self) -> String {
+        let mode = self.security.encryption.mode.trim().to_ascii_lowercase();
+        if mode != "auto" {
+            return mode;
+        }
+        if !cfg!(feature = "crypto") || self.storage.format_version == 1 {
+            return "off".to_string();
+        }
+        let data = Path::new(&self.storage.data_directory);
+        if data.join("keys").is_dir() || !has_segments(data) {
+            "on".to_string()
+        } else {
+            "off".to_string()
+        }
+    }
+}
+
+/// True when `dir` holds at least one `.liven` segment file.
+fn has_segments(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries
+            .filter_map(|e| e.ok())
+            .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("liven"))
+    })
 }
 
 fn file_mentions(path: &std::path::Path, needle: &str) -> bool {
@@ -807,5 +1355,23 @@ mod path_resolution_tests {
         );
 
         assert!(!data.join("liven.key").exists());
+    }
+}
+
+#[cfg(test)]
+mod snapshot_config_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_interval_defaults_to_600_and_zero_disables() {
+        let cfg: StorageConfig =
+            serde_json::from_str(r#"{"data_directory":"./d","max_segment_size_mb":16}"#).unwrap();
+        assert_eq!(cfg.snapshot_interval_secs, 600);
+
+        let cfg: StorageConfig = serde_json::from_str(
+            r#"{"data_directory":"./d","max_segment_size_mb":16,"snapshot_interval_secs":0}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.snapshot_interval_secs, 0);
     }
 }

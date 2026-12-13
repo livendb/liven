@@ -151,6 +151,7 @@ fn test_vector_filter_execution() {
             timestamp: 1000,
             type_tag: 8, // Vector
             flags: 0x01,
+            namespace: Vec::new(),
             stream_name: "vectors".to_string(),
             key: StreamKey::from_str_truncated("rec1"),
             value: DataValue::Vector(vec![1, 2, 3]), // exact match with query vector
@@ -160,6 +161,7 @@ fn test_vector_filter_execution() {
             timestamp: 1001,
             type_tag: 8,
             flags: 0x01,
+            namespace: Vec::new(),
             stream_name: "vectors".to_string(),
             key: StreamKey::from_str_truncated("rec2"),
             value: DataValue::Vector(vec![-1, -2, -3]), // opposite vector

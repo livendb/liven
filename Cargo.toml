@@ -1,6 +1,6 @@
 [package]
 name = "liven"
-version = "0.1.4"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "LIVEN is a fast, lightweight database built to capture, store, and stream data in real time."
@@ -36,8 +36,12 @@ name = "liven"
 path = "src/main.rs"
 
 [features]
-default = ["full"]
-full = ["server", "tui"]
+# The default build is the pure-Rust embedded set. Server, TUI and TLS are
+# opt-in so `liven` as a library does not compile any C (aws-lc-sys).
+# Use `--features full` for the server binary: it is what releases, the
+# Docker image and `cargo install liven --features full` ship.
+default = ["integrity"]
+full = ["server", "tui", "tls", "integrity", "crypto", "pqc"]
 # Test-only crash injection and power-loss simulation hooks. OFF in release
 # binaries: without it, no env reads and no hot-path checks are compiled in.
 # Enabled automatically for `cargo test` and `cargo bench` through the self
@@ -52,6 +56,25 @@ server = [
 ]
 tui = ["dep:ratatui", "dep:crossterm"]
 tls = ["dep:tokio-rustls", "dep:rustls-pemfile", "dep:x509-parser"]
+# Integrity manifest signing (Phase 2). Pure-Rust Ed25519.
+integrity = ["dep:ed25519-dalek"]
+# At-rest encryption (Phase 1). Pure-Rust crypto only.
+crypto = [
+    "dep:chacha20poly1305",
+    "dep:hkdf",
+    "dep:sha2",
+    "dep:zeroize",
+    "dep:rand_chacha",
+]
+# Optional post-quantum primitives (hybrid X25519+ML-KEM-768 and
+# Ed25519+ML-DSA-65). Pure Rust; off by default.
+pqc = [
+    "crypto",
+    "dep:ml-kem",
+    "dep:ml-dsa",
+    "dep:x25519-dalek",
+    "dep:ed25519-dalek",
+]
 
 
 [dependencies]
@@ -68,15 +91,28 @@ rmp-serde = "1.3.0"
 crc32fast = "1.4.2"
 thiserror = "1"
 fs2 = "0.4.3"
-csv = "1.3.0"
 futures-util = { version = "0.3.30", features = ["sink"] }
 nom = "7.1.3"
 tracing = "0.1.40"
 tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
 rand = "0.8.5"
 config = { version = "0.14.0", features = ["toml"] }
-blake3 = "1.5"
+blake3 = { version = "1.5", features = ["pure"] }
 base64 = "0.22.0"
+rayon = "1.10"
+
+# At-rest encryption (feature = "crypto"); all RustCrypto, pure Rust.
+chacha20poly1305 = { version = "0.10", optional = true }
+hkdf = { version = "0.12", optional = true }
+sha2 = { version = "0.10", optional = true }
+zeroize = { version = "1", optional = true }
+rand_chacha = { version = "0.3", optional = true }
+
+# Post-quantum (feature = "pqc"); RustCrypto / dalek, pure Rust.
+ml-kem = { version = "0.3", optional = true, default-features = false, features = ["alloc", "getrandom"] }
+ml-dsa = { version = "0.1", optional = true, default-features = false, features = ["alloc", "getrandom"] }
+x25519-dalek = { version = "3", optional = true, features = ["static_secrets"] }
+ed25519-dalek = { version = "3", optional = true, features = ["signature"] }
 
 # Server only
 axum = { version = "0.7.5", features = ["ws"], optional = true }
@@ -120,6 +156,18 @@ harness = false
 
 [[bench]]
 name = "write_path_bench"
+harness = false
+
+[[bench]]
+name = "crypto_bench"
+harness = false
+
+[[bench]]
+name = "integrity_bench"
+harness = false
+
+[[bench]]
+name = "backup_bench"
 harness = false
 
 [package.metadata.deb]

@@ -579,7 +579,17 @@ fn parse_window_stage(input: &str) -> IResult<&str, PipelineStage> {
         char(')'),
     )(input)?;
 
-    let duration_ms = duration_str.parse::<u64>().unwrap();
+    // A number too large for u64/i64, or a zero-length window, is a parse error
+    // (not a panic: release builds abort on panic).
+    let duration_ms = match duration_str.parse::<u64>() {
+        Ok(ms) if ms > 0 && ms <= i64::MAX as u64 => ms,
+        _ => {
+            return Err(nom::Err::Failure(nom::error::Error::new(
+                input,
+                nom::error::ErrorKind::Verify,
+            )));
+        }
+    };
     let strategy = match strategy_str.to_lowercase().as_str() {
         "count" => AggregateStrategy::Count,
         "sum" => AggregateStrategy::Sum,
@@ -605,7 +615,9 @@ fn parse_window_stage(input: &str) -> IResult<&str, PipelineStage> {
 fn parse_limit_stage(input: &str) -> IResult<&str, PipelineStage> {
     let (input, _) = tag("limit")(input)?;
     let (input, count_str) = delimited(char('('), ws(digit1), char(')'))(input)?;
-    let count = count_str.parse::<usize>().unwrap();
+    let count = count_str.parse::<usize>().map_err(|_| {
+        nom::Err::Failure(nom::error::Error::new(input, nom::error::ErrorKind::Digit))
+    })?;
     Ok((input, PipelineStage::Limit { count }))
 }
 
@@ -942,8 +954,9 @@ pub fn parse_query(input: &str) -> Result<Query, String> {
     if trimmed.starts_with("explain(") && trimmed.ends_with(')') {
         let inner_str = trimmed["explain(".len()..trimmed.len() - 1].trim();
         // Strip surrounding quotes if present
-        let query_str = if (inner_str.starts_with('"') && inner_str.ends_with('"'))
-            || (inner_str.starts_with('\'') && inner_str.ends_with('\''))
+        let query_str = if inner_str.len() >= 2
+            && ((inner_str.starts_with('"') && inner_str.ends_with('"'))
+                || (inner_str.starts_with('\'') && inner_str.ends_with('\'')))
         {
             &inner_str[1..inner_str.len() - 1]
         } else {
@@ -953,6 +966,42 @@ pub fn parse_query(input: &str) -> Result<Query, String> {
         return Ok(Query::Explain {
             inner_query: Box::new(inner_query),
         });
+    }
+
+    // backup("name") — online hot backup into the engine's backup root.
+    if trimmed.starts_with("backup")
+        && let Ok((remaining, name)) = delimited(
+            tuple((tag("backup"), ws(char('(')))),
+            ws(parse_string_or_ident),
+            char(')'),
+        )(trimmed)
+        && remaining.trim().is_empty()
+    {
+        return Ok(Query::Backup { name });
+    }
+
+    // shred_tenant("acme") — crypto-shred a tenant (admin only).
+    if trimmed.starts_with("shred_tenant")
+        && let Ok((remaining, tenant)) = delimited(
+            tuple((tag("shred_tenant"), ws(char('(')))),
+            ws(parse_string_or_ident),
+            char(')'),
+        )(trimmed)
+        && remaining.trim().is_empty()
+    {
+        return Ok(Query::ShredTenant { tenant });
+    }
+
+    // rotate_tenant_key("acme") — new data key for new writes (admin only).
+    if trimmed.starts_with("rotate_tenant_key")
+        && let Ok((remaining, tenant)) = delimited(
+            tuple((tag("rotate_tenant_key"), ws(char('(')))),
+            ws(parse_string_or_ident),
+            char(')'),
+        )(trimmed)
+        && remaining.trim().is_empty()
+    {
+        return Ok(Query::RotateTenantKey { tenant });
     }
 
     if trimmed == "streams"
@@ -999,10 +1048,10 @@ pub fn parse_query(input: &str) -> Result<Query, String> {
     let mut paren_depth = 0;
     let mut brace_depth = 0;
     let mut in_quotes = false;
-    let chars: Vec<char> = trimmed.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
+    // `dot_index` is a byte offset into `trimmed` (it is used to slice it), so
+    // walk byte positions, not char positions: non-ASCII text before the dot
+    // would otherwise split mid-character and panic.
+    for (i, c) in trimmed.char_indices() {
         if c == '"' {
             in_quotes = !in_quotes;
         } else if !in_quotes {
@@ -1014,7 +1063,7 @@ pub fn parse_query(input: &str) -> Result<Query, String> {
                 '{' => brace_depth += 1,
                 '}' => brace_depth -= 1,
                 '.' if bracket_depth == 0 && paren_depth == 0 && brace_depth == 0 => {
-                    let rest: String = chars[i..].iter().collect();
+                    let rest = &trimmed[i..];
                     if rest.starts_with(".update")
                         || rest.starts_with(".delete")
                         || rest.starts_with(".empty")
@@ -1028,7 +1077,6 @@ pub fn parse_query(input: &str) -> Result<Query, String> {
                 _ => {}
             }
         }
-        i += 1;
     }
 
     if let Some(idx) = dot_index {

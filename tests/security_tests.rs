@@ -104,21 +104,34 @@ async fn test_auth_key_handshake_lifecycle() {
             webui_port: port - 1,
             max_connections: 10000,
             broadcast_capacity: 4096,
+            max_frame_mb: 64,
+            auth_timeout_secs: 10,
+            idle_timeout_secs: 0,
+            max_pending_connections: 256,
+            allow_insecure_transport: false,
+            cors_allowed_origins: Vec::new(),
         },
         storage: StorageConfig {
             data_directory: test_dir.to_string_lossy().to_string(),
             max_segment_size_mb: 10,
 
             sync_mode: "always".to_string(),
+            format_version: 2,
+            snapshot_interval_secs: 600,
         },
         limits: LimitsConfig {
             max_concurrent_streams: 10,
+            max_streams_per_namespace: 0,
+            max_key_bytes: 1024,
+            max_namespace_component_bytes: 256,
+            max_namespace_index_ram_mb: None,
             max_open_file_descriptors: 10,
             max_index_ram_mb: 10,
             max_segment_size_mb: 10,
             max_scan_results: 100_000,
 
             index_high_water_percent: 90,
+            scan_threads: 0,
         },
         security: SecurityConfig {
             mode: "auth_key".to_string(),
@@ -127,10 +140,13 @@ async fn test_auth_key_handshake_lifecycle() {
                 allow_local_auto_generation: true,
             }),
             master_key: Some(master_key_str.to_string()),
+            encryption: Default::default(),
             ztna: None,
         },
 
         retention: Default::default(),
+        integrity: Default::default(),
+        backup: Default::default(),
     };
 
     // Spin up storage engine
@@ -183,9 +199,17 @@ async fn test_auth_key_handshake_lifecycle() {
 
     let mut client = client_res.unwrap();
 
-    // Perform simple query to verify communication works
-    let query_res = client.query("select 1").await;
+    // A valid read query succeeds over the authenticated native wire.
+    let query_res = client.query("status()").await;
     assert!(query_res.is_ok());
+
+    // A query that fails to parse is reported as a structured Err frame, not a
+    // synthetic record in a fake "error" stream (Phase 0, step 7).
+    let bad_query = client.query("select 1").await;
+    assert!(
+        bad_query.is_err(),
+        "an unparseable query must return an Err frame"
+    );
 
     // Attempt to connect with an invalid key and ensure it gets rejected
     let invalid_client_res = LivenClient::connect_with_auth_mode(
@@ -230,21 +254,34 @@ async fn test_rest_auth_key_challenge_login_lifecycle() {
             webui_port,
             max_connections: 10000,
             broadcast_capacity: 4096,
+            max_frame_mb: 64,
+            auth_timeout_secs: 10,
+            idle_timeout_secs: 0,
+            max_pending_connections: 256,
+            allow_insecure_transport: false,
+            cors_allowed_origins: Vec::new(),
         },
         storage: StorageConfig {
             data_directory: test_dir.to_string_lossy().to_string(),
             max_segment_size_mb: 10,
 
             sync_mode: "always".to_string(),
+            format_version: 2,
+            snapshot_interval_secs: 600,
         },
         limits: LimitsConfig {
             max_concurrent_streams: 10,
+            max_streams_per_namespace: 0,
+            max_key_bytes: 1024,
+            max_namespace_component_bytes: 256,
+            max_namespace_index_ram_mb: None,
             max_open_file_descriptors: 10,
             max_index_ram_mb: 10,
             max_segment_size_mb: 10,
             max_scan_results: 100_000,
 
             index_high_water_percent: 90,
+            scan_threads: 0,
         },
         security: SecurityConfig {
             mode: "auth_key".to_string(),
@@ -253,10 +290,13 @@ async fn test_rest_auth_key_challenge_login_lifecycle() {
                 allow_local_auto_generation: true,
             }),
             master_key: Some(master_key_str.to_string()),
+            encryption: Default::default(),
             ztna: None,
         },
 
         retention: Default::default(),
+        integrity: Default::default(),
+        backup: Default::default(),
     };
 
     // Spin up storage engine
@@ -648,24 +688,38 @@ async fn test_session_role_downgrade_takes_effect_immediately() {
             webui_port,
             max_connections: 100,
             broadcast_capacity: 10,
+            max_frame_mb: 64,
+            auth_timeout_secs: 10,
+            idle_timeout_secs: 0,
+            max_pending_connections: 256,
+            allow_insecure_transport: false,
+            cors_allowed_origins: Vec::new(),
         },
         storage: StorageConfig {
             data_directory: test_dir.to_string_lossy().to_string(),
             max_segment_size_mb: 10,
             sync_mode: "always".to_string(),
+            format_version: 2,
+            snapshot_interval_secs: 600,
         },
         limits: LimitsConfig {
             max_concurrent_streams: 10,
+            max_streams_per_namespace: 0,
+            max_key_bytes: 1024,
+            max_namespace_component_bytes: 256,
+            max_namespace_index_ram_mb: None,
             max_open_file_descriptors: 10,
             max_index_ram_mb: 10,
             max_segment_size_mb: 10,
             max_scan_results: 100_000,
 
             index_high_water_percent: 90,
+            scan_threads: 0,
         },
         security: SecurityConfig {
             mode: "auth_key".to_string(),
             master_key: Some(master_key_str.to_string()),
+            encryption: Default::default(),
             ztna: None,
             auth_key: Some(AuthKeyConfig {
                 system_stream: "auth_keys".to_string(),
@@ -674,6 +728,8 @@ async fn test_session_role_downgrade_takes_effect_immediately() {
         },
 
         retention: Default::default(),
+        integrity: Default::default(),
+        backup: Default::default(),
     };
 
     let engine =

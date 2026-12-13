@@ -18,14 +18,57 @@ pub enum LivenFrame {
     Vector(Vec<i8>),
 }
 
-#[derive(Default)]
+/// Default cap on one decoded frame (64 MiB). The server applies
+/// `server.max_frame_mb`; clients use [`CLIENT_MAX_FRAME_LEN`].
+pub const DEFAULT_MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
+/// Cap on one frame a client decodes (server responses can be large scans).
+pub const CLIENT_MAX_FRAME_LEN: usize = 1024 * 1024 * 1024;
+
+/// Version byte every current encoder writes.
+const PROTOCOL_V1: u8 = 0x01;
+
 pub struct LivenCodec {
     pub is_client: bool,
+    max_frame_len: usize,
+}
+
+impl Default for LivenCodec {
+    fn default() -> Self {
+        Self::new(false)
+    }
 }
 
 impl LivenCodec {
     pub fn new(is_client: bool) -> Self {
-        Self { is_client }
+        Self {
+            is_client,
+            max_frame_len: if is_client {
+                CLIENT_MAX_FRAME_LEN
+            } else {
+                DEFAULT_MAX_FRAME_LEN
+            },
+        }
+    }
+
+    /// Reject any frame whose declared length exceeds `max` bytes, before
+    /// buffering it.
+    pub fn with_max_frame_len(mut self, max: usize) -> Self {
+        self.max_frame_len = max.max(1);
+        self
+    }
+
+    pub fn max_frame_len(&self) -> usize {
+        self.max_frame_len
+    }
+
+    fn too_large(&self, len: usize) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "frame of {len} bytes exceeds the {} byte limit",
+                self.max_frame_len
+            ),
+        )
     }
 }
 
@@ -38,49 +81,49 @@ impl Decoder for LivenCodec {
             return Ok(None);
         }
 
-        // Distinguish protocol versions by the first byte:
-        // - v0 (legacy): frame starts with a 4-byte big-endian length.
-        //   A length byte of 0x00 or 0x01 with first byte < 4 means the length
-        //   would be impossibly small, so this heuristic treats 0x00/0x01 as v1.
-        // - v1: frame starts with [version: u8][length: u32 big-endian]...
-        let is_v1 = src[0] == 0x00 || src[0] == 0x01;
-
-        if is_v1 {
-            // Version 1: [version: u8][length: u32][discriminator: u8][payload]
-            if src.len() < 5 {
-                return Ok(None);
+        // The first byte tells the versions apart:
+        // - 0x01: v1, `[version=0x01][length: u32 BE][discriminator][payload]`.
+        //   Every current encoder writes this.
+        // - 0x00: legacy v0, `[length: u32 BE][discriminator][payload]` with a
+        //   length below 16 MiB (its high byte is 0x00).
+        // - anything else: not a frame this server understands (a v0 frame of
+        //   16 MiB or more cannot be told apart from v1 and is not supported).
+        let (header_len, len) = match src[0] {
+            PROTOCOL_V1 => {
+                if src.len() < 5 {
+                    return Ok(None);
+                }
+                let mut len_bytes = [0u8; 4];
+                len_bytes.copy_from_slice(&src[1..5]);
+                (5usize, u32::from_be_bytes(len_bytes) as usize)
             }
-            let _version = src[0];
-            let mut len_bytes = [0u8; 4];
-            len_bytes.copy_from_slice(&src[1..5]);
-            let len = u32::from_be_bytes(len_bytes) as usize;
-
-            if src.len() < 5 + len {
-                src.reserve(5 + len - src.len());
-                return Ok(None);
+            0x00 => {
+                if src.len() < 4 {
+                    return Ok(None);
+                }
+                let mut len_bytes = [0u8; 4];
+                len_bytes.copy_from_slice(&src[..4]);
+                (4usize, u32::from_be_bytes(len_bytes) as usize)
             }
-
-            src.advance(5);
-            let data = src.split_to(len);
-            Self::decode_frame(data)
-        } else {
-            // Version 0 (legacy): [length: u32][discriminator: u8][payload]
-            if src.len() < 4 {
-                return Ok(None);
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unknown protocol version byte 0x{other:02x}"),
+                ));
             }
-            let mut len_bytes = [0u8; 4];
-            len_bytes.copy_from_slice(&src[..4]);
-            let len = u32::from_be_bytes(len_bytes) as usize;
+        };
 
-            if src.len() < 4 + len {
-                src.reserve(4 + len - src.len());
-                return Ok(None);
-            }
-
-            src.advance(4);
-            let data = src.split_to(len);
-            Self::decode_frame(data)
+        // Check the declared length before reserving or buffering anything.
+        if len > self.max_frame_len {
+            return Err(self.too_large(len));
         }
+        if src.len() < header_len + len {
+            src.reserve(header_len + len - src.len());
+            return Ok(None);
+        }
+        src.advance(header_len);
+        let data = src.split_to(len);
+        Self::decode_frame(data)
     }
 }
 
@@ -122,6 +165,18 @@ impl LivenCodec {
     }
 }
 
+/// The length field is a u32: refuse a payload it cannot describe instead of
+/// writing a truncated length.
+fn check_encodable(payload_len: usize) -> io::Result<()> {
+    if payload_len > u32::MAX as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("frame payload of {payload_len} bytes does not fit the u32 length field"),
+        ));
+    }
+    Ok(())
+}
+
 impl Encoder<LivenFrame> for LivenCodec {
     type Error = io::Error;
 
@@ -132,6 +187,7 @@ impl Encoder<LivenFrame> for LivenCodec {
             LivenFrame::Vector(vec) => {
                 // payload = discriminator byte (0x03) + one byte per element
                 let payload_len = 1 + vec.len();
+                check_encodable(payload_len)?;
                 dst.reserve(5 + payload_len);
                 dst.extend_from_slice(&[0x01]);
                 dst.extend_from_slice(&(payload_len as u32).to_be_bytes());
@@ -148,6 +204,7 @@ impl Encoder<LivenFrame> for LivenCodec {
                 let serialized = rmp_serde::to_vec(&other)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                 let payload_len = 1 + serialized.len();
+                check_encodable(payload_len)?;
                 dst.reserve(5 + payload_len);
                 dst.extend_from_slice(&[0x01]);
                 dst.extend_from_slice(&(payload_len as u32).to_be_bytes());

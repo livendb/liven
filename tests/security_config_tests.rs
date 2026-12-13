@@ -44,10 +44,12 @@ fn test_insecure_security_mode_is_refused() {
 
     config.server.environment = "production".to_string();
     config.server.host = "127.0.0.1".to_string();
+    config.server.allow_insecure_transport = true;
     assert!(
         config.validate_security_with(false).is_err(),
         "production + mode none must be refused"
     );
+    config.server.allow_insecure_transport = false;
 
     // Production + ZTNA is authenticated by a client certificate, so the
     // auth-key mode may be disabled.
@@ -269,4 +271,80 @@ fn test_auto_ram_detection_formula() {
     assert_eq!(liven::sysinfo::calculate_auto_budget(1024), 256); // 25%
     assert_eq!(liven::sysinfo::calculate_auto_budget(4096), 1024); // 25%
     assert_eq!(liven::sysinfo::calculate_auto_budget(16384), 4096); // Max clamp
+}
+
+#[test]
+fn production_without_tls_needs_an_explicit_opt_out() {
+    let mut config = AppConfig::from_embedded("./data", 32, 16, 16, 64, 4096);
+    config.security.mode = "auth_key".to_string();
+    config.server.environment = "production".to_string();
+    let err = config.validate_security_with(false).unwrap_err();
+    assert!(err.contains("without TLS"), "{err}");
+
+    config.server.allow_insecure_transport = true;
+    assert!(config.validate_security_with(false).is_ok());
+
+    config.server.allow_insecure_transport = false;
+    config.security.ztna = Some(liven::config::ZtnaConfig {
+        enabled: true,
+        cert_path: None,
+        key_path: None,
+        client_ca_path: None,
+    });
+    assert!(config.validate_security_with(false).is_ok());
+
+    // Development is unaffected.
+    config.security.ztna = None;
+    config.server.environment = "development".to_string();
+    assert!(config.validate_security_with(false).is_ok());
+}
+
+#[cfg(feature = "crypto")]
+#[test]
+fn encryption_auto_turns_on_for_new_folders_only() {
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    let mut config = AppConfig::from_embedded(data.to_str().unwrap(), 32, 16, 16, 64, 4096);
+    assert_eq!(config.security.encryption.mode, "auto");
+    assert!(config.security.encryption.encrypt_metadata);
+
+    // Missing or empty folder: new, so encrypted.
+    assert_eq!(config.effective_encryption_mode(), "on");
+    std::fs::create_dir_all(&data).unwrap();
+    assert_eq!(config.effective_encryption_mode(), "on");
+
+    // An existing plaintext folder keeps its setting.
+    std::fs::write(data.join("00000000000000000001.liven"), b"x").unwrap();
+    assert_eq!(config.effective_encryption_mode(), "off");
+
+    // A folder that already has a key registry stays encrypted, even before
+    // the first key is written (the registry directory is the marker).
+    std::fs::create_dir_all(data.join("keys")).unwrap();
+    assert_eq!(config.effective_encryption_mode(), "on");
+
+    // Explicit values win.
+    config.security.encryption.mode = "off".to_string();
+    assert_eq!(config.effective_encryption_mode(), "off");
+}
+
+#[cfg(feature = "crypto")]
+#[test]
+fn new_folder_gets_a_master_key_path_next_to_the_config() {
+    if std::env::var("LIVEN_MASTER_KEY").is_ok() {
+        return; // an env key source takes precedence
+    }
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("liven.toml");
+    std::fs::write(
+        &path,
+        "[server]\nenvironment = \"development\"\n[storage]\ndata_directory = \"./data\"\n",
+    )
+    .unwrap();
+    let config = AppConfig::load_from(Some(&path)).unwrap();
+    assert_eq!(config.effective_encryption_mode(), "on");
+    assert_eq!(
+        config.security.encryption.master_key_path.as_deref(),
+        Some(dir.path().join("master.key").to_string_lossy().as_ref())
+    );
+    assert!(config.validate().is_ok());
 }

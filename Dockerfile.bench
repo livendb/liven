@@ -39,7 +39,7 @@ ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 ENV CARGO_PROFILE_RELEASE_DEBUG=false
 ENV CARGO_PROFILE_RELEASE_STRIP=symbols
 # Build everything (release profile)
-RUN cargo build --release --locked 2>&1
+RUN cargo build --release --locked --features full 2>&1
 # Build benchmarks specifically (separate from main build)
 RUN cargo bench --no-run --locked 2>&1
 # Run benchmarks with criterion's machine-readable output

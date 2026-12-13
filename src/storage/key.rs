@@ -1,35 +1,48 @@
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct StreamKey {
-    bytes: [u8; 32],
-    len: u8,
+/// Hard encoding limit for a key (u16 length on disk).
+pub const MAX_ENCODED_COMPONENT_BYTES: usize = u16::MAX as usize;
+/// Default per-record key cap; overridable via `limits.max_key_bytes`.
+pub const DEFAULT_MAX_KEY_BYTES: usize = 1024;
+/// Default cap for one namespace path component; overridable via
+/// `limits.max_namespace_component_bytes`.
+pub const DEFAULT_MAX_NAMESPACE_COMPONENT_BYTES: usize = 256;
+/// Default number of distinct streams allowed per namespace. The global index
+/// RAM budget remains the hard bound; this is a soft per-tenant guard.
+pub const DEFAULT_MAX_STREAMS_PER_NAMESPACE: usize = 1024;
+
+/// A record key. UTF-8, variable length. `Arc<str>` makes clones cheap (the
+/// flusher and recovery copy keys frequently) without adding a dependency.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StreamKey(Arc<str>);
+
+impl Default for StreamKey {
+    fn default() -> Self {
+        Self(Arc::from(""))
+    }
 }
 
 impl StreamKey {
-    /// Create a new StreamKey from a string slice, validating it is <= 32 bytes.
+    /// Validates only the hard encoding limit. The configured
+    /// `max_key_bytes` is enforced by `StorageEngine`.
     pub fn from_str(s: &str) -> crate::error::Result<Self> {
-        let bytes = s.as_bytes();
-        if bytes.len() > 32 {
+        if s.len() > MAX_ENCODED_COMPONENT_BYTES {
             return Err(crate::error::LivenError::KeyTooLong {
-                len: bytes.len(),
-                key: s.to_string(),
+                len: s.len(),
+                key: s.chars().take(64).collect(),
+                max: MAX_ENCODED_COMPONENT_BYTES,
             });
         }
-        let mut arr = [0u8; 32];
-        arr[..bytes.len()].copy_from_slice(bytes);
-        Ok(Self {
-            bytes: arr,
-            len: bytes.len() as u8,
-        })
+        Ok(Self(Arc::from(s)))
     }
 
-    /// Try to create a new StreamKey, returning a key too long error if length > 32 bytes.
     pub fn try_new(s: &str) -> crate::error::Result<Self> {
         Self::from_str(s)
     }
 
-    /// Create a StreamKey from a string slice, truncating to 32 bytes safely (UTF-8 aware).
+    /// Truncate to 32 bytes safely (UTF-8 aware). Used only for generated
+    /// labels such as `status` / `count`, never for caller data.
     pub fn from_str_truncated(s: &str) -> Self {
         let mut bytes = s.as_bytes();
         if bytes.len() > 32 {
@@ -38,63 +51,46 @@ impl StreamKey {
                 bytes = &bytes[..bytes.len() - 1];
             }
         }
-        let mut arr = [0u8; 32];
-        arr[..bytes.len()].copy_from_slice(bytes);
-        Self {
-            bytes: arr,
-            len: bytes.len() as u8,
-        }
+        Self(Arc::from(std::str::from_utf8(bytes).unwrap_or("")))
     }
 
-    /// Generate a K-sortable unique 32-byte ASCII/UTF-8 stack key.
-    /// Combines a 64-bit microsecond-precision timestamp in hex (16 chars)
-    /// and 16 characters of random hex entropy.
+    /// Generate a K-sortable unique 32-byte ASCII key.
     pub fn generate_k_sortable() -> Self {
         use std::time::{SystemTime, UNIX_EPOCH};
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_micros() as u64;
-
-        // Format microsecond timestamp to hex (16 chars)
         let ts_hex = format!("{:016x}", now);
-
-        // Generate 16 chars of random hex entropy (8 bytes)
         let mut rand_bytes = [0u8; 8];
         use rand::RngCore;
         rand::thread_rng().fill_bytes(&mut rand_bytes);
         let rand_hex = format!("{:016x}", u64::from_be_bytes(rand_bytes));
-
-        let mut arr = [0u8; 32];
-        arr[..16].copy_from_slice(ts_hex.as_bytes());
-        arr[16..32].copy_from_slice(rand_hex.as_bytes());
-
-        Self {
-            bytes: arr,
-            len: 32,
-        }
+        Self(Arc::from(format!("{ts_hex}{rand_hex}")))
     }
 
-    /// Get the string representation of the StreamKey.
     pub fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or("")
+        &self.0
     }
 
-    /// Convert to a raw byte slice.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len as usize]
+        self.0.as_bytes()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 }
 
 impl std::fmt::Display for StreamKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.as_str())
+        f.write_str(&self.0)
     }
 }
 
 impl std::fmt::Debug for StreamKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "StreamKey({:?})", self.as_str())
+        write!(f, "StreamKey({:?})", self.0)
     }
 }
 
@@ -103,7 +99,7 @@ impl Serialize for StreamKey {
     where
         S: serde::Serializer,
     {
-        serializer.serialize_str(self.as_str())
+        serializer.serialize_str(&self.0)
     }
 }
 
@@ -114,5 +110,223 @@ impl<'de> Deserialize<'de> for StreamKey {
     {
         let s = String::deserialize(deserializer)?;
         StreamKey::from_str(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Maximum namespace depth (`org → user → agent → session`).
+pub const MAX_NAMESPACE_DEPTH: usize = 4;
+
+/// Order-preserving, binary-safe primary-index key.
+///
+/// Layout: `ns_count u8 | (len u16 | component)* | stream_len u16 | stream
+/// | key bytes`. The final key component is unprefixed so lexicographic order
+/// over the encoded bytes is key order within a (namespace, stream).
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct IndexKey(Vec<u8>);
+
+impl IndexKey {
+    pub fn new(namespace: &[String], stream: &str, key: &[u8]) -> crate::error::Result<Self> {
+        let mut out = Self::encode_namespace(namespace)?;
+        if stream.len() > MAX_ENCODED_COMPONENT_BYTES {
+            return Err(crate::error::LivenError::KeyTooLong {
+                len: stream.len(),
+                key: stream.chars().take(64).collect(),
+                max: MAX_ENCODED_COMPONENT_BYTES,
+            });
+        }
+        out.extend_from_slice(&(stream.len() as u16).to_be_bytes());
+        out.extend_from_slice(stream.as_bytes());
+        out.extend_from_slice(key);
+        Ok(Self(out))
+    }
+
+    /// Prefix covering every key in `(namespace, stream)`.
+    pub fn stream_prefix(namespace: &[String], stream: &str) -> crate::error::Result<Self> {
+        Self::new(namespace, stream, &[])
+    }
+
+    /// Prefix covering every stream in `namespace`.
+    pub fn namespace_prefix(namespace: &[String]) -> crate::error::Result<Self> {
+        Self::encode_namespace(namespace).map(Self)
+    }
+
+    fn encode_namespace(namespace: &[String]) -> crate::error::Result<Vec<u8>> {
+        if namespace.len() > MAX_NAMESPACE_DEPTH {
+            return Err(crate::error::LivenError::Query(format!(
+                "namespace depth {} exceeds the maximum of {MAX_NAMESPACE_DEPTH}",
+                namespace.len()
+            )));
+        }
+        let mut out = Vec::with_capacity(1 + namespace.iter().map(|c| c.len() + 2).sum::<usize>());
+        out.push(namespace.len() as u8);
+        for component in namespace {
+            if component.len() > MAX_ENCODED_COMPONENT_BYTES {
+                return Err(crate::error::LivenError::KeyTooLong {
+                    len: component.len(),
+                    key: component.chars().take(64).collect(),
+                    max: MAX_ENCODED_COMPONENT_BYTES,
+                });
+            }
+            out.extend_from_slice(&(component.len() as u16).to_be_bytes());
+            out.extend_from_slice(component.as_bytes());
+        }
+        Ok(out)
+    }
+
+    /// Rebuild a key from its on-disk encoded bytes. Validates the namespace
+    /// and stream framing so a corrupt snapshot cannot manufacture a malformed
+    /// index key.
+    pub fn from_encoded(bytes: Vec<u8>) -> crate::error::Result<Self> {
+        let key = Self(bytes);
+        let mut pos = 1usize;
+        let Some(&count) = key.0.first() else {
+            return Err(crate::error::LivenError::Serialization(
+                "empty encoded index key".to_string(),
+            ));
+        };
+        if count as usize > MAX_NAMESPACE_DEPTH {
+            return Err(crate::error::LivenError::Serialization(
+                "snapshot index key exceeds namespace depth".to_string(),
+            ));
+        }
+        for _ in 0..count as usize {
+            let Some(len) = key.0.get(pos..pos + 2) else {
+                return Err(crate::error::LivenError::Serialization(
+                    "truncated snapshot namespace".to_string(),
+                ));
+            };
+            let len = u16::from_be_bytes([len[0], len[1]]) as usize;
+            pos += 2;
+            if key.0.get(pos..pos + len).is_none() {
+                return Err(crate::error::LivenError::Serialization(
+                    "truncated snapshot namespace component".to_string(),
+                ));
+            }
+            pos += len;
+        }
+        let Some(len) = key.0.get(pos..pos + 2) else {
+            return Err(crate::error::LivenError::Serialization(
+                "truncated snapshot stream".to_string(),
+            ));
+        };
+        let len = u16::from_be_bytes([len[0], len[1]]) as usize;
+        pos += 2;
+        if key.0.get(pos..pos + len).is_none() {
+            return Err(crate::error::LivenError::Serialization(
+                "truncated snapshot stream name".to_string(),
+            ));
+        }
+        Ok(key)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// True when `other` is inside this prefix.
+    pub fn is_prefix_of(&self, other: &IndexKey) -> bool {
+        other.0.starts_with(&self.0)
+    }
+
+    /// Decode `(namespace, stream)` from a full key or a stream prefix.
+    pub fn decode_stream(&self) -> Option<(Vec<String>, String)> {
+        let mut pos = 0usize;
+        let count = *self.0.first()? as usize;
+        pos += 1;
+        let mut namespace = Vec::with_capacity(count);
+        for _ in 0..count {
+            let len = u16::from_be_bytes([*self.0.get(pos)?, *self.0.get(pos + 1)?]) as usize;
+            pos += 2;
+            namespace.push(
+                std::str::from_utf8(self.0.get(pos..pos + len)?)
+                    .ok()?
+                    .to_string(),
+            );
+            pos += len;
+        }
+        let len = u16::from_be_bytes([*self.0.get(pos)?, *self.0.get(pos + 1)?]) as usize;
+        pos += 2;
+        let stream = std::str::from_utf8(self.0.get(pos..pos + len)?)
+            .ok()?
+            .to_string();
+        Some((namespace, stream))
+    }
+
+    /// The caller key bytes (after the namespace and stream).
+    pub fn key_bytes(&self) -> Option<&[u8]> {
+        let mut pos = 0usize;
+        let count = *self.0.first()? as usize;
+        pos += 1;
+        for _ in 0..count {
+            let len = u16::from_be_bytes([*self.0.get(pos)?, *self.0.get(pos + 1)?]) as usize;
+            pos += 2 + len;
+        }
+        let len = u16::from_be_bytes([*self.0.get(pos)?, *self.0.get(pos + 1)?]) as usize;
+        pos += 2 + len;
+        self.0.get(pos..)
+    }
+
+    /// The namespace+stream prefix of this full key (everything before the
+    /// caller key). Used to key per-stream derived indexes.
+    pub fn stream_prefix_of(&self) -> IndexKey {
+        let mut pos = 1usize;
+        let count = self.0.first().copied().unwrap_or(0) as usize;
+        for _ in 0..count {
+            if pos + 2 > self.0.len() {
+                return Self(self.0[..1].to_vec());
+            }
+            let len = u16::from_be_bytes([self.0[pos], self.0[pos + 1]]) as usize;
+            pos += 2 + len;
+        }
+        if pos + 2 <= self.0.len() {
+            let len = u16::from_be_bytes([self.0[pos], self.0[pos + 1]]) as usize;
+            pos += 2 + len;
+        }
+        Self(self.0[..pos.min(self.0.len())].to_vec())
+    }
+
+    /// Collision-free, human-printable identity for in-flight reservations.
+    pub fn token(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(self.0.len() * 2);
+        for b in &self.0 {
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
+
+    /// Human label for logs and recovery reports.
+    pub fn label(&self) -> String {
+        match self.decode_stream() {
+            Some((ns, stream)) => {
+                let key = self
+                    .key_bytes()
+                    .map(|k| String::from_utf8_lossy(k).into_owned())
+                    .unwrap_or_default();
+                if ns.is_empty() {
+                    format!("{stream}:{key}")
+                } else {
+                    format!("{}/{}:{key}", ns.join("/"), stream)
+                }
+            }
+            None => String::from("<invalid-key>"),
+        }
+    }
+}
+
+impl std::fmt::Debug for IndexKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.decode_stream() {
+            Some((ns, stream)) => write!(f, "IndexKey({ns:?}, {stream:?})"),
+            None => write!(f, "IndexKey({} bytes)", self.0.len()),
+        }
     }
 }

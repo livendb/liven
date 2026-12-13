@@ -258,3 +258,41 @@ async fn test_binary_round_trip() {
     assert_eq!(deserialized.records[0].stream, "users");
     assert_eq!(deserialized.records[0].key, "user1");
 }
+
+#[cfg(feature = "crypto")]
+#[test]
+fn encrypted_export_container_roundtrip_and_tamper() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let key = root.path().join("master.key");
+    std::fs::create_dir_all(&data).unwrap();
+    liven::crypto::MasterKey::generate().save(&key).unwrap();
+    let cipher = liven::crypto::open(
+        &data,
+        &liven::crypto::MasterKeyConfig {
+            path: Some(key),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let plaintext = b"{\"stream\":\"s\",\"key\":\"k\"}\n";
+    let blob = encrypt_export(&cipher, EXPORT_FORMAT_JSONL, plaintext).unwrap();
+    assert!(is_encrypted_export(&blob));
+    assert!(!blob.windows(plaintext.len()).any(|w| w == plaintext));
+
+    let (format, out) = decrypt_export(&cipher, &blob).unwrap();
+    assert_eq!(format, EXPORT_FORMAT_JSONL);
+    assert_eq!(out, plaintext);
+
+    // The header is authenticated (timestamp byte).
+    let mut bad = blob.clone();
+    bad[10] ^= 1;
+    assert!(decrypt_export(&cipher, &bad).is_err());
+
+    // Binary format is distinguished and round-trips.
+    let bin = encrypt_export(&cipher, EXPORT_FORMAT_BINARY, b"binary").unwrap();
+    let (format, out) = decrypt_export(&cipher, &bin).unwrap();
+    assert_eq!(format, EXPORT_FORMAT_BINARY);
+    assert_eq!(out, b"binary");
+}

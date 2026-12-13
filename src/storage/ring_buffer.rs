@@ -1,6 +1,8 @@
 use crate::storage::key::StreamKey;
 use crate::types::DataValue;
 use crate::types::Record;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::SyncSender;
 
 /// Acknowledgement failure. Kept structured so the flusher's authoritative
@@ -13,6 +15,8 @@ pub enum AckError {
         current_bytes: u64,
         /// Set for a batch-level rejection so the caller can name the key.
         key: Option<String>,
+        /// Set when the rejection is a per-namespace quota (names the namespace).
+        namespace: Option<String>,
     },
     Message(String),
 }
@@ -22,8 +26,12 @@ pub enum AckError {
 pub struct ShutdownSentinel;
 
 /// Represents write operations enqueued in the group-commit ring buffer.
-pub enum LogEntry {
+pub(crate) enum LogEntry {
     Single {
+        /// Namespace path (empty for the default namespace).
+        namespace: Vec<String>,
+        /// Per-namespace index-RAM counter, looked up once by the caller.
+        ns_ram: Arc<AtomicU64>,
         stream_name: String,
         key: StreamKey,
         value: DataValue,
@@ -31,6 +39,8 @@ pub enum LogEntry {
         response_tx: SyncSender<Result<Record, AckError>>,
     },
     TombstoneBatch {
+        namespace: Vec<String>,
+        ns_ram: Arc<AtomicU64>,
         stream_name: String,
         keys: Vec<StreamKey>,
         response_tx: SyncSender<Result<Vec<Record>, AckError>>,
@@ -39,6 +49,8 @@ pub enum LogEntry {
     /// against the index budget before writing any frame, so a single
     /// over-budget key rejects the whole batch and nothing is applied.
     Batch {
+        namespace: Vec<String>,
+        ns_ram: Arc<AtomicU64>,
         records: Vec<(String, StreamKey, DataValue)>,
         response_tx: SyncSender<Result<Vec<Record>, AckError>>,
     },
@@ -46,6 +58,8 @@ pub enum LogEntry {
     /// tombstone) makes upsert/update atomic with respect to torn tails: the
     /// old frame stays live until the new frame is durable.
     Replace {
+        namespace: Vec<String>,
+        ns_ram: Arc<AtomicU64>,
         stream_name: String,
         key: StreamKey,
         value: DataValue,
@@ -62,7 +76,7 @@ pub struct LogRingBuffer {
 }
 
 impl LogRingBuffer {
-    pub fn new(tx: std::sync::mpsc::SyncSender<LogEntry>) -> Self {
+    pub(crate) fn new(tx: std::sync::mpsc::SyncSender<LogEntry>) -> Self {
         Self { tx }
     }
 
@@ -77,6 +91,8 @@ impl LogRingBuffer {
     ) -> crate::error::Result<Record> {
         let (response_tx, rx) = std::sync::mpsc::sync_channel(1);
         let entry = LogEntry::Single {
+            namespace: Vec::new(),
+            ns_ram: Arc::new(AtomicU64::new(0)),
             stream_name: stream_name.to_string(),
             key,
             value,
@@ -99,7 +115,7 @@ impl LogRingBuffer {
     }
 
     /// Enqueues a transaction without waiting for response.
-    pub fn tx_send(&self, entry: LogEntry) -> crate::error::Result<()> {
+    pub(crate) fn tx_send(&self, entry: LogEntry) -> crate::error::Result<()> {
         self.tx
             .send(entry)
             .map_err(|_| crate::error::LivenError::FlusherTerminated)

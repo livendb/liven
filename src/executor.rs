@@ -1,17 +1,33 @@
 use crate::error::LivenError;
 use crate::storage::StorageEngine;
+use crate::storage::key::IndexKey;
 use crate::types::Query;
 use crate::types::{AggregateStrategy, DataValue, FilterExpr, Op, PipelineStage, Record};
 use futures_util::stream::{self, Stream, StreamExt};
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::SystemTime;
+
+/// Map over `items` using the engine's dedicated scan pool. Never touches
+/// Rayon's global pool, so scan work cannot starve the flusher or the server.
+fn map_with_scan_pool<T, R, F>(engine: &StorageEngine, items: Vec<T>, f: F) -> Vec<R>
+where
+    T: Send,
+    R: Send,
+    F: Fn(T) -> R + Sync + Send,
+{
+    match engine.scan_pool() {
+        Some(pool) => pool.install(|| items.into_par_iter().with_min_len(512).map(f).collect()),
+        None => items.into_iter().map(f).collect(),
+    }
+}
 
 /// Clears in-flight insert reservations on every exit path, including errors
 /// and unwinding, so a failed insert never leaves a key permanently "pending".
 struct PendingInsertGuard<'a> {
     engine: &'a StorageEngine,
-    keys: Vec<String>,
+    keys: Vec<IndexKey>,
 }
 
 impl Drop for PendingInsertGuard<'_> {
@@ -22,12 +38,13 @@ impl Drop for PendingInsertGuard<'_> {
     }
 }
 
-/// Validates that a key does not exceed the 32-byte limit.
-fn validate_key_length(key: &str) -> crate::error::Result<()> {
-    if key.len() > 32 {
+/// Validates that a key does not exceed the engine's configured `max_key_bytes`.
+fn validate_key_length(key: &str, max_bytes: usize) -> crate::error::Result<()> {
+    if key.len() > max_bytes {
         return Err(LivenError::KeyTooLong {
             len: key.len(),
             key: key.to_string(),
+            max: max_bytes,
         });
     }
     Ok(())
@@ -70,7 +87,7 @@ impl SequenceMatcher {
             None
         } else if self.current_step > 0 {
             // Check window expiry
-            if record.timestamp - self.window_start_ms > self.within_ms as i64 {
+            if record.timestamp.saturating_sub(self.window_start_ms) > ms_to_i64(self.within_ms) {
                 self.reset();
                 // Re-process this record from step 1
                 if evaluate_filter_expr(record, &self.steps[0]) {
@@ -513,6 +530,12 @@ fn attach_score(mut record: Record, score: f64) -> Record {
     record
 }
 
+/// A millisecond count from a query, clamped into `i64` range so timestamp
+/// arithmetic cannot wrap or overflow.
+fn ms_to_i64(ms: u64) -> i64 {
+    ms.min(i64::MAX as u64) as i64
+}
+
 pub fn cosine_similarity(a: &[i8], b: &[i8]) -> Option<f64> {
     if a.len() != b.len() || a.is_empty() {
         return None;
@@ -743,11 +766,11 @@ pub fn execute_explain(engine: &StorageEngine, query: &Query) -> Vec<Record> {
             });
 
             let stream_keys = stream_name.map(|sn| {
-                let prefix = format!("{}:", sn);
+                let prefix = engine.stream_key_prefix(sn).ok();
                 engine
                     .skipmap
                     .iter()
-                    .filter(|e| e.key().starts_with(&prefix))
+                    .filter(|e| prefix.as_ref().is_some_and(|p| p.is_prefix_of(e.key())))
                     .count()
             });
 
@@ -920,11 +943,11 @@ pub fn execute_explain(engine: &StorageEngine, query: &Query) -> Vec<Record> {
         }
 
         Query::Empty { stream_name } | Query::Drop { stream_name } => {
-            let prefix = format!("{}:", stream_name);
+            let prefix = engine.stream_key_prefix(stream_name).ok();
             let key_count = engine
                 .skipmap
                 .iter()
-                .filter(|e| e.key().starts_with(&prefix))
+                .filter(|e| prefix.as_ref().is_some_and(|p| p.is_prefix_of(e.key())))
                 .count();
             steps.push(make_step(
                 0,
@@ -983,6 +1006,33 @@ pub fn execute_explain(engine: &StorageEngine, query: &Query) -> Vec<Record> {
             ));
         }
 
+        Query::Backup { .. } => {
+            steps.push(make_step(
+                0,
+                "backup",
+                "O(n)",
+                "Copies every sealed segment and the active prefix into the backup root.",
+            ));
+        }
+
+        Query::ShredTenant { .. } => {
+            steps.push(make_step(
+                0,
+                "shred_tenant",
+                "O(n)",
+                "Destroys the tenant's keys, then rolls over and compacts to purge its frames.",
+            ));
+        }
+
+        Query::RotateTenantKey { .. } => {
+            steps.push(make_step(
+                0,
+                "rotate_tenant_key",
+                "O(1)",
+                "Creates and activates a new data key for the tenant; old keys stay readable.",
+            ));
+        }
+
         Query::Explain { .. } => {
             steps.push(make_step(
                 0,
@@ -1021,6 +1071,7 @@ pub fn execute_explain(engine: &StorageEngine, query: &Query) -> Vec<Record> {
         timestamp,
         type_tag: 5,
         flags: 0,
+        namespace: Vec::new(),
         stream_name: "explain".to_string(),
         key: StreamKey::from_str_truncated("plan"),
         value: DataValue::String(plan_json.to_string()),
@@ -1039,11 +1090,11 @@ fn make_step(step: usize, stage: &str, cost: &str, note: &str) -> serde_json::Va
 fn describe_stage(stage: &PipelineStage, engine: &StorageEngine) -> (String, String, String) {
     match stage {
         PipelineStage::From { stream_name } => {
-            let prefix = format!("{}:", stream_name);
+            let prefix = engine.stream_key_prefix(stream_name).ok();
             let count = engine
                 .skipmap
                 .iter()
-                .filter(|e| e.key().starts_with(&prefix))
+                .filter(|e| prefix.as_ref().is_some_and(|p| p.is_prefix_of(e.key())))
                 .count();
             (
                 "from".to_string(),
@@ -1207,7 +1258,7 @@ ordered by ascending sequence_id. Full segment scan: cost is proportional to the
             format!(
                 "Offset page {}. Skips {} records. Full scan still required to reach offset.",
                 page_number,
-                (page_number.saturating_sub(1)) * page_size
+                (page_number.saturating_sub(1)).saturating_mul(*page_size)
             ),
         ),
         PipelineStage::PageCursor { cursor, page_size } => (
@@ -1407,9 +1458,9 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             value,
         } => {
             // Validate key length at parse layer
-            validate_key_length(key)?;
+            validate_key_length(key, engine.max_key_bytes)?;
 
-            let compound_key = format!("{}:{}", stream_name, key);
+            let index_key = engine.index_key_ns(&[], stream_name, key)?;
             // Hold write_lock only for validation, sequencing and enqueue. The
             // ack wait happens after the guard is dropped, so concurrent callers
             // can share a group-commit batch. The pending set preserves insert
@@ -1417,7 +1468,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             let (rx, pending) = {
                 let _guard = engine.write_lock.lock().unwrap();
                 if engine.get(stream_name, key)?.is_some()
-                    || !engine.mark_insert_pending(&compound_key)
+                    || !engine.mark_insert_pending(&index_key)
                 {
                     return Err(LivenError::Query(format!(
                         "Key '{}' already exists in stream '{}'.\n   Use upsert to overwrite an existing key or\n   update to merge changes into an existing record.",
@@ -1426,7 +1477,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                 }
                 let pending = PendingInsertGuard {
                     engine,
-                    keys: vec![compound_key.clone()],
+                    keys: vec![index_key.clone()],
                 };
                 let rx = engine.append_async(
                     stream_name,
@@ -1445,7 +1496,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
         Query::InsertBatch { stream_name, batch } => {
             // Validate all key lengths at parse layer
             for (key, _) in batch {
-                validate_key_length(key)?;
+                validate_key_length(key, engine.max_key_bytes)?;
             }
 
             // Validate and reserve every key under the lock, enqueue one
@@ -1463,14 +1514,14 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                             key, stream_name
                         )));
                     }
-                    let compound_key = format!("{}:{}", stream_name, key);
-                    if !engine.mark_insert_pending(&compound_key) {
+                    let index_key = engine.index_key_ns(&[], stream_name, key)?;
+                    if !engine.mark_insert_pending(&index_key) {
                         return Err(LivenError::Query(format!(
                             "Key '{}' already exists in stream '{}' (batch insertion aborted)",
                             key, stream_name
                         )));
                     }
-                    pending.keys.push(compound_key);
+                    pending.keys.push(index_key);
                 }
                 let records: Vec<(String, String, DataValue)> = batch
                     .iter()
@@ -1497,7 +1548,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             value,
         } => {
             // Validate key length at parse layer
-            validate_key_length(key)?;
+            validate_key_length(key, engine.max_key_bytes)?;
 
             // One active frame replaces any previous value atomically. Upsert
             // is last-writer-wins, so it does not need the global write lock.
@@ -1507,7 +1558,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
         Query::UpsertBatch { stream_name, batch } => {
             // Validate all key lengths at parse layer
             for (key, _) in batch {
-                validate_key_length(key)?;
+                validate_key_length(key, engine.max_key_bytes)?;
             }
 
             let mut inserted = Vec::new();
@@ -1523,7 +1574,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             value,
         } => {
             // Validate key length at parse layer
-            validate_key_length(key)?;
+            validate_key_length(key, engine.max_key_bytes)?;
 
             if !engine.list_streams().contains(stream_name) {
                 return Err(LivenError::Query(format!(
@@ -1558,13 +1609,14 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             }
             let timestamp = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_millis() as i64;
             Ok(vec![Record {
                 sequence_id: 1,
                 timestamp,
                 type_tag: 5,
                 flags: 1,
+                namespace: Vec::new(),
                 stream_name: stream_name.clone(),
                 key: crate::storage::key::StreamKey::from_str_truncated("status"),
                 value: DataValue::String(format!(
@@ -1575,7 +1627,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
         }
         Query::DeleteKey { stream_name, key } => {
             // Validate key length at parse layer
-            validate_key_length(key)?;
+            validate_key_length(key, engine.max_key_bytes)?;
 
             if !engine.list_streams().contains(stream_name) {
                 return Err(LivenError::Query(format!(
@@ -1583,7 +1635,6 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                     stream_name
                 )));
             }
-            let compound_key = format!("{}:{}", stream_name, key);
             let mut affected_rows = 0;
 
             // Hold write_lock to prevent concurrent Insert/Upsert from racing with this delete.
@@ -1591,19 +1642,20 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             // Upsert (writers are globally serialised).
             let _guard = engine.write_lock.lock().unwrap();
 
-            if engine.skipmap.contains_key(&compound_key) {
+            if engine.contains_key(stream_name, key) {
                 let _ = engine.append_tombstone_batch(stream_name, &[key.clone()])?;
                 affected_rows = 1;
             }
             let timestamp = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_millis() as i64;
             Ok(vec![Record {
                 sequence_id: 1,
                 timestamp,
                 type_tag: 5,
                 flags: 1,
+                namespace: Vec::new(),
                 stream_name: stream_name.clone(),
                 key: crate::storage::key::StreamKey::from_str_truncated("status"),
                 value: DataValue::String(format!(
@@ -1627,13 +1679,14 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             }
             let timestamp = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_millis() as i64;
             Ok(vec![Record {
                 sequence_id: 1,
                 timestamp,
                 type_tag: 5,
                 flags: 1,
+                namespace: Vec::new(),
                 stream_name: stream_name.clone(),
                 key: crate::storage::key::StreamKey::from_str_truncated("status"),
                 value: DataValue::String(format!(
@@ -1655,21 +1708,19 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             if !keys.is_empty() {
                 let _ = engine.append_tombstone_batch(stream_name, &keys)?;
             }
-            // Remove the stream from streams_set so it no longer appears in listings
-            // and no longer counts against max_concurrent_streams.
-            {
-                let mut streams_guard = engine.streams_set.lock().unwrap();
-                streams_guard.remove(stream_name);
-            }
+            // Remove the stream from the registry so it no longer appears in
+            // listings and no longer counts against the per-namespace cap.
+            engine.remove_stream(stream_name);
             let timestamp = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_millis() as i64;
             Ok(vec![Record {
                 sequence_id: 1,
                 timestamp,
                 type_tag: 5,
                 flags: 1,
+                namespace: Vec::new(),
                 stream_name: stream_name.clone(),
                 key: crate::storage::key::StreamKey::from_str_truncated("status"),
                 value: DataValue::String(format!(
@@ -1722,13 +1773,14 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             }
             let timestamp = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_millis() as i64;
             Ok(vec![Record {
                 sequence_id: 1,
                 timestamp,
                 type_tag: 5,
                 flags: 1,
+                namespace: Vec::new(),
                 stream_name,
                 key: crate::storage::key::StreamKey::from_str_truncated("status"),
                 value: DataValue::String(format!(
@@ -1788,13 +1840,14 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
 
             let timestamp = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_millis() as i64;
             Ok(vec![Record {
                 sequence_id: 1,
                 timestamp,
                 type_tag: 5,
                 flags: 1,
+                namespace: Vec::new(),
                 stream_name,
                 key: crate::storage::key::StreamKey::from_str_truncated("status"),
                 value: DataValue::String(format!(
@@ -1807,7 +1860,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             let streams = engine.list_streams();
             let timestamp = std::time::SystemTime::now()
                 .duration_since(std::time::SystemTime::UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_millis() as i64;
             let records = streams
                 .into_iter()
@@ -1816,6 +1869,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                     timestamp,
                     type_tag: 5,
                     flags: 0,
+                    namespace: Vec::new(),
                     stream_name: "streams".to_string(),
                     key: crate::storage::key::StreamKey::from_str_truncated(&stream),
                     value: DataValue::String(stream),
@@ -1830,7 +1884,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
 
             let timestamp = std::time::SystemTime::now()
                 .duration_since(std::time::SystemTime::UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_millis() as i64;
 
             let index = engine.index_usage();
@@ -1851,9 +1905,73 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                 timestamp,
                 type_tag: 5,
                 flags: 0,
+                namespace: Vec::new(),
                 stream_name: "status".to_string(),
                 key: crate::storage::key::StreamKey::from_str_truncated("metrics"),
                 value: DataValue::String(value_str),
+            }])
+        }
+        Query::Backup { name } => {
+            let report = run_blocking(|| engine.backup_named(name))?;
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
+            let value = serde_json::json!({
+                "backup_id": report.backup_id,
+                "target": report.target.display().to_string(),
+                "cut_seq": report.cut_seq,
+                "sealed_segments": report.sealed_segments,
+                "active_prefix_bytes": report.active_prefix_bytes,
+                "bytes_copied": report.bytes_copied,
+                "manifest": report.manifest_path.display().to_string(),
+                "signed": report.signed,
+            });
+            Ok(vec![Record {
+                sequence_id: 0,
+                timestamp,
+                type_tag: 5,
+                flags: 0,
+                namespace: Vec::new(),
+                stream_name: "backup".to_string(),
+                key: crate::storage::key::StreamKey::from_str_truncated(name),
+                value: DataValue::String(value.to_string()),
+            }])
+        }
+        Query::ShredTenant { tenant } => {
+            run_blocking(|| engine.shred_tenant(tenant))?;
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
+            let value = serde_json::json!({ "tenant": tenant, "shredded": true });
+            Ok(vec![Record {
+                sequence_id: 0,
+                timestamp,
+                type_tag: 5,
+                flags: 0,
+                namespace: Vec::new(),
+                stream_name: "shred_tenant".to_string(),
+                key: crate::storage::key::StreamKey::from_str_truncated(tenant),
+                value: DataValue::String(value.to_string()),
+            }])
+        }
+        Query::RotateTenantKey { tenant } => {
+            let index = run_blocking(|| engine.rotate_tenant_key(tenant))?;
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
+            let value = serde_json::json!({ "tenant": tenant, "key_index": index });
+            Ok(vec![Record {
+                sequence_id: 0,
+                timestamp,
+                type_tag: 5,
+                flags: 0,
+                namespace: Vec::new(),
+                stream_name: "rotate_tenant_key".to_string(),
+                key: crate::storage::key::StreamKey::from_str_truncated(tenant),
+                value: DataValue::String(value.to_string()),
             }])
         }
         Query::Explain { inner_query } => Ok(execute_explain(engine, inner_query)),
@@ -1957,31 +2075,35 @@ pub fn try_apply_pipeline_stages_to_vec(
             } => {
                 // Strict: a present-but-invalid vector field is an error, never a
                 // silent zero. Records that do not have the field are not candidates.
-                let mut kept = Vec::with_capacity(records.len());
-                for r in records.drain(..) {
-                    let Some(val) = evaluate_record_field(&r, field) else {
-                        continue;
-                    };
-                    let record_vec = to_vector_strict(&val).map_err(|e| {
-                        crate::error::LivenError::Query(format!(
-                            "vector_filter on field '{field}': {e}"
-                        ))
-                    })?;
-                    if record_vec.len() != query_vector.len() {
-                        return Err(crate::error::LivenError::Query(format!(
-                            "vector_filter on field '{field}': dimension mismatch \
+                // Scoring is parallel; `into_par_iter().collect()` preserves order.
+                let scored: Vec<Result<Option<Record>, LivenError>> =
+                    map_with_scan_pool(engine, std::mem::take(records), |r| {
+                        let Some(val) = evaluate_record_field(&r, field) else {
+                            return Ok(None);
+                        };
+                        let record_vec = to_vector_strict(&val).map_err(|e| {
+                            crate::error::LivenError::Query(format!(
+                                "vector_filter on field '{field}': {e}"
+                            ))
+                        })?;
+                        if record_vec.len() != query_vector.len() {
+                            return Err(crate::error::LivenError::Query(format!(
+                                "vector_filter on field '{field}': dimension mismatch \
 (record has {} int8 value(s), query has {})",
-                            record_vec.len(),
-                            query_vector.len()
-                        )));
-                    }
-                    if let Some(sim) = cosine_similarity(&record_vec, query_vector) {
-                        if sim >= threshold.into_inner() {
-                            kept.push(r);
+                                record_vec.len(),
+                                query_vector.len()
+                            )));
                         }
-                    }
-                }
-                *records = kept;
+                        let keep = cosine_similarity(&record_vec, query_vector)
+                            .is_some_and(|sim| sim >= threshold.into_inner());
+                        Ok(keep.then_some(r))
+                    });
+                *records = scored
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .flatten()
+                    .collect();
             }
             PipelineStage::VectorSearch {
                 field,
@@ -1996,34 +2118,42 @@ pub fn try_apply_pipeline_stages_to_vec(
                 use std::cmp::Reverse;
                 use std::collections::BinaryHeap;
 
-                // Bounded min-heap of the best `top_k` candidates — memory O(k),
-                // not O(matches). Filter stages before this one have already
-                // narrowed `records`.
+                // Score every candidate in parallel, then keep the best `top_k`
+                // in a bounded heap — memory O(k), not O(matches).
+                let candidates: Vec<Result<Option<ScoredCandidate>, LivenError>> =
+                    map_with_scan_pool(engine, std::mem::take(records), |r| {
+                        let Some(val) = evaluate_record_field(&r, field) else {
+                            return Ok(None);
+                        };
+                        let record_vec = to_vector_strict(&val).map_err(|e| {
+                            crate::error::LivenError::Query(format!(
+                                "vector_search on field '{field}': {e}"
+                            ))
+                        })?;
+                        if record_vec.len() != query_vector.len() {
+                            return Err(crate::error::LivenError::Query(format!(
+                                "vector_search on field '{field}': dimension mismatch \
+(record has {} int8 value(s), query has {})",
+                                record_vec.len(),
+                                query_vector.len()
+                            )));
+                        }
+                        let score = cosine_similarity(&record_vec, query_vector).unwrap_or(0.0);
+                        Ok(Some(ScoredCandidate {
+                            score,
+                            sequence_id: r.sequence_id,
+                            record: r,
+                        }))
+                    });
+                // `top_k` comes from the query: never size the heap from it
+                // directly (a huge k would abort on allocation).
                 let mut heap: BinaryHeap<Reverse<ScoredCandidate>> =
-                    BinaryHeap::with_capacity(top_k + 1);
-                for r in records.drain(..) {
-                    let Some(val) = evaluate_record_field(&r, field) else {
+                    BinaryHeap::with_capacity(candidates.len().min(*top_k).saturating_add(1));
+                for candidate in candidates.into_iter().collect::<Result<Vec<_>, _>>()? {
+                    let Some(candidate) = candidate else {
                         continue;
                     };
-                    let record_vec = to_vector_strict(&val).map_err(|e| {
-                        crate::error::LivenError::Query(format!(
-                            "vector_search on field '{field}': {e}"
-                        ))
-                    })?;
-                    if record_vec.len() != query_vector.len() {
-                        return Err(crate::error::LivenError::Query(format!(
-                            "vector_search on field '{field}': dimension mismatch \
-(record has {} int8 value(s), query has {})",
-                            record_vec.len(),
-                            query_vector.len()
-                        )));
-                    }
-                    let score = cosine_similarity(&record_vec, query_vector).unwrap_or(0.0);
-                    heap.push(Reverse(ScoredCandidate {
-                        score,
-                        sequence_id: r.sequence_id,
-                        record: r,
-                    }));
+                    heap.push(Reverse(candidate));
                     if heap.len() > *top_k {
                         // Drop the current worst candidate.
                         heap.pop();
@@ -2054,13 +2184,14 @@ pub fn try_apply_pipeline_stages_to_vec(
                     .unwrap_or_else(|| "stream".to_string());
                 let timestamp = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
+                    .unwrap_or_default()
                     .as_millis() as i64;
                 *records = vec![Record {
                     sequence_id: 1,
                     timestamp,
                     type_tag: 3, // UInt
                     flags: 0x01,
+                    namespace: Vec::new(),
                     stream_name,
                     key: crate::storage::key::StreamKey::from_str_truncated("count"),
                     value: DataValue::UInt(count),
@@ -2083,9 +2214,9 @@ pub fn try_apply_pipeline_stages_to_vec(
                 page_size,
             } => {
                 if *page_number > 0 && *page_size > 0 {
-                    let start = (*page_number - 1) * *page_size;
+                    let start = (*page_number - 1).saturating_mul(*page_size);
                     if start < records.len() {
-                        let end = (start + *page_size).min(records.len());
+                        let end = start.saturating_add(*page_size).min(records.len());
                         *records = records[start..end].to_vec();
                     } else {
                         records.clear();
@@ -2117,7 +2248,7 @@ pub fn try_apply_pipeline_stages_to_vec(
                 let mut grouped_records = Vec::new();
                 let timestamp = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
+                    .unwrap_or_default()
                     .as_millis() as i64;
 
                 for (group_key, group_records) in groups {
@@ -2219,6 +2350,7 @@ pub fn try_apply_pipeline_stages_to_vec(
                         timestamp,
                         type_tag: 5, // String
                         flags: 0x01,
+                        namespace: Vec::new(),
                         stream_name: stream_name.clone(),
                         key: crate::storage::key::StreamKey::from_str_truncated(&group_key),
                         value: DataValue::String(serde_json::Value::Object(obj).to_string()),
@@ -2253,8 +2385,16 @@ pub fn try_apply_pipeline_stages_to_vec(
 
                 // Group by window start boundary
                 let mut windows: BTreeMap<i64, Vec<Record>> = BTreeMap::new();
+                // A zero-length window would divide by zero. The parser rejects
+                // it, but the typed builder can still construct one.
+                if *duration_ms == 0 {
+                    return Err(LivenError::Query(
+                        "window: duration must be at least 1 ms".to_string(),
+                    ));
+                }
+                let width = ms_to_i64(*duration_ms);
                 for r in records.iter() {
-                    let win_start = (r.timestamp / (*duration_ms as i64)) * (*duration_ms as i64);
+                    let win_start = r.timestamp.div_euclid(width).saturating_mul(width);
                     windows.entry(win_start).or_default().push(r.clone());
                 }
 
@@ -2333,6 +2473,7 @@ pub fn try_apply_pipeline_stages_to_vec(
                         timestamp: win_start,
                         type_tag: val.type_tag(),
                         flags: 0x01,
+                        namespace: Vec::new(),
                         stream_name,
                         key: crate::storage::key::StreamKey::from_str_truncated(&format!(
                             "window_{}",
@@ -2382,8 +2523,8 @@ pub fn try_apply_pipeline_stages_to_vec(
                             DataValue::UInt(u) => u.to_string(),
                             _ => format!("{:?}", key_val),
                         };
-                        let window_min = record.timestamp - *within_ms as i64;
-                        let window_max = record.timestamp + *within_ms as i64;
+                        let window_min = record.timestamp.saturating_sub(ms_to_i64(*within_ms));
+                        let window_max = record.timestamp.saturating_add(ms_to_i64(*within_ms));
 
                         let mut matched_count = 0u64;
                         let mut merged_value = datavalue_to_json(&record.value);
@@ -2551,6 +2692,18 @@ pub fn execute_query_stream(
     )
 }
 
+/// Run long, blocking work from a query without stalling an async worker:
+/// inside a multi-threaded Tokio runtime the worker hands its other tasks off
+/// first (`block_in_place`); anywhere else the closure simply runs.
+fn run_blocking<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
 #[cfg(test)]
 mod pending_tests {
     use super::*;
@@ -2559,12 +2712,13 @@ mod pending_tests {
     fn pending_insert_guard_clears_on_drop() {
         let dir = tempfile::tempdir().unwrap();
         let engine = StorageEngine::new(dir.path(), 1024 * 1024).unwrap();
-        assert!(engine.mark_insert_pending("s:k"));
+        let k = IndexKey::new(&[], "s", b"k").unwrap();
+        assert!(engine.mark_insert_pending(&k));
         assert_eq!(engine.pending_insert_count(), 1);
         {
             let _guard = PendingInsertGuard {
                 engine: &engine,
-                keys: vec!["s:k".to_string()],
+                keys: vec![k.clone()],
             };
         }
         assert_eq!(engine.pending_insert_count(), 0);
@@ -2574,11 +2728,12 @@ mod pending_tests {
     fn pending_insert_guard_clears_on_panic() {
         let dir = tempfile::tempdir().unwrap();
         let engine = StorageEngine::new(dir.path(), 1024 * 1024).unwrap();
-        assert!(engine.mark_insert_pending("s:k"));
+        let k = IndexKey::new(&[], "s", b"k").unwrap();
+        assert!(engine.mark_insert_pending(&k));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = PendingInsertGuard {
                 engine: &engine,
-                keys: vec!["s:k".to_string()],
+                keys: vec![k.clone()],
             };
             panic!("simulated caller panic");
         }));

@@ -54,3 +54,6 @@ auth_*
 liven.status
 bench-results/
 liven.key
+
+# At-rest encryption master key (created next to liven.toml)
+master.key

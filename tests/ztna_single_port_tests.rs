@@ -206,30 +206,46 @@ async fn test_ztna_development_mode() {
             webui_port: port - 1,
             max_connections: 10000,
             broadcast_capacity: 4096,
+            max_frame_mb: 64,
+            auth_timeout_secs: 10,
+            idle_timeout_secs: 0,
+            max_pending_connections: 256,
+            allow_insecure_transport: false,
+            cors_allowed_origins: Vec::new(),
         },
         storage: StorageConfig {
             data_directory: test_dir.to_string_lossy().to_string(),
             max_segment_size_mb: 10,
 
             sync_mode: "always".to_string(),
+            format_version: 2,
+            snapshot_interval_secs: 600,
         },
         limits: LimitsConfig {
             max_concurrent_streams: 10,
+            max_streams_per_namespace: 0,
+            max_key_bytes: 1024,
+            max_namespace_component_bytes: 256,
+            max_namespace_index_ram_mb: None,
             max_open_file_descriptors: 10,
             max_index_ram_mb: 10,
             max_segment_size_mb: 10,
             max_scan_results: 100_000,
 
             index_high_water_percent: 90,
+            scan_threads: 0,
         },
         security: SecurityConfig {
             mode: "none".to_string(),
             auth_key: None,
             master_key: None,
+            encryption: Default::default(),
             ztna: None,
         },
 
         retention: Default::default(),
+        integrity: Default::default(),
+        backup: Default::default(),
     };
 
     let engine = Arc::new(StorageEngine::new(&config.storage.data_directory, 1024 * 1024).unwrap());
@@ -254,7 +270,7 @@ async fn test_ztna_development_mode() {
     );
 
     let mut client = client_res.unwrap();
-    let query_res = client.query("select 1").await;
+    let query_res = client.query("status()").await;
     assert!(query_res.is_ok(), "Failed to execute query in dev mode");
 
     let _ = fs::remove_dir_all(&test_dir);
@@ -287,26 +303,40 @@ async fn test_ztna_production_mode_cleartext_rejected() {
             webui_port: port - 1,
             max_connections: 10000,
             broadcast_capacity: 4096,
+            max_frame_mb: 64,
+            auth_timeout_secs: 10,
+            idle_timeout_secs: 0,
+            max_pending_connections: 256,
+            allow_insecure_transport: false,
+            cors_allowed_origins: Vec::new(),
         },
         storage: StorageConfig {
             data_directory: test_dir.to_string_lossy().to_string(),
             max_segment_size_mb: 10,
 
             sync_mode: "always".to_string(),
+            format_version: 2,
+            snapshot_interval_secs: 600,
         },
         limits: LimitsConfig {
             max_concurrent_streams: 10,
+            max_streams_per_namespace: 0,
+            max_key_bytes: 1024,
+            max_namespace_component_bytes: 256,
+            max_namespace_index_ram_mb: None,
             max_open_file_descriptors: 10,
             max_index_ram_mb: 10,
             max_segment_size_mb: 10,
             max_scan_results: 100_000,
 
             index_high_water_percent: 90,
+            scan_threads: 0,
         },
         security: SecurityConfig {
             mode: "none".to_string(),
             auth_key: None,
             master_key: None,
+            encryption: Default::default(),
             ztna: Some(ZtnaConfig {
                 enabled: true,
                 cert_path: Some(test_dir.join("server.crt").to_string_lossy().to_string()),
@@ -316,6 +346,8 @@ async fn test_ztna_production_mode_cleartext_rejected() {
         },
 
         retention: Default::default(),
+        integrity: Default::default(),
+        backup: Default::default(),
     };
 
     let engine = Arc::new(StorageEngine::new(&config.storage.data_directory, 1024 * 1024).unwrap());
@@ -335,7 +367,10 @@ async fn test_ztna_production_mode_cleartext_rejected() {
             .await;
 
     if let Ok(mut client) = client_res {
-        let query_res = client.query("select 1").await;
+        // A valid query must still fail because the cleartext transport itself
+        // is rejected; using an unparseable query here would pass for the wrong
+        // reason.
+        let query_res = client.query("status()").await;
         assert!(
             query_res.is_err(),
             "Cleartext raw TCP query must be rejected/fail under production mTLS mode"
@@ -408,26 +443,40 @@ async fn test_ztna_production_mode_mtls_success_with_filtering() {
             webui_port: port - 1,
             max_connections: 10000,
             broadcast_capacity: 4096,
+            max_frame_mb: 64,
+            auth_timeout_secs: 10,
+            idle_timeout_secs: 0,
+            max_pending_connections: 256,
+            allow_insecure_transport: false,
+            cors_allowed_origins: Vec::new(),
         },
         storage: StorageConfig {
             data_directory: test_dir.to_string_lossy().to_string(),
             max_segment_size_mb: 10,
 
             sync_mode: "always".to_string(),
+            format_version: 2,
+            snapshot_interval_secs: 600,
         },
         limits: LimitsConfig {
             max_concurrent_streams: 10,
+            max_streams_per_namespace: 0,
+            max_key_bytes: 1024,
+            max_namespace_component_bytes: 256,
+            max_namespace_index_ram_mb: None,
             max_open_file_descriptors: 10,
             max_index_ram_mb: 10,
             max_segment_size_mb: 10,
             max_scan_results: 100_000,
 
             index_high_water_percent: 90,
+            scan_threads: 0,
         },
         security: SecurityConfig {
             mode: "none".to_string(),
             auth_key: None,
             master_key: None,
+            encryption: Default::default(),
             ztna: Some(ZtnaConfig {
                 enabled: true,
                 cert_path: Some(test_dir.join("server.crt").to_string_lossy().to_string()),
@@ -437,6 +486,8 @@ async fn test_ztna_production_mode_mtls_success_with_filtering() {
         },
 
         retention: Default::default(),
+        integrity: Default::default(),
+        backup: Default::default(),
     };
 
     // Start server

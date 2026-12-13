@@ -12,8 +12,9 @@
 
 use hdrhistogram::Histogram;
 use liven::executor::execute_query;
-use liven::storage::{RecoveryMode, StorageEngine};
+use liven::storage::{RecoveryMode, StorageEngine, StorageOptions};
 use liven::types::{DataValue, Query};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,9 @@ struct Args {
     segment_mb: u64,
     max_fds: usize,
     max_index_ram_mb: usize,
+    encrypted: bool,
+    sync: String,
+    with_backup: bool,
 }
 
 impl Default for Args {
@@ -52,6 +56,9 @@ impl Default for Args {
             segment_mb: 256,
             max_fds: 64,
             max_index_ram_mb: 1024,
+            encrypted: false,
+            sync: "always".to_string(),
+            with_backup: false,
         }
     }
 }
@@ -128,10 +135,15 @@ fn parse_args() -> Result<Args, String> {
                     .parse()
                     .map_err(|e: std::num::ParseIntError| e.to_string())?
             }
+            "--encrypted" => args.encrypted = true,
+            "--with-backup" => args.with_backup = true,
+            "--sync" => {
+                args.sync = iter.next().ok_or("--sync needs a value")?;
+            }
             "--bench" => {}
             "--help" | "-h" => {
                 println!(
-                    "write_path_bench --writers 1,8,32,128 --ops 200 --modes embedded,executor-hold,executor-narrow,tcp"
+                    "write_path_bench --writers 1,8,32,128 --ops 200 --modes embedded,executor-hold,executor-narrow,tcp [--encrypted] [--with-backup] [--sync always|off]"
                 );
                 std::process::exit(0);
             }
@@ -142,19 +154,53 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn make_engine(args: &Args, dir: &std::path::Path) -> Arc<StorageEngine> {
-    let engine = StorageEngine::new_with_tuning(
-        dir,
-        args.segment_mb * 1024 * 1024,
-        RecoveryMode::Default,
-        64,
-        args.max_index_ram_mb as u64 * 1024 * 1024,
-        args.max_fds,
-        10_000,
-        4_096,
-        5_000,
-        2_048,
-    )
-    .expect("engine");
+    #[allow(unused_mut)]
+    let mut options = StorageOptions::new(dir)
+        .segment_size(args.segment_mb * 1024 * 1024)
+        .recovery_mode(RecoveryMode::Default)
+        .max_streams(64)
+        .max_index_ram_bytes(args.max_index_ram_mb as u64 * 1024 * 1024)
+        .max_fds(args.max_fds)
+        .max_connections(10_000)
+        .broadcast_capacity(4_096)
+        .commit_drain_window_us(5_000)
+        .commit_max_batch_size(2_048);
+
+    #[cfg(feature = "test-hooks")]
+    {
+        options = options.sync_mode(&args.sync);
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        assert_eq!(
+            args.sync, "always",
+            "--sync requires the 'test-hooks' feature"
+        );
+    }
+
+    if args.encrypted {
+        #[cfg(feature = "crypto")]
+        {
+            let key_path = dir
+                .parent()
+                .unwrap_or(dir)
+                .join(format!("liven-bench-master-{}.key", std::process::id()));
+            let cfg = liven::crypto::MasterKeyConfig {
+                path: Some(key_path),
+                ..Default::default()
+            };
+            let cipher = liven::crypto::open(dir, &cfg).expect("open crypto");
+            options = options
+                .encryption_mode(liven::cipher::EncryptionMode::On)
+                .cipher(Arc::new(cipher));
+        }
+        #[cfg(not(feature = "crypto"))]
+        {
+            panic!("--encrypted requires the 'crypto' feature (--all-features)");
+        }
+    }
+
+    let engine = options.open().expect("engine");
     // No background compaction in this benchmark.
     let mut engine = engine;
     engine.compaction_threshold_segments = usize::MAX;
@@ -184,6 +230,26 @@ fn run_embedded(
     args: &Args,
     writers: usize,
 ) -> (Histogram<u64>, Duration) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let backup_thread = if args.with_backup {
+        let engine = engine.clone();
+        let stop = stop.clone();
+        let dir = tempfile::tempdir().expect("backup tempdir");
+        Some(std::thread::spawn(move || {
+            let _keep = dir;
+            while !stop.load(Ordering::Relaxed) {
+                let target = _keep.path().join("bk");
+                if let Err(e) = engine.backup_to(&target, liven::backup::BackupOptions::default()) {
+                    eprintln!("backup failed during bench: {e}");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }))
+    } else {
+        None
+    };
+
     let barrier = Arc::new(Barrier::new(writers + 1));
     let mut handles = Vec::with_capacity(writers);
     for writer in 0..writers {
@@ -214,7 +280,12 @@ fn run_embedded(
         }));
     }
     barrier.wait();
-    merge_histograms(handles)
+    let result = merge_histograms(handles);
+    stop.store(true, Ordering::Relaxed);
+    if let Some(thread) = backup_thread {
+        let _ = thread.join();
+    }
+    result
 }
 
 fn run_executor_hold(
@@ -322,29 +393,45 @@ fn start_server(engine: Arc<StorageEngine>, data_dir: &std::path::Path, port: u1
             webui_port: 0,
             max_connections: 10_000,
             broadcast_capacity: 4096,
+            max_frame_mb: 64,
+            auth_timeout_secs: 10,
+            idle_timeout_secs: 0,
+            max_pending_connections: 256,
+            allow_insecure_transport: false,
+            cors_allowed_origins: Vec::new(),
         },
         storage: StorageConfig {
             data_directory: data_dir.to_string_lossy().into_owned(),
             max_segment_size_mb: 256,
             sync_mode: "always".to_string(),
+            format_version: 2,
+            snapshot_interval_secs: 600,
         },
         limits: LimitsConfig {
             max_concurrent_streams: 64,
+            max_streams_per_namespace: 0,
+            max_key_bytes: 1024,
+            max_namespace_component_bytes: 256,
+            max_namespace_index_ram_mb: None,
             max_open_file_descriptors: 64,
             max_index_ram_mb: 1024,
             max_segment_size_mb: 256,
             max_scan_results: 100_000,
 
             index_high_water_percent: 90,
+            scan_threads: 0,
         },
         security: SecurityConfig {
             mode: "none".to_string(),
             auth_key: None,
             master_key: None,
+            encryption: Default::default(),
             ztna: None,
         },
 
         retention: Default::default(),
+        integrity: Default::default(),
+        backup: Default::default(),
     };
 
     std::thread::spawn(move || {
@@ -485,6 +572,12 @@ fn main() {
                 Mode::Tcp => "tcp",
             };
             print_row(label, writers, &hist, wall, metrics, args.ops);
+            if args.with_backup && *mode == Mode::Embedded {
+                println!(
+                    "  with-backup max latency: {:.2} µs",
+                    hist.max() as f64 / 1000.0
+                );
+            }
             if *mode == Mode::Tcp {
                 // The server thread owns the engine; keep the data dir alive.
                 std::mem::forget(dir);

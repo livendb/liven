@@ -17,7 +17,8 @@ use std::time::Duration;
 #[tokio::test]
 async fn test_client_protocol_prefixes() {
     let test_dir = format!(
-        "./data_liven_prefix_test_{}",
+        "{}/data_liven_prefix_test_{}",
+        std::env::temp_dir().display(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -38,29 +39,45 @@ async fn test_client_protocol_prefixes() {
             webui_port: port - 1,
             max_connections: 10000,
             broadcast_capacity: 4096,
+            max_frame_mb: 64,
+            auth_timeout_secs: 10,
+            idle_timeout_secs: 0,
+            max_pending_connections: 256,
+            allow_insecure_transport: false,
+            cors_allowed_origins: Vec::new(),
         },
         storage: StorageConfig {
             data_directory: test_dir.to_string(),
             max_segment_size_mb: 10,
             sync_mode: "always".to_string(),
+            format_version: 2,
+            snapshot_interval_secs: 600,
         },
         limits: LimitsConfig {
             max_concurrent_streams: 10,
+            max_streams_per_namespace: 0,
+            max_key_bytes: 1024,
+            max_namespace_component_bytes: 256,
+            max_namespace_index_ram_mb: None,
             max_open_file_descriptors: 10,
             max_index_ram_mb: 10,
             max_segment_size_mb: 10,
             max_scan_results: 100_000,
 
             index_high_water_percent: 90,
+            scan_threads: 0,
         },
         security: SecurityConfig {
             mode: "none".to_string(),
             auth_key: None,
             master_key: None,
+            encryption: Default::default(),
             ztna: None,
         },
 
         retention: Default::default(),
+        integrity: Default::default(),
+        backup: Default::default(),
     };
 
     // Spin up storage engine
@@ -103,7 +120,8 @@ async fn test_client_listen_stream() {
     use futures_util::StreamExt;
 
     let test_dir = format!(
-        "./data_liven_listen_test_{}",
+        "{}/data_liven_listen_test_{}",
+        std::env::temp_dir().display(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -123,30 +141,46 @@ async fn test_client_listen_stream() {
             webui_port: port - 1,
             max_connections: 10000,
             broadcast_capacity: 4096,
+            max_frame_mb: 64,
+            auth_timeout_secs: 10,
+            idle_timeout_secs: 0,
+            max_pending_connections: 256,
+            allow_insecure_transport: false,
+            cors_allowed_origins: Vec::new(),
         },
         storage: StorageConfig {
             data_directory: test_dir.to_string(),
             max_segment_size_mb: 10,
 
             sync_mode: "always".to_string(),
+            format_version: 2,
+            snapshot_interval_secs: 600,
         },
         limits: LimitsConfig {
             max_concurrent_streams: 10,
+            max_streams_per_namespace: 0,
+            max_key_bytes: 1024,
+            max_namespace_component_bytes: 256,
+            max_namespace_index_ram_mb: None,
             max_open_file_descriptors: 10,
             max_index_ram_mb: 10,
             max_segment_size_mb: 10,
             max_scan_results: 100_000,
 
             index_high_water_percent: 90,
+            scan_threads: 0,
         },
         security: SecurityConfig {
             mode: "none".to_string(),
             auth_key: None,
             master_key: None,
+            encryption: Default::default(),
             ztna: None,
         },
 
         retention: Default::default(),
+        integrity: Default::default(),
+        backup: Default::default(),
     };
 
     let engine = Arc::new(StorageEngine::new(&config.storage.data_directory, 1024 * 1024).unwrap());

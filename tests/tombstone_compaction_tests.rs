@@ -23,7 +23,7 @@ fn test_tombstone_compaction_lifecycle() {
 
     // Initialize StorageEngine with a tight segment limit (150 bytes)
     // Wrapped in a block or scope if you need to test structural dropping later
-    let engine = StorageEngine::new(&path, 150).unwrap();
+    let engine = StorageEngine::new(&path, 256).unwrap();
 
     // 2. Append key "k1" and value "v1"
     engine
@@ -41,7 +41,7 @@ fn test_tombstone_compaction_lifecycle() {
         .unwrap()
         .expect("Key k1 should exist initially");
     assert_eq!(r_init.value, DataValue::String("v1".to_string()));
-    assert!(engine.skipmap.contains_key(&"test_stream:k1".to_string()));
+    assert!(engine.contains_key("test_stream", "k1"));
 
     // 4. Append a tombstone for "k1" (marking it as deleted)
     engine
@@ -50,7 +50,7 @@ fn test_tombstone_compaction_lifecycle() {
 
     // 5. Verify get("test_stream", "k1") immediately returns None (index-purged)
     assert!(engine.get("test_stream", "k1").unwrap().is_none());
-    assert!(!engine.skipmap.contains_key(&"test_stream:k1".to_string()));
+    assert!(!engine.contains_key("test_stream", "k1"));
 
     // 6. scan_historical is the legacy raw-log scan (kept for history()/fallback),
     // so it still surfaces the pre-delete k1 frame. The *query* path, however, now
@@ -71,8 +71,11 @@ fn test_tombstone_compaction_lifecycle() {
         1,
         "scan_historical (legacy raw scan) excludes tombstone frames — only the active record appears"
     );
+    // The active-state bits must be `FLAG_ACTIVE`; the payload-v2 bit (0x10) may
+    // also be set because this record was written into a v2-format segment.
     assert_eq!(
-        k1_records[0].flags, 0x01,
+        k1_records[0].flags & 0x03,
+        0x01,
         "Remaining record must have active flag"
     );
 

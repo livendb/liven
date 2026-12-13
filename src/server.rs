@@ -1,6 +1,6 @@
 // Rebuild trigger for embedded static UI assets
 use crate::codec::{LivenCodec, LivenFrame};
-use crate::error::LivenError;
+use crate::error::{LivenError, WireError};
 use crate::executor::{apply_pipeline_stages_to_vec, execute_query, execute_query_stream};
 use crate::parser::{parse_pipeline, parse_query};
 use crate::storage::StorageEngine;
@@ -55,6 +55,9 @@ pub struct SessionInfo {
     /// revocation checker can find the underlying key.
     pub auth_key_hash: String,
     pub last_seen: std::time::Instant,
+    /// When the session was created; it expires 8 hours later regardless of
+    /// activity.
+    pub created_at: std::time::Instant,
 }
 
 use std::pin::Pin;
@@ -148,7 +151,7 @@ impl ServerState {
     pub fn write_status_file(&self) -> std::io::Result<()> {
         use std::io::Write;
 
-        let status_file = "liven.status";
+        let status_file = self.engine.data_dir_ref().join("liven.status");
         let mut file = std::fs::File::create(status_file)?;
 
         let status = format!(
@@ -568,10 +571,20 @@ pub async fn run_server(
         )
         .route("/api/ingest", post(ingest_handler))
         .route("/api/query", post(query_handler))
+        .route("/api/memory/remember", post(memory_remember_handler))
+        .route("/api/memory/recall", post(memory_recall_handler))
+        .route("/api/memory/forget", post(memory_forget_handler))
         .route("/api/streams", get(list_streams_handler))
         .fallback(static_handler)
-        .with_state(state.clone())
-        .layer(CorsLayer::permissive());
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            http_guard,
+        ))
+        .with_state(state.clone());
+    let ui_app = match cors_layer(&config.server.cors_allowed_origins) {
+        Some(cors) => ui_app.layer(cors),
+        None => ui_app,
+    };
 
     let env = config.server.environment.trim().to_lowercase();
     let ztna_enabled = config.security.ztna.as_ref().is_some_and(|z| z.enabled);
@@ -627,19 +640,32 @@ pub async fn run_server(
     info!("LIVEN listening on native wire scheme liven://{}", db_addr);
 
     let state_for_tcp = state.clone();
+    // Connections still authenticating hold one of these slots as well as a
+    // connection slot, so unauthenticated clients cannot use up every slot.
+    let pending_slots = Arc::new(tokio::sync::Semaphore::new(
+        config.server.max_pending_connections.max(1),
+    ));
+    let auth_timeout = Duration::from_secs(config.server.auth_timeout_secs.max(1));
     let tcp_handle = tokio::spawn(async move {
         loop {
             match db_listener.accept().await {
-                Ok((stream, _)) => {
+                Ok((stream, peer)) => {
                     let state_clone = state_for_tcp.clone();
                     let acceptor_opt = tls_acceptor.clone();
 
+                    // Never block the accept loop: when every slot is taken,
+                    // close the new socket straight away.
+                    let Ok(pending) = pending_slots.clone().try_acquire_owned() else {
+                        tracing::warn!(
+                            "closing connection from {peer}: too many connections waiting to authenticate"
+                        );
+                        continue;
+                    };
                     match state_clone
                         .engine
                         .conn_semaphore
                         .clone()
-                        .acquire_owned()
-                        .await
+                        .try_acquire_owned()
                     {
                         Ok(permit) => {
                             tokio::spawn(async move {
@@ -662,10 +688,27 @@ pub async fn run_server(
                                         None,
                                         is_auth_key,
                                         permit,
+                                        Some(pending),
                                     )
                                     .await;
                                 } else if let Some(acceptor) = acceptor_opt {
-                                    match acceptor.accept(stream).await {
+                                    let handshake =
+                                        tokio::time::timeout(auth_timeout, acceptor.accept(stream))
+                                            .await;
+                                    // The client certificate is the credential:
+                                    // after the handshake it is no longer pending.
+                                    drop(pending);
+                                    let handshake = match handshake {
+                                        Ok(result) => result,
+                                        Err(_) => {
+                                            tracing::warn!(
+                                                "mTLS handshake from {peer} timed out after {}s",
+                                                auth_timeout.as_secs()
+                                            );
+                                            return;
+                                        }
+                                    };
+                                    match handshake {
                                         Ok(tls_stream) => {
                                             let cn_opt = {
                                                 let (_, session) = tls_stream.get_ref();
@@ -715,6 +758,7 @@ pub async fn run_server(
                                                         Some(close_rx),
                                                         false,
                                                         permit,
+                                                        None,
                                                     )
                                                     .await;
                                                 } else {
@@ -726,6 +770,7 @@ pub async fn run_server(
                                                         None,
                                                         false,
                                                         permit,
+                                                        None,
                                                     )
                                                     .await;
                                                 }
@@ -746,8 +791,10 @@ pub async fn run_server(
                                 }
                             });
                         }
-                        Err(e) => {
-                            tracing::error!("Failed to acquire connection semaphore permit: {}", e);
+                        Err(_) => {
+                            tracing::warn!(
+                                "closing connection from {peer}: server.max_connections reached"
+                            );
                         }
                     }
                 }
@@ -766,6 +813,7 @@ pub async fn run_server(
         close_rx: Option<tokio::sync::oneshot::Receiver<()>>,
         is_auth_key_mode: bool,
         _permit: tokio::sync::OwnedSemaphorePermit,
+        pending: Option<tokio::sync::OwnedSemaphorePermit>,
     ) where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
@@ -780,8 +828,25 @@ pub async fn run_server(
             }
         };
 
-        let framed = tokio_util::codec::Framed::new(stream, LivenCodec::default());
+        let max_frame = state
+            .config
+            .server
+            .max_frame_mb
+            .max(1)
+            .saturating_mul(1024 * 1024);
+        let framed = tokio_util::codec::Framed::new(
+            stream,
+            LivenCodec::default().with_max_frame_len(max_frame),
+        );
         let (mut writer, mut reader) = framed.split();
+
+        // In auth_key mode a connection must send `Connect` with a valid key
+        // first, within `auth_timeout_secs`; nothing else is processed before.
+        let mut authenticated = !is_auth_key_mode;
+        let mut pending = if authenticated { None } else { pending };
+        let auth_deadline = tokio::time::Instant::now()
+            + Duration::from_secs(state.config.server.auth_timeout_secs.max(1));
+        let idle_timeout = state.config.server.idle_timeout_secs;
 
         // P12: Warn on production connections with no security
         if state.config.server.environment == "production" && state.config.security.mode == "none" {
@@ -791,10 +856,34 @@ pub async fn run_server(
         }
 
         loop {
+            let deadline = if !authenticated {
+                Some(auth_deadline)
+            } else if idle_timeout > 0 {
+                Some(tokio::time::Instant::now() + Duration::from_secs(idle_timeout))
+            } else {
+                None
+            };
             tokio::select! {
-                frame_res = reader.next() => {
+                frame_res = next_frame(&mut reader, deadline) => {
+                    let Some(frame_res) = frame_res else {
+                        let err = if authenticated {
+                            WireError::new("idle_timeout", "Connection closed after being idle")
+                        } else {
+                            WireError::new("auth_timeout", "Authentication timed out")
+                        };
+                        let _ = writer.send(crate::codec::LivenFrame::Err(err.into_message())).await;
+                        break;
+                    };
                     match frame_res {
                         Some(Ok(frame)) => {
+                            if !authenticated && !matches!(frame, crate::codec::LivenFrame::Connect { .. }) {
+                                let err = WireError::new(
+                                    "auth_required",
+                                    "Authenticate with Connect before sending requests",
+                                );
+                                let _ = writer.send(crate::codec::LivenFrame::Err(err.into_message())).await;
+                                break;
+                            }
                             match frame {
                                 crate::codec::LivenFrame::Connect { client_id, .. } => {
                                     if is_auth_key_mode {
@@ -803,6 +892,9 @@ pub async fn run_server(
                                         if let Some(auth_rec) = lookup_key_by_hash(&state.engine, &hash_hex) {
                                             if auth_rec.status == "active" {
                                                 capabilities = crate::server::capabilities_for_role(&auth_rec.role);
+                                                authenticated = true;
+                                                // Authenticated: free the pending slot.
+                                                drop(pending.take());
                                                     let (close_tx, new_close_rx) = tokio::sync::oneshot::channel::<()>();
                                                 {
                                                     let mut conns = state.active_connections.lock().unwrap();
@@ -820,11 +912,23 @@ pub async fn run_server(
                                                     break;
                                                 }
                                             } else {
-                                                let _ = writer.send(crate::codec::LivenFrame::Err("Authentication failed: Key has been revoked".to_string())).await;
+                                                let err = WireError::new(
+                                                    "auth_revoked",
+                                                    "Authentication failed: key has been revoked",
+                                                );
+                                                let _ = writer
+                                                    .send(crate::codec::LivenFrame::Err(err.into_message()))
+                                                    .await;
                                                 break;
                                             }
                                         } else {
-                                            let _ = writer.send(crate::codec::LivenFrame::Err("Authentication failed".to_string())).await;
+                                            let err = WireError::new(
+                                                "auth_failed",
+                                                "Authentication failed",
+                                            );
+                                            let _ = writer
+                                                .send(crate::codec::LivenFrame::Err(err.into_message()))
+                                                .await;
                                             break;
                                         }
                                     } else if writer.send(LivenFrame::Ok).await.is_err() {
@@ -833,18 +937,13 @@ pub async fn run_server(
                                 }
                                 crate::codec::LivenFrame::Query(query_str) => {
                                     if !check_query_capabilities(&query_str, capabilities) {
-                                        let error_record = Record {
-                                            sequence_id: 0,
-                                            timestamp: 0,
-                                            type_tag: 0,
-                                            flags: 0,
-                                            stream_name: "error".to_string(),
-                                            key: crate::storage::key::StreamKey::from_str_truncated("error"),
-                                            value: DataValue::String(
-                                                "SECURITY ERROR: Insufficient capabilities for this operation".to_string(),
-                                            ),
-                                        };
-                                        let _ = writer.send(crate::codec::LivenFrame::Records(vec![error_record])).await;
+                                        let err = WireError::new(
+                                            "insufficient_capabilities",
+                                            "Insufficient capabilities for this operation",
+                                        );
+                                        let _ = writer
+                                            .send(crate::codec::LivenFrame::Err(err.into_message()))
+                                            .await;
                                         continue;
                                     }
 
@@ -863,7 +962,13 @@ pub async fn run_server(
                                         let pipeline_stages = match parse_pipeline(pipeline_str) {
                                             Ok(stages) => stages,
                                             Err(e) => {
-                                                let _ = writer.send(crate::codec::LivenFrame::Err(format!("Listen query parse error: {}", e))).await;
+                                                let err = WireError::new(
+                                                    "parse_error",
+                                                    format!("Listen query parse error: {}", e),
+                                                );
+                                                let _ = writer
+                                                    .send(crate::codec::LivenFrame::Err(err.into_message()))
+                                                    .await;
                                                 break;
                                             }
                                         };
@@ -944,7 +1049,7 @@ pub async fn run_server(
                                             break;
                                         }
                                     } else {
-                                        let result = match parse_query(&query_str) {
+                                        let records = match parse_query(&query_str) {
                                             Ok(query) => match execute_query(&engine_client, &query) {
                                                 Ok(records) => {
                                                     records.into_iter().filter(|rec| {
@@ -952,30 +1057,23 @@ pub async fn run_server(
                                                     }).collect()
                                                 }
                                                 Err(e) => {
-                                                    vec![Record {
-                                                        sequence_id: 0,
-                                                        timestamp: 0,
-                                                        type_tag: 0,
-                                                        flags: 0,
-                                                        stream_name: "error".to_string(),
-                                                        key: crate::storage::key::StreamKey::from_str_truncated("error"),
-                                                        value: DataValue::String(format!("Execution error: {}", e)),
-                                                    }]
+                                                    let err = WireError::from_liven(&e);
+                                                    let _ = writer
+                                                        .send(crate::codec::LivenFrame::Err(err.into_message()))
+                                                        .await;
+                                                    continue;
                                                 }
                                             },
                                             Err(e) => {
-                                                vec![Record {
-                                                    sequence_id: 0,
-                                                    timestamp: 0,
-                                                    type_tag: 0,
-                                                    flags: 0,
-                                                    stream_name: "error".to_string(),
-                                                    key: crate::storage::key::StreamKey::from_str_truncated("error"),
-                                                    value: DataValue::String(format!("Parser error: {}", e)),
-                                                }]
+                                                let err =
+                                                    WireError::new("parse_error", format!("Parser error: {}", e));
+                                                let _ = writer
+                                                    .send(crate::codec::LivenFrame::Err(err.into_message()))
+                                                    .await;
+                                                continue;
                                             }
                                         };
-                                        if writer.send(crate::codec::LivenFrame::Records(result)).await.is_err() {
+                                        if writer.send(crate::codec::LivenFrame::Records(records)).await.is_err() {
                                             break;
                                         }
                                     }
@@ -1042,6 +1140,20 @@ pub fn capabilities_for_role(role: &str) -> u8 {
     crate::security::capabilities_for_role(role)
 }
 
+/// Next frame from `reader`, or `None` if `deadline` passes first.
+async fn next_frame<St>(
+    reader: &mut St,
+    deadline: Option<tokio::time::Instant>,
+) -> Option<Option<St::Item>>
+where
+    St: futures_util::Stream + Unpin,
+{
+    match deadline {
+        Some(at) => tokio::time::timeout_at(at, reader.next()).await.ok(),
+        None => Some(reader.next().await),
+    }
+}
+
 pub fn check_query_capabilities(query_str: &str, capabilities: u8) -> bool {
     if capabilities == crate::security::CAP_ROOT {
         return true;
@@ -1075,6 +1187,15 @@ pub fn check_query_capabilities(query_str: &str, capabilities: u8) -> bool {
             }
             crate::types::Query::ListStreams => (capabilities & crate::security::CAP_READ) != 0,
             crate::types::Query::Status => (capabilities & crate::security::CAP_READ) != 0,
+            // Writes a full copy of the database: administrators only.
+            crate::types::Query::Backup { .. } => {
+                (capabilities & crate::security::CAP_ROOT) == crate::security::CAP_ROOT
+            }
+            // Irreversibly destroys a tenant's data: administrators only.
+            crate::types::Query::ShredTenant { .. }
+            | crate::types::Query::RotateTenantKey { .. } => {
+                (capabilities & crate::security::CAP_ROOT) == crate::security::CAP_ROOT
+            }
             crate::types::Query::Pipeline(stages) => {
                 let mut requires_delete = false;
                 for stage in &stages {
@@ -1100,95 +1221,143 @@ pub fn check_query_capabilities(query_str: &str, capabilities: u8) -> bool {
     }
 }
 
-/// Validates that the request originates from the same host as the server.
-/// This prevents external access to REST endpoints that are intended only
-/// for the embedded Web UI.
-fn is_request_from_ui(headers: &HeaderMap, config: &crate::config::ServerConfig) -> bool {
-    let host_port = format!("{}:{}", config.host, config.webui_port);
-    let localhost = format!("127.0.0.1:{}", config.webui_port);
-    let localhost6 = format!("[::1]:{}", config.webui_port);
-    let localhost_name = format!("localhost:{}", config.webui_port);
+/// Map a `WireError` onto a REST response.
+///
+/// The status code and human-readable body keep the pre-existing shape so
+/// current HTTP clients keep working; the stable machine code travels in
+/// `x-liven-error-code`.
+fn wire_error_response(
+    status: StatusCode,
+    err: WireError,
+    mut headers: HeaderMap,
+) -> axum::response::Response {
+    if let Ok(code) = header::HeaderValue::from_str(&err.code) {
+        headers.insert("x-liven-error-code", code);
+    }
+    (status, headers, err.message).into_response()
+}
 
-    // Check Host header
-    if let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok())
-        && (host == host_port || host == localhost || host == localhost6 || host == localhost_name)
-    {
-        return true;
+/// `host[:port]` of an `Origin` value (`scheme://host[:port]`), lowercased.
+fn origin_authority(origin: &str) -> Option<String> {
+    let (_, rest) = origin.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    (!authority.is_empty()).then(|| authority.to_ascii_lowercase())
+}
+
+fn is_loopback_authority(authority: &str) -> bool {
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.rsplit_once(':').map_or(authority, |(h, _)| h)
+    };
+    host == "localhost" || host == "::1" || host.starts_with("127.")
+}
+
+/// Browser-facing request checks for the HTTP API and dashboard, then
+/// security headers on every response.
+///
+/// - With `security.mode = "none"` the `Host` must be loopback or the
+///   configured host, so a page that rebinds its DNS name to 127.0.0.1 cannot
+///   reach an unauthenticated development server.
+/// - A request carrying an `Origin` (every browser fetch and WebSocket) must
+///   come from this server's own origin or from `server.cors_allowed_origins`.
+///   This stops other sites from driving the API or opening the WebSocket with
+///   the user's session. Non-browser clients send no `Origin` and are
+///   unaffected; they still need a session or auth key.
+async fn http_guard(
+    State(state): State<Arc<ServerState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let headers = request.headers();
+    let host = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .map(|h| h.to_ascii_lowercase());
+    let server = &state.config.server;
+
+    if state.config.security.mode == "none" {
+        let configured = format!("{}:{}", server.host, server.webui_port).to_ascii_lowercase();
+        let ok = host
+            .as_deref()
+            .is_some_and(|h| is_loopback_authority(h) || h == configured);
+        if !ok {
+            return (StatusCode::FORBIDDEN, "Host not allowed").into_response();
+        }
     }
 
-    // Check Origin header (set by browsers)
     if let Some(origin) = headers.get(header::ORIGIN).and_then(|h| h.to_str().ok()) {
-        let origin_clean = origin
-            .trim_start_matches("http://")
-            .trim_start_matches("https://");
-        if origin_clean == host_port
-            || origin_clean == localhost
-            || origin_clean == localhost6
-            || origin_clean == localhost_name
-        {
-            return true;
+        let same_origin = origin_authority(origin).is_some_and(|a| Some(&a) == host.as_ref());
+        let listed = server
+            .cors_allowed_origins
+            .iter()
+            .any(|allowed| allowed.trim_end_matches('/').eq_ignore_ascii_case(origin));
+        if !same_origin && !listed {
+            return (StatusCode::FORBIDDEN, "Origin not allowed").into_response();
         }
     }
 
-    // Check Referer header (fallback)
-    if let Some(referer) = headers.get(header::REFERER).and_then(|h| h.to_str().ok())
-        && let Some(after) = referer.split("://").nth(1)
-    {
-        let authority = after.split('/').next().unwrap_or("");
-        if authority == host_port
-            || authority == localhost
-            || authority == localhost6
-            || authority == localhost_name
-        {
-            return true;
-        }
+    let mut response = next.run(request).await;
+    let h = response.headers_mut();
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::X_FRAME_OPTIONS,
+        header::HeaderValue::from_static("DENY"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        header::HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; \
+             style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; \
+             font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; \
+             connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; \
+             form-action 'self'; frame-ancestors 'none'",
+        ),
+    );
+    response
+}
+
+/// CORS for `server.cors_allowed_origins`. Empty: no CORS headers at all, so
+/// browsers only allow same-origin calls (all the bundled dashboard needs).
+fn cors_layer(origins: &[String]) -> Option<CorsLayer> {
+    let parsed: Vec<header::HeaderValue> = origins
+        .iter()
+        .filter_map(|o| header::HeaderValue::from_str(o.trim_end_matches('/')).ok())
+        .collect();
+    if parsed.is_empty() {
+        return None;
     }
-
-    false
+    Some(
+        CorsLayer::new()
+            .allow_origin(parsed)
+            .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
+            .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
+            .allow_credentials(true),
+    )
 }
 
-// WebSocket handler
-#[derive(Deserialize)]
-struct WsParams {
-    token: Option<String>,
-}
-
+// WebSocket handler. The session comes from the `liven_session` cookie (the
+// dashboard) or an `Authorization: Bearer <session>` header (other clients),
+// never from the URL, where it would end up in proxy and access logs.
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<ServerState>>,
-    AxumQuery(params): AxumQuery<WsParams>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    // Extract session token and role for per-query re-validation
     let (session_token, session_role) = if state.config.security.mode == "auth_key" {
-        let token = if let Some(t) = params.token {
-            let sessions = state.sessions.lock().unwrap();
-            if sessions.contains_key(&t) {
-                Some(t)
-            } else {
-                None
-            }
-        } else if let Some(cookie_val) = extract_session_cookie(&headers) {
-            let sessions = state.sessions.lock().unwrap();
-            if sessions.contains_key(&cookie_val) {
-                Some(cookie_val)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        if let Some(tok) = token {
-            let sessions = state.sessions.lock().unwrap();
-            let role = sessions
-                .get(&tok)
-                .map(|s| s.role.clone())
-                .unwrap_or_default();
-            (Some(tok), role)
-        } else {
+        // Same checks as every REST call: idle and absolute timeouts, and the
+        // role re-read from auth_keys (a revoked key is refused).
+        let Ok((_, role, _)) = validate_session_and_slide(&state, &headers) else {
             return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
-        }
+        };
+        (session_id_from_headers(&headers), role)
     } else {
         (None, "admin".to_string())
     };
@@ -1222,7 +1391,11 @@ enum WsResponse {
     #[serde(rename = "pong")]
     Pong,
     #[serde(rename = "error")]
-    Error { message: String },
+    Error {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        message: String,
+    },
 }
 
 async fn handle_socket(
@@ -1265,7 +1438,7 @@ async fn handle_socket(
                 _ = stats_interval.tick() => {
                     let metrics = engine_metrics.metrics().unwrap_or((0, 0, 0, 0));
                     let next_seq = engine_metrics.next_sequence_id();
-                    let keys = engine_metrics.skipmap.len();
+                    let keys = engine_metrics.live_key_count();
 
                     let resp = WsResponse::Metrics {
                         ram_usage: metrics.0,
@@ -1354,7 +1527,10 @@ async fn handle_socket(
                             }
                         }
                         Err(e) => {
-                            let resp = WsResponse::Error { message: e };
+                            let resp = WsResponse::Error {
+                                code: Some("parse_error".to_string()),
+                                message: e,
+                            };
                             if let Ok(msg_str) = serde_json::to_string(&resp) {
                                 let mut sender_guard = sender_for_query.lock().await;
                                 let _ = sender_guard.send(Message::Text(msg_str)).await;
@@ -1362,7 +1538,10 @@ async fn handle_socket(
                         }
                     },
                     Err(e) => {
-                        let resp = WsResponse::Error { message: e };
+                        let resp = WsResponse::Error {
+                            code: Some("parse_error".to_string()),
+                            message: e,
+                        };
                         if let Ok(msg_str) = serde_json::to_string(&resp) {
                             let mut sender_guard = sender_for_query.lock().await;
                             let _ = sender_guard.send(Message::Text(msg_str)).await;
@@ -1402,6 +1581,7 @@ async fn handle_socket(
 
                                     if !check_query_capabilities(&query, capabilities) {
                                         let resp = WsResponse::Error {
+                                            code: Some("insufficient_capabilities".to_string()),
                                             message: "Insufficient capabilities for this query".to_string(),
                                         };
                                         if let Ok(msg_str) = serde_json::to_string(&resp) {
@@ -1481,6 +1661,20 @@ fn json_to_datavalue(val: serde_json::Value) -> DataValue {
     }
 }
 
+/// The session id from the `liven_session` cookie, else from an
+/// `Authorization: Bearer <id>` header.
+fn session_id_from_headers(headers: &HeaderMap) -> Option<String> {
+    if let Some(cookie_val) = extract_session_cookie(headers) {
+        return Some(cookie_val);
+    }
+    let auth_header = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let token = auth_header
+        .strip_prefix("Bearer ")
+        .unwrap_or(auth_header)
+        .trim();
+    (!token.is_empty()).then(|| token.to_string())
+}
+
 fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
     let cookie_header = headers.get(header::COOKIE)?.to_str().ok()?;
     for cookie in cookie_header.split(';') {
@@ -1500,19 +1694,7 @@ pub fn validate_session_and_slide(
         return Ok(("admin".to_string(), "admin".to_string(), HeaderMap::new()));
     }
 
-    let session_id = if let Some(cookie_val) = extract_session_cookie(headers) {
-        cookie_val
-    } else if let Some(auth_header) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-    {
-        let token = if auth_header.starts_with("Bearer ") {
-            &auth_header["Bearer ".len()..]
-        } else {
-            auth_header
-        };
-        token.trim().to_string()
-    } else {
+    let Some(session_id) = session_id_from_headers(headers) else {
         return Err(StatusCode::UNAUTHORIZED);
     };
 
@@ -1524,8 +1706,8 @@ pub fn validate_session_and_slide(
             return Err(StatusCode::UNAUTHORIZED);
         }
 
-        // 8 hours absolute timeout (28800 seconds)
-        if session.last_seen.elapsed() > Duration::from_secs(28800) {
+        // 8 hours absolute timeout (28800 seconds), counted from creation.
+        if session.created_at.elapsed() > Duration::from_secs(28800) {
             sessions.remove(&session_id);
             return Err(StatusCode::UNAUTHORIZED);
         }
@@ -1571,12 +1753,8 @@ struct SystemLoginRequest {
 
 async fn system_auth_login_handler(
     State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
     Json(payload): Json<SystemLoginRequest>,
 ) -> Response {
-    if !is_request_from_ui(&headers, &state.config.server) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     let token = payload.token.trim();
     if token.is_empty() {
         return (StatusCode::BAD_REQUEST, "Authorization key cannot be empty").into_response();
@@ -1632,6 +1810,7 @@ async fn system_auth_login_handler(
                         role: role.clone(),
                         auth_key_hash: auth_rec.auth_key.clone(),
                         last_seen: std::time::Instant::now(),
+                        created_at: std::time::Instant::now(),
                     },
                 );
             }
@@ -1674,9 +1853,6 @@ async fn system_auth_status_handler(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if !is_request_from_ui(&headers, &state.config.server) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     if let Some(cookie_val) = extract_session_cookie(&headers) {
         let mut sessions = state.sessions.lock().unwrap();
         if let Some(session) = sessions.get_mut(&cookie_val) {
@@ -2092,12 +2268,14 @@ async fn ingest_handler(
 
     let capabilities = crate::server::capabilities_for_role(&role);
     if capabilities & crate::security::CAP_INSERT == 0 {
-        return (
+        return wire_error_response(
             StatusCode::FORBIDDEN,
+            WireError::new(
+                "insufficient_capabilities",
+                "Insufficient capabilities: write access required",
+            ),
             slide_headers,
-            "Insufficient capabilities: write access required",
-        )
-            .into_response();
+        );
     }
 
     // Server only supports JSONL format for ingest (not MessagePack)
@@ -2105,32 +2283,29 @@ async fn ingest_handler(
         match serde_json::from_slice::<Vec<RawIngestRecord>>(&body) {
             Ok(recs) => rcs_to_batch(recs),
             Err(e) => {
-                return (
+                return wire_error_response(
                     StatusCode::BAD_REQUEST,
+                    WireError::new("invalid_request", format!("JSON error: {}", e)),
                     slide_headers,
-                    format!("JSON error: {}", e),
-                )
-                    .into_response();
+                );
             }
         };
 
     if items.is_empty() {
-        return (
+        return wire_error_response(
             StatusCode::BAD_REQUEST,
+            WireError::new("invalid_request", "Empty ingestion batch"),
             slide_headers,
-            "Empty ingestion batch",
-        )
-            .into_response();
+        );
     }
 
     match state.engine.append_batch(items) {
         Ok(recs) => (StatusCode::OK, slide_headers, Json(recs)).into_response(),
-        Err(e) => (
+        Err(e) => wire_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
+            WireError::from_liven(&e),
             slide_headers,
-            format!("Storage error: {}", e),
-        )
-            .into_response(),
+        ),
     }
 }
 
@@ -2145,6 +2320,187 @@ struct QueryRequest {
     query: String,
 }
 
+// ───────────────────────────── agent memory ─────────────────────────────
+
+#[derive(Deserialize)]
+struct MemoryTarget {
+    /// Namespace path, e.g. `["acme", "agent-7"]`.
+    namespace: Vec<String>,
+    /// Memory stream inside the namespace (default `memories`).
+    #[serde(default)]
+    stream: Option<String>,
+}
+
+impl MemoryTarget {
+    fn store(&self, state: &ServerState) -> crate::memory::MemoryStore {
+        crate::memory::MemoryStore::new(
+            state.engine.clone(),
+            self.namespace.clone(),
+            self.stream
+                .as_deref()
+                .unwrap_or(crate::memory::DEFAULT_MEMORY_STREAM),
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct MemoryRememberRequest {
+    #[serde(flatten)]
+    target: MemoryTarget,
+    text: String,
+    embedding: Vec<f32>,
+    #[serde(default)]
+    metadata: Option<serde_json::Value>,
+    #[serde(default)]
+    ttl_ms: Option<u64>,
+    #[serde(default)]
+    id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MemoryRecallRequest {
+    #[serde(flatten)]
+    target: MemoryTarget,
+    embedding: Vec<f32>,
+    #[serde(default = "default_recall_k")]
+    k: usize,
+    /// Recall as of this time (ms since the epoch) instead of now.
+    #[serde(default)]
+    as_of_ms: Option<i64>,
+}
+
+fn default_recall_k() -> usize {
+    5
+}
+
+#[derive(Deserialize)]
+struct MemoryForgetRequest {
+    #[serde(flatten)]
+    target: MemoryTarget,
+    id: String,
+}
+
+/// Authenticate the request and check it carries `needed` capabilities. The
+/// error is the ready-to-send response (axum handlers return it directly).
+#[allow(clippy::result_large_err)]
+fn memory_auth(
+    state: &ServerState,
+    headers: &HeaderMap,
+    needed: u8,
+) -> Result<HeaderMap, axum::response::Response> {
+    let (_user, role, slide_headers) =
+        validate_session_and_slide(state, headers).map_err(|s| s.into_response())?;
+    if crate::server::capabilities_for_role(&role) & needed != needed {
+        return Err(wire_error_response(
+            StatusCode::FORBIDDEN,
+            WireError::new(
+                "insufficient_capabilities",
+                "Insufficient capabilities for this memory operation",
+            ),
+            slide_headers,
+        ));
+    }
+    Ok(slide_headers)
+}
+
+fn memory_error(e: LivenError, headers: HeaderMap) -> axum::response::Response {
+    let status = match e {
+        LivenError::Query(_) | LivenError::Config(_) => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    wire_error_response(status, WireError::from_liven(&e), headers)
+}
+
+fn recalled_json(hit: &crate::memory::Recalled) -> serde_json::Value {
+    serde_json::json!({
+        "id": hit.memory.id,
+        "text": hit.memory.text,
+        "score": hit.score,
+        "metadata": hit.memory.metadata,
+        "remembered_ms": hit.memory.remembered_ms,
+        "expires_ms": hit.memory.expires_ms,
+    })
+}
+
+async fn memory_remember_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(req): Json<MemoryRememberRequest>,
+) -> axum::response::Response {
+    let slide = match memory_auth(&state, &headers, crate::security::CAP_INSERT) {
+        Ok(h) => h,
+        Err(resp) => return resp,
+    };
+    let store = req.target.store(&state);
+    let mut memory = crate::memory::NewMemory::new(req.text, req.embedding);
+    memory.metadata = req.metadata;
+    memory.ttl_ms = req.ttl_ms;
+    memory.id = req.id;
+    match tokio::task::spawn_blocking(move || store.remember(memory)).await {
+        Ok(Ok(id)) => {
+            (StatusCode::OK, slide, Json(serde_json::json!({ "id": id }))).into_response()
+        }
+        Ok(Err(e)) => memory_error(e, slide),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn memory_recall_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(req): Json<MemoryRecallRequest>,
+) -> axum::response::Response {
+    let slide = match memory_auth(&state, &headers, crate::security::CAP_READ) {
+        Ok(h) => h,
+        Err(resp) => return resp,
+    };
+    let store = req.target.store(&state);
+    let k = req.k.min(1000);
+    let embedding = req.embedding;
+    let as_of = req.as_of_ms;
+    let result = tokio::task::spawn_blocking(move || match as_of {
+        Some(at) => store.recall_as_of(&embedding, k, at),
+        None => store.recall(&embedding, k),
+    })
+    .await;
+    match result {
+        Ok(Ok(hits)) => {
+            let results: Vec<serde_json::Value> = hits.iter().map(recalled_json).collect();
+            (
+                StatusCode::OK,
+                slide,
+                Json(serde_json::json!({ "results": results })),
+            )
+                .into_response()
+        }
+        Ok(Err(e)) => memory_error(e, slide),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn memory_forget_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(req): Json<MemoryForgetRequest>,
+) -> axum::response::Response {
+    let slide = match memory_auth(&state, &headers, crate::security::CAP_DELETE) {
+        Ok(h) => h,
+        Err(resp) => return resp,
+    };
+    let store = req.target.store(&state);
+    let id = req.id;
+    match tokio::task::spawn_blocking(move || store.forget(&id)).await {
+        Ok(Ok(existed)) => (
+            StatusCode::OK,
+            slide,
+            Json(serde_json::json!({ "forgotten": existed })),
+        )
+            .into_response(),
+        Ok(Err(e)) => memory_error(e, slide),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 async fn query_handler(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
@@ -2157,12 +2513,14 @@ async fn query_handler(
 
     let capabilities = crate::server::capabilities_for_role(&role);
     if !check_query_capabilities(&payload.query, capabilities) {
-        return (
+        return wire_error_response(
             StatusCode::FORBIDDEN,
+            WireError::new(
+                "insufficient_capabilities",
+                "Insufficient capabilities for this query",
+            ),
             slide_headers,
-            "Insufficient capabilities for this query",
-        )
-            .into_response();
+        );
     }
 
     // Server only supports JSON format (accept header ignored)
@@ -2211,19 +2569,17 @@ async fn query_handler(
 
                 (StatusCode::OK, slide_headers, Json(results)).into_response()
             }
-            Err(e) => (
+            Err(e) => wire_error_response(
                 StatusCode::BAD_REQUEST,
+                WireError::from_liven(&e),
                 slide_headers,
-                format!("Query execution error: {}", e),
-            )
-                .into_response(),
+            ),
         },
-        Err(e) => (
+        Err(e) => wire_error_response(
             StatusCode::BAD_REQUEST,
+            WireError::new("parse_error", format!("Parser error: {}", e)),
             slide_headers,
-            format!("Parser error: {}", e),
-        )
-            .into_response(),
+        ),
     }
 }
 
@@ -2238,12 +2594,14 @@ async fn list_streams_handler(
 
     let capabilities = crate::server::capabilities_for_role(&role);
     if capabilities & crate::security::CAP_READ == 0 {
-        return (
+        return wire_error_response(
             StatusCode::FORBIDDEN,
+            WireError::new(
+                "insufficient_capabilities",
+                "Insufficient capabilities: read access required",
+            ),
             slide_headers,
-            "Insufficient capabilities: read access required",
-        )
-            .into_response();
+        );
     }
 
     let streams = state.engine.list_streams();
@@ -2373,15 +2731,9 @@ async fn static_handler(uri: axum::http::Uri) -> impl IntoResponse {
     }
 }
 
-async fn system_config_handler(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    // Allow UI requests to fetch config without authentication
-    // This is necessary for the UI to determine the security mode before authenticating
-    if !is_request_from_ui(&headers, &state.config.server) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
+async fn system_config_handler(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    // Public: the dashboard reads the security mode here before logging in.
+    // Browser requests from other origins are refused by `http_guard`.
 
     let config = state.config.clone();
 
@@ -2449,6 +2801,7 @@ mod tests {
                 role: "admin".to_string(),
                 auth_key_hash: key_hash.clone(),
                 last_seen: std::time::Instant::now(),
+                created_at: std::time::Instant::now(),
             },
         );
 

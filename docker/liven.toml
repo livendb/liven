@@ -5,6 +5,11 @@ db_port = 43121
 webui_port = 43120
 max_connections = 10000
 broadcast_capacity = 4096
+# The image ships without certificates, so the native port is plain TCP and
+# auth keys cross the network unencrypted. Keep it on a private network or put
+# TLS in front. For mTLS, mount certs, enable [security.ztna] below and set this
+# to false.
+allow_insecure_transport = true
 
 [storage]
 data_directory = "/var/lib/liven"
@@ -19,6 +24,20 @@ max_scan_results = 100000
 
 [security]
 mode = "auth_key"
+
+# Encryption is off in the image on purpose: a master key generated inside the
+# container would be lost when the container is recreated, and the data with
+# it. To encrypt, pass the key as a secret (LIVEN_MASTER_KEY, base64 of 32
+# bytes) or mount it and set master_key_path, then set mode = "on".
+[security.encryption]
+mode = "off"
+
+# The external integrity anchor must live outside the data directory and
+# survive the container: mount a second volume at /var/lib/liven-anchor.
+# Starting an existing database without its anchor fails closed (it looks like
+# a rollback), so never recreate the container without this volume.
+[integrity]
+external_anchor_path = "/var/lib/liven-anchor/latest.anchor"
 
 [security.ztna]
 enabled = false
