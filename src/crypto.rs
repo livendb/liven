@@ -1073,7 +1073,7 @@ impl KeyRegistry {
     /// to make a fingerprint-mismatch error actionable.
     pub fn open(data_dir: &Path, provider: Arc<dyn KeyProvider>, key_source: &str) -> Result<Self> {
         let keys_dir = data_dir.join("keys");
-        fs::create_dir_all(&keys_dir)?;
+        create_private_dir(&keys_dir)?;
         sync_dir(data_dir)?;
         // Finish (or discard) an interrupted master-key rotation first.
         recover_rotation(&keys_dir)?;
@@ -1168,10 +1168,14 @@ impl KeyRegistry {
         let json =
             serde_json::to_vec(event).map_err(|e| CryptoError::CorruptManifest(e.to_string()))?;
         let mac = self.provider.manifest_mac(&json);
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.manifest_path)?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&self.manifest_path)?;
         f.write_all(hex(&mac).as_bytes())?;
         f.write_all(b" ")?;
         f.write_all(&json)?;
@@ -1819,6 +1823,19 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+/// Create a directory (and missing parents) with mode 0700 on Unix. An existing
+/// directory keeps its mode; the production permission check reports it.
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
 }
 
 fn sync_dir(path: &Path) -> std::io::Result<()> {

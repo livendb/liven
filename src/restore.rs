@@ -149,7 +149,14 @@ pub fn restore_backup(
     // 3. Copy into a staging directory beside the destination (same
     //    filesystem, so the final rename is atomic).
     let staging = staging_path(destination)?;
-    fs::create_dir(&staging).map_err(LivenError::Io)?;
+    // The staging directory becomes the data directory: 0700 like a new one.
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&staging).map_err(LivenError::Io)?;
     let ledgers = collect_shred_ledgers(&verified.target, options)?;
     let result = stage_and_verify(&verified, &staging, options, &ledgers);
     let (segments, bytes, shredded_tenants) = match result {
@@ -287,7 +294,13 @@ fn stage_and_verify(
 
     if !body.keys.files.is_empty() {
         let keys = staging.join("keys");
-        fs::create_dir(&keys).map_err(LivenError::Io)?;
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&keys).map_err(LivenError::Io)?;
         for file in &body.keys.files {
             let src = target.join(object_path(&file.hash));
             let dst = keys.join(safe_name(&file.name)?);
