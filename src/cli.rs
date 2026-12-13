@@ -306,7 +306,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         "keys" => {
             if args.len() < 3 {
                 eprintln!(
-                    "usage: liven keys <init|integrity-init|rotate-master|rotate-tenant|recovery-init|recovery-export|recovery-rewrap> ..."
+                    "usage: liven keys <init|integrity-init|rotate-master|rotate-tenant|recovery-init|recovery-export|recovery-rewrap|recovery-import> ..."
                 );
                 exit(2);
             }
@@ -759,6 +759,97 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                                 .map_err(|e| e.to_string())?;
                         write_private(&out_path, &rewrapped).map_err(|e| e.to_string())?;
                         println!("rewrapped recovery export into {}", out_path.display());
+                        Ok(())
+                    })();
+                    if let Err(e) = result {
+                        eprintln!("error: {e}");
+                        exit(1);
+                    }
+                }
+                #[cfg(feature = "pqc")]
+                "recovery-import" => {
+                    // Disaster recovery: unseal a recovery export with the
+                    // offline secret and write it back as the master key.
+                    let config = load_config(&args)?;
+                    let mut secret_path: Option<PathBuf> = None;
+                    let mut in_path: Option<PathBuf> = None;
+                    let mut out_path: Option<PathBuf> = config
+                        .security
+                        .encryption
+                        .master_key_path
+                        .as_ref()
+                        .map(PathBuf::from);
+                    let mut i = 3;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--secret" if i + 1 < args.len() => {
+                                secret_path = Some(PathBuf::from(&args[i + 1]));
+                                i += 2;
+                            }
+                            "--in" if i + 1 < args.len() => {
+                                in_path = Some(PathBuf::from(&args[i + 1]));
+                                i += 2;
+                            }
+                            "--path" if i + 1 < args.len() => {
+                                out_path = Some(PathBuf::from(&args[i + 1]));
+                                i += 2;
+                            }
+                            _ => i += 1,
+                        }
+                    }
+                    let (Some(secret_path), Some(in_path)) = (secret_path, in_path) else {
+                        eprintln!(
+                            "error: --secret <recovery-secret> --in <export> are required [--path <master-key-out>]"
+                        );
+                        exit(2);
+                    };
+                    let out_path = out_path.unwrap_or_else(liven::crypto::default_master_key_path);
+                    let data_dir = PathBuf::from(&config.storage.data_directory);
+                    let result = (|| -> Result<(), String> {
+                        if out_path.exists() {
+                            return Err(format!(
+                                "refusing to overwrite an existing master key at {}",
+                                out_path.display()
+                            ));
+                        }
+                        let secret = liven::pqc::HybridRecoverySecret::from_bytes(
+                            &fs::read(&secret_path).map_err(|e| e.to_string())?,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let blob = fs::read(&in_path).map_err(|e| e.to_string())?;
+                        let raw = liven::pqc::unseal_master_key(&secret, &blob)
+                            .map_err(|e| format!("cannot unseal the export: {e}"))?;
+                        let master = liven::crypto::MasterKey::from_bytes(&raw[..])
+                            .map_err(|e| e.to_string())?;
+                        // Check the key against the data directory's key registry
+                        // before writing it. The registry refuses a key that
+                        // does not match its recorded fingerprint.
+                        if data_dir.join("keys").join("manifest.log").exists() {
+                            let provider =
+                                Arc::new(liven::crypto::LocalKeyProvider::from_master(&master));
+                            liven::crypto::open_with_provider(
+                                &data_dir,
+                                provider,
+                                "recovery import".to_string(),
+                            )
+                            .map_err(|e| {
+                                format!(
+                                    "the recovered key does not open {}: {e}",
+                                    data_dir.display()
+                                )
+                            })?;
+                            println!(
+                                "verified against the key registry in {}",
+                                data_dir.display()
+                            );
+                        } else {
+                            println!(
+                                "note: {} has no key registry yet; the key was not verified (restore the data first to verify)",
+                                data_dir.display()
+                            );
+                        }
+                        master.save(&out_path).map_err(|e| e.to_string())?;
+                        println!("wrote master key to {} (0600)", out_path.display());
                         Ok(())
                     })();
                     if let Err(e) = result {
