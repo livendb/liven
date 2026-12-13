@@ -5710,11 +5710,18 @@ fn lock_data_dir(path: &Path) -> crate::error::Result<Arc<File>> {
         .truncate(false)
         .open(&lock_path)
         .map_err(LivenError::Io)?;
-    if file.try_lock_exclusive().is_err() {
-        return Err(LivenError::Config(format!(
-            "data directory {} is already in use by another LIVEN process",
-            path.display()
-        )));
+    // Retry briefly: a child process spawned (fork/exec) by this process at
+    // the moment a previous engine closed the lock file holds the lock until
+    // its exec closes inherited descriptors.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while file.try_lock_exclusive().is_err() {
+        if Instant::now() >= deadline {
+            return Err(LivenError::Config(format!(
+                "data directory {} is already in use by another LIVEN process",
+                path.display()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
     Ok(Arc::new(file))
 }
