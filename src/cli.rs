@@ -1446,7 +1446,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     println!("  Web UI Port: {}", web_p);
 
                     // Read and display status file if available
-                    let status_file = "liven.status";
+                    let status_file = format!("{}/liven.status", get_data_dir());
                     if let Ok(status_content) = fs::read_to_string(status_file) {
                         for line in status_content.lines() {
                             if let Some((key, value)) = line.split_once('=') {

@@ -98,13 +98,13 @@ add ~2.8 µs (AVX2 Poly1305 backend).
 
 ## 6. Known limits and open items
 
-- Single node only; no directory lock against a second process opening the same data directory.
+- Single node only. A second process opening the same data directory is refused (`LOCK` file).
 - `server.idle_timeout_secs` defaults to 0 (idle authenticated connections stay open).
 - Without `[backup] root` a shred reaches an older backup target only at its next backup;
-  deleting shred-ledger entries is not detectable from the ledger itself.
+  deleting shred-ledger entries is not detectable from the ledger itself. Keep the backup root
+  on write-once storage (S3 Object Lock / WORM) or restricted to the LIVEN service account.
 - Runtime `set_stream_retention` changes are in memory; configure retention in `liven.toml` /
   `LivenConfig` to make it permanent. Retention is per stream name across all namespaces.
-- `liven.status` is written to the process working directory.
 - `storage.rs` is ~8,500 lines and holds two near-duplicate scan paths.
 - The TUI has no automated tests beyond compilation.
 

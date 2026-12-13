@@ -151,7 +151,7 @@ impl ServerState {
     pub fn write_status_file(&self) -> std::io::Result<()> {
         use std::io::Write;
 
-        let status_file = "liven.status";
+        let status_file = self.engine.data_dir_ref().join("liven.status");
         let mut file = std::fs::File::create(status_file)?;
 
         let status = format!(
