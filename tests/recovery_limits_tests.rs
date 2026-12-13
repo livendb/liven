@@ -52,6 +52,7 @@ fn streams_above_default_reopen_with_configured_limit() {
     // Same configured limit -> recovery succeeds.
     let e = open(dir.path(), 1024, 256).unwrap();
     assert!(e.list_streams().len() >= 40, "all streams recovered");
+    drop(e);
 
     // Limit LOWER than the data -> the same clear error.
     let err = match open(dir.path(), 32, 256) {

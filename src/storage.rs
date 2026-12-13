@@ -402,6 +402,9 @@ impl FlushMetrics {
 
 pub struct StorageEngine {
     data_dir: PathBuf,
+    /// Exclusive advisory lock on `<data_dir>/LOCK`, held for the engine's
+    /// lifetime so a second process cannot open the same directory.
+    _dir_lock: Arc<File>,
     max_segment_size: u64,
     current_sequence_id: Arc<AtomicU64>,
     active_segment_id: Arc<AtomicU64>,
@@ -1131,6 +1134,7 @@ impl StorageEngine {
         }
         let path = data_dir.as_ref().to_path_buf();
         ensure_data_dir(&path)?;
+        let dir_lock = lock_data_dir(&path)?;
         ensure_shred_log(&path)?;
         let integrity_open = Integrity::open(&path, &integrity_options)?;
         let integrity = integrity_open.manager;
@@ -1178,6 +1182,7 @@ impl StorageEngine {
 
         let mut engine = Self {
             data_dir: path,
+            _dir_lock: dir_lock.clone(),
             max_segment_size,
             current_sequence_id: current_sequence_id.clone(),
             active_segment_id: active_segment_id.clone(),
@@ -1579,6 +1584,7 @@ impl StorageEngine {
     ) -> crate::error::Result<RecoveryReport> {
         let path = data_dir.as_ref().to_path_buf();
         ensure_data_dir(&path)?;
+        let dir_lock = lock_data_dir(&path)?;
         ensure_shred_log(&path)?;
         let integrity_open = Integrity::open(&path, &options.integrity)?;
         let integrity = integrity_open.manager;
@@ -1597,6 +1603,7 @@ impl StorageEngine {
 
         let mut engine = Self {
             data_dir: path,
+            _dir_lock: dir_lock.clone(),
             max_segment_size,
             current_sequence_id: Arc::new(AtomicU64::new(1)),
             active_segment_id: active_segment_id.clone(),
@@ -5689,6 +5696,27 @@ fn build_scan_pool(threads: usize) -> Option<Arc<rayon::ThreadPool>> {
         .build()
         .ok()
         .map(Arc::new)
+}
+
+/// Take an exclusive lock on `<data_dir>/LOCK`. Fails if another process (or
+/// another engine in this process) already has the directory open. The OS
+/// releases the lock when the file is closed, including after a crash.
+fn lock_data_dir(path: &Path) -> crate::error::Result<Arc<File>> {
+    let lock_path = path.join("LOCK");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(LivenError::Io)?;
+    if file.try_lock_exclusive().is_err() {
+        return Err(LivenError::Config(format!(
+            "data directory {} is already in use by another LIVEN process",
+            path.display()
+        )));
+    }
+    Ok(Arc::new(file))
 }
 
 fn ensure_data_dir(path: &Path) -> crate::error::Result<()> {
