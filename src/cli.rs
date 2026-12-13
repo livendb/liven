@@ -171,7 +171,7 @@ fn build_storage_options(
     if require_external_anchor && config.integrity.enabled {
         let Some(anchor) = config.integrity.external_anchor_path.as_ref() else {
             return Err(
-                "server mode requires an external integrity anchor. Add this to liven.toml:\n\n[integrity]\nexternal_anchor_path = \"/var/lib/liven/latest.anchor\"\n\nThe path must be outside the data directory."
+                "server mode requires an external integrity anchor. Add this to liven.toml:\n\n[integrity]\nexternal_anchor_path = \"/var/lib/liven-anchor/latest.anchor\"\n\nThe path must be outside the data directory."
                     .into(),
             );
         };

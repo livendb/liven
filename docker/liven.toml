@@ -32,5 +32,12 @@ mode = "auth_key"
 [security.encryption]
 mode = "off"
 
+# The external integrity anchor must live outside the data directory and
+# survive the container: mount a second volume at /var/lib/liven-anchor.
+# Starting an existing database without its anchor fails closed (it looks like
+# a rollback), so never recreate the container without this volume.
+[integrity]
+external_anchor_path = "/var/lib/liven-anchor/latest.anchor"
+
 [security.ztna]
 enabled = false

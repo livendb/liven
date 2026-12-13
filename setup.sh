@@ -47,6 +47,9 @@ mkdir -p /var/log/liven
 chmod 700 /var/log/liven
 mkdir -p /var/lib/liven
 chmod 700 /var/lib/liven
+# External integrity anchor: outside the data directory (required by liven start).
+mkdir -p /var/lib/liven-anchor
+chmod 700 /var/lib/liven-anchor
 
 # Copy binary to system bin path
 if [ -f target/release/liven ]; then
@@ -77,6 +80,9 @@ mode = "auth_key"
 
 # At-rest encryption is on for this new data folder (mode "auto"). The master
 # key is created at /etc/liven/master.key on first start: back it up.
+
+[integrity]
+external_anchor_path = "/var/lib/liven-anchor/latest.anchor"
 
 [security.ztna]
 enabled = true
@@ -154,6 +160,9 @@ data_directory = "/var/lib/liven"
 
 [security]
 mode = "none"
+
+[integrity]
+external_anchor_path = "/var/lib/liven-anchor/latest.anchor"
 EOF
 fi
 

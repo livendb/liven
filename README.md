@@ -44,7 +44,8 @@ curl --proto '=https' --tlsv1.2 -sSfL https://livendb.com/install | sh
 
 # Install via Docker
 docker pull ghcr.io/livendb/liven:latest
-docker run -p 43121:43121 -p 43120:43120 -v ./data:/var/lib/liven livendb/liven:latest
+docker run -p 43121:43121 -p 43120:43120 \
+  -v liven-data:/var/lib/liven -v liven-anchor:/var/lib/liven-anchor ghcr.io/livendb/liven
 
 # Launch the server
 liven start
@@ -84,7 +85,8 @@ Databases today make you choose: batch or stream? Historical or real-time? Key-v
 curl --proto '=https' --tlsv1.2 -sSfL https://livendb.com/install | sh
 
 # Or via Docker
-docker run -p 43121:43121 -p 43120:43120 ghcr.io/livendb/liven
+docker run -p 43121:43121 -p 43120:43120 \
+  -v liven-data:/var/lib/liven -v liven-anchor:/var/lib/liven-anchor ghcr.io/livendb/liven
 
 # Or build from source
 cargo build --release --features full
