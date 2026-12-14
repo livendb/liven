@@ -3,6 +3,11 @@
 All notable changes to LivenDB are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow semver.
 
+## [0.2.1]
+
+Patch release: documentation update for the 0.2.0 agent memory API and query
+commands, plus README cleanup.
+
 ## [0.2.0]
 
 Foundations release for the memory-layer work (phase 0). Existing 0.1.x data

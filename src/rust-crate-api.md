@@ -15,6 +15,7 @@ or as a client over the wire protocol.
 - [Explain](#explain)
 - [Pipeline Update / Delete](#pipeline-update--delete)
 - [Real-Time Subscriptions](#real-time-subscriptions)
+- [Agent Memory](#agent-memory)
 - [Metrics & Compaction](#metrics--compaction)
 - [Typed Filters](#typed-filters)
 - [Working with Records](#working-with-records)
@@ -27,23 +28,23 @@ or as a client over the wire protocol.
 
 ```toml
 [dependencies]
-liven = "0.2.0"                        # full build (server, TUI, TLS)
+liven = "0.2.1"                        # full build (server, TUI, TLS)
 ```
 
 For a minimal embedded build with no server, TUI, or TLS:
 
 ```toml
 [dependencies]
-liven = { version = "0.2.0", default-features = false }      # core only
+liven = { version = "0.2.1", default-features = false }      # core only
 ```
 
 Select individual features:
 
 ```toml
 [dependencies]
-liven = { version = "0.2.0", default-features = false, features = ["tls"] }   # core + TLS
-liven = { version = "0.2.0", default-features = false, features = ["server", "tls"] }  # core + server + TLS
-liven = { version = "0.2.0", features = ["tui"] }  # full + TUI (already included)
+liven = { version = "0.2.1", default-features = false, features = ["tls"] }   # core + TLS
+liven = { version = "0.2.1", default-features = false, features = ["server", "tls"] }  # core + server + TLS
+liven = { version = "0.2.1", features = ["tui"] }  # full + TUI (already included)
 ```
 
 ---
@@ -427,6 +428,9 @@ let q = pipeline.build_delete();     // -> Query::PipelineDelete
 | `.group(field, aggs)`                   | `Group`        | Group by field            |
 | `.distinct(field)`                      | `Distinct`     | Deduplicate               |
 | `.vector_filter(field, vec, threshold)` | `VectorFilter` | Vector similarity         |
+| `.vector_search(field, vec, k)`         | `VectorSearch` | Top-k vector search       |
+| `.recall(query, k)`                     | `Recall`       | Memory recall (after from)|
+| `.history()`                            | `History`      | Every version of a key    |
 | `.enrich(stream, key)`                  | `Enrich`       | Left join                 |
 | `.correlate(stream, key, ms)`           | `Correlate`    | Windowed join             |
 | `.chain(stream, key)`                   | `Chain`        | Multi-hop join            |
@@ -535,6 +539,95 @@ while let Some(Ok(record)) = stream.next().await {
 // Or with formatted output
 client.tail_stream("events", "json").await?;
 ```
+
+---
+
+## Agent Memory
+
+Memory is stored as ordinary records in a stream (default `memories`) inside a
+namespace. Embeddings come from your own model and are stored as int8 vectors
+(L2-normalised); use `f32` vectors for queries. A store uses one embedding
+dimension.
+
+### Embedded — `MemoryStore`
+
+```rust,ignore
+use liven::memory::NewMemory;
+use serde_json::json;
+
+let db = Liven::open("./data")?;
+let memory = db.memory(&["acme", "agent-7"]);       // stream "memories"
+let custom = db.memory_in(&["acme"], "facts");      // named stream
+
+let embedding = vec![0.12_f32, -0.4, 0.33];
+let id = memory.remember(
+    NewMemory::new("prefers email", embedding)
+        .metadata(json!({"user": "u_123"}))
+        .ttl_ms(86_400_000)                         // optional expiry
+        .id("m1"),                                  // optional id
+)?;
+
+let hits = memory.recall(&query_embedding, 5)?;     // Vec<Recalled>
+let filtered = memory.recall_filtered(&query_embedding, 5, |m| {
+    m.metadata.as_ref().and_then(|v| v["user"].as_str()) == Some("u_123")
+})?;
+let historical = memory.recall_as_of(&query_embedding, 5, timestamp_ms)?;
+
+let current = memory.get(&id)?;                     // Option<MemoryRecord>
+let versions = memory.history(&id)?;                // oldest first
+memory.forget(&id)?;                                // bool: existed
+memory.forget_expired()?;                           // count deleted
+memory.rebuild_index()?;                            // after writes by other means
+```
+
+- `remember(NewMemory) -> Result<String>` stores a memory and returns its id;
+  remembering an existing id replaces it and keeps the old version in history.
+  `NewMemory::new(text, embedding)` takes the required fields and supports
+  `.metadata(...)`, `.ttl_ms(...)` and `.id(...)`.
+- `recall(&[f32], k) -> Result<Vec<Recalled>>` returns up to `k` live memories
+  best first. `Recalled` has `memory: MemoryRecord` and `score: f32` (cosine
+  similarity, `-1.0..=1.0`). `k == 0` returns an empty list.
+- `recall_filtered` runs `keep` inside the HNSW search, so filtered-out
+  memories do not reduce the result count.
+- `recall_as_of(&[f32], k, at_ms)` scores the version current at that time; it
+  does not use the index and is limited by `limits.max_scan_results` history
+  frames.
+- `get` returns `None` for forgotten or expired memories. `forget` writes a
+  tombstone and returns whether the memory existed; for irreversible erasure
+  use `db.shred_tenant(...)`.
+- `history` returns every version oldest first (`text: ""` marks a forget).
+- `forget_expired` deletes expired memories; the server also runs this in its
+  retention task for every memory store used since startup.
+- The HNSW index is in memory, rebuilt from the records on first use after a
+  restart. `rebuild_index()` rebuilds it after writing the stream by other
+  means. `MemoryStore::len()`/`is_empty()` report the index size;
+  `liven::memory::quantize(&[f32]) -> Vec<i8>` exposes the embedding conversion.
+
+### Wire and query language
+
+`LivenClient` reaches memory through the query language
+(`client.query("...").await?`); the same queries work through REST, WebSocket
+and the embedded `db.query(...)`.
+
+```text
+from("memories").remember({"id": "m1", "text": "prefers email",
+                           "embedding": [0.12, -0.4, 0.33],
+                           "metadata": {"user": "u_123"}, "ttl": 86400000})
+
+from("memories") | recall([0.12, -0.4, 0.33], 5)
+from("memories") | recall([0.12, -0.4, 0.33], 20) | filter(metadata.user == "u_123") | limit(5)
+from("memories") | history() | filter(key == "m1")
+from("memories").forget("m1")
+```
+
+- `.remember({...})` requires `text` and `embedding` (numeric array converted to
+  `f32`); `id`, `metadata` and `ttl` (milliseconds) are optional. It returns one
+  record: `{"id": "<id>"}`.
+- `recall([...], k)` must directly follow `from(...)`, accepts integers and
+  floats, requires `k >= 1`, and returns hits best first with a `_score` field.
+- `.forget("id")` returns `{"id": "m1", "forgotten": true|false}`.
+- Queries run in the default namespace. Permissions: `recall` needs read,
+  `.remember` needs insert, `.forget` needs delete.
 
 ---
 

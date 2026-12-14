@@ -112,23 +112,23 @@ Add the dependency with the features you need:
 
 ```toml
 [dependencies]
-liven = "0.2.0"                        # full build (server, TUI, TLS)
+liven = "0.2.1"                        # full build (server, TUI, TLS)
 ```
 
 For a minimal embedded build with no server, TUI, or TLS:
 
 ```toml
 [dependencies]
-liven = { version = "0.2.0", default-features = false }      # core only
+liven = { version = "0.2.1", default-features = false }      # core only
 ```
 
 Select individual features:
 
 ```toml
 [dependencies]
-liven = { version = "0.2.0", default-features = false, features = ["tls"] }   # core + TLS
-liven = { version = "0.2.0", default-features = false, features = ["server", "tls"] }  # core + server + TLS
-liven = { version = "0.2.0", features = ["tui"] }  # full + TUI (already included)
+liven = { version = "0.2.1", default-features = false, features = ["tls"] }   # core + TLS
+liven = { version = "0.2.1", default-features = false, features = ["server", "tls"] }  # core + server + TLS
+liven = { version = "0.2.1", features = ["tui"] }  # full + TUI (already included)
 ```
 
 ---
@@ -358,30 +358,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 **[Full API documentation &rarr;](https://docs.rs/liven)**
 
----
 
-## How It Works (at a glance)
 
-```mermaid
-flowchart LR
-    Client -->|query / subscribe| Query[Pipeline Query<br/>Engine]
-    Query -->|write| Storage[Append-Only<br/>Storage]
-    Query -->|read| Index[In-Memory Index]
-    Storage -->|flusher updates| Index
-    Index -->|point lookup| Query
-    Index -->|broadcast| Subscriber[Live Subscribers]
-```
-
-- **Writes** are appended to segment files and acknowledged only after the group-commit batch is `fsync`ed. Upsert/update are a single replacement frame, so a torn write leaves the old value live.
-- **Reads** go through a concurrent in-memory skip-list index (the segment-handle cache is a small mutex). Point lookups resolve in microseconds.
-- **Subscriptions** broadcast every write to all listeners. The server evaluates pipeline filters before delivery.
-- **Compaction** rewrites live records into a new segment and drops superseded
-  versions. The server runs it in the background once the configured thresholds
-  are exceeded; embedded callers opt in with `db.start_auto_compact(...)` or call
-  `db.compact()` directly.
-- **Recovery** replays segments on startup, merges by sequence ID, and truncates only the active segment's torn tail. Checksums catch corruption. A failed write or fsync fails the pending acknowledgements and puts the engine into a failed state until it is reopened.
-
----
 
 ## Benchmarks
 
