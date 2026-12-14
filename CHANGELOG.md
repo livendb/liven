@@ -3,7 +3,7 @@
 All notable changes to LivenDB are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow semver.
 
-## [0.2.0] — unreleased
+## [0.2.0]
 
 Foundations release for the memory-layer work (phase 0). Existing 0.1.x data
 directories keep opening; new segments use the versioned v2 format.
@@ -448,7 +448,7 @@ defer the migration.
   TLS provider trade-offs are documented in `docs/tls-provider-options.md`
   (no provider change).
 
-## [0.1.4] — unreleased
+## [0.1.4] 
 
 Durability and upgrade release. **0.1.0–0.1.3 can lose acknowledged data** in the two situations
 described under "Fixed"; read the advisory before upgrading an existing data directory.

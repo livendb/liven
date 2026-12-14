@@ -112,23 +112,23 @@ Add the dependency with the features you need:
 
 ```toml
 [dependencies]
-liven = "0.1.4"                        # full build (server, TUI, TLS)
+liven = "0.2.0"                        # full build (server, TUI, TLS)
 ```
 
 For a minimal embedded build with no server, TUI, or TLS:
 
 ```toml
 [dependencies]
-liven = { version = "0.1.4", default-features = false }      # core only
+liven = { version = "0.2.0", default-features = false }      # core only
 ```
 
 Select individual features:
 
 ```toml
 [dependencies]
-liven = { version = "0.1.4", default-features = false, features = ["tls"] }   # core + TLS
-liven = { version = "0.1.4", default-features = false, features = ["server", "tls"] }  # core + server + TLS
-liven = { version = "0.1.4", features = ["tui"] }  # full + TUI (already included)
+liven = { version = "0.2.0", default-features = false, features = ["tls"] }   # core + TLS
+liven = { version = "0.2.0", default-features = false, features = ["server", "tls"] }  # core + server + TLS
+liven = { version = "0.2.0", features = ["tui"] }  # full + TUI (already included)
 ```
 
 ---
