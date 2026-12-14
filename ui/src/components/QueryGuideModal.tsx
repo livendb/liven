@@ -7,6 +7,8 @@ import {
   deleteSamples,
   upsertSamples,
   relationshipSamples,
+  memorySamples,
+  adminSamples,
 } from "../constants/samples";
 import CodeBlock from "./CodeBlock";
 
@@ -28,7 +30,14 @@ export default function QueryGuideModal({
   addActivity,
 }: QueryGuideModalProps) {
   const [helpActiveTab, setHelpActiveTab] = useState<
-    "fetch" | "insert" | "upsert" | "update" | "delete" | "relationship"
+    | "fetch"
+    | "insert"
+    | "upsert"
+    | "update"
+    | "delete"
+    | "relationship"
+    | "memory"
+    | "admin"
   >("fetch");
   const [copiedText, setCopiedText] = useState("");
 
@@ -54,6 +63,10 @@ export default function QueryGuideModal({
         return deleteSamples;
       case "relationship":
         return relationshipSamples;
+      case "memory":
+        return memorySamples;
+      case "admin":
+        return adminSamples;
       default:
         return fetchSamples;
     }
@@ -73,6 +86,10 @@ export default function QueryGuideModal({
         return "Delete";
       case "relationship":
         return "Relations";
+      case "memory":
+        return "Memory";
+      case "admin":
+        return "Admin";
       default:
         return tab;
     }
@@ -113,6 +130,8 @@ export default function QueryGuideModal({
               "update",
               "delete",
               "relationship",
+              "memory",
+              "admin",
             ] as const
           ).map((tab) => (
             <button

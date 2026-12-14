@@ -20,6 +20,8 @@ import {
   List,
   Table,
   Share2,
+  AlertTriangle,
+  X,
 } from "lucide-react";
 import { Record } from "../types";
 import { getDbApiUrl } from "../utils/api";
@@ -118,7 +120,11 @@ const livenLanguage = StreamLanguage.define({
     if (stream.match(/^\d+(?:\.\d+)?/)) return "number";
 
     // Dot-methods (e.g. .insert, .upsert) - className style
-    if (stream.match(/^\.(?:insert|upsert|update|delete|empty|listen)\b/))
+    if (
+      stream.match(
+        /^\.(?:insert|upsert|update|delete|empty|listen|remember|forget)\b/,
+      )
+    )
       return "className";
 
     // Keywords
@@ -127,7 +133,7 @@ const livenLanguage = StreamLanguage.define({
     // Pipeline built-in functions
     if (
       stream.match(
-        /^(?:filter|limit|get|map|count|group|sort|page|enrich|window|correlate|sequence|chain|vector_filter)\b/,
+        /^(?:filter|limit|get|map|count|group|sort|page|enrich|window|correlate|sequence|chain|vector_filter|recall)\b/,
       )
     )
       return "keyword";
@@ -218,6 +224,18 @@ function getQueryCompletions(streams: string[]) {
             apply: ".listen()",
             type: "function",
             detail: "Subscribe to real-time updates",
+          },
+          {
+            label: ".remember",
+            apply: ".remember(",
+            type: "function",
+            detail: "Store a memory",
+          },
+          {
+            label: ".forget",
+            apply: '.forget("',
+            type: "function",
+            detail: "Forget a memory",
           },
         ],
       };
@@ -312,6 +330,12 @@ function getQueryCompletions(streams: string[]) {
             apply: "| vector_filter(",
             type: "function",
             detail: "Cosine similarity filter",
+          },
+          {
+            label: "| recall",
+            apply: "| recall(",
+            type: "function",
+            detail: "Recall memories by meaning",
           },
         ],
       };
@@ -488,6 +512,9 @@ export default function QueryConsole({
 }: QueryConsoleProps) {
   const [viewMode, setViewMode] = useState<"list" | "table" | "graph">("list");
   const [hasExecuted, setHasExecuted] = useState(false);
+  const [forgetConfirmQuery, setForgetConfirmQuery] = useState<string | null>(
+    null,
+  );
 
   // Setup CodeMirror autocomplete extension using streams prop
   const autocompleteExtension = React.useMemo(() => {
@@ -497,7 +524,7 @@ export default function QueryConsole({
   }, [streams]);
 
   // Run Query
-  const runQuery = async () => {
+  const executeQueryNow = async () => {
     if (!query.trim()) {
       setQueryError("Query expression cannot be empty.");
       return;
@@ -628,6 +655,19 @@ export default function QueryConsole({
         setIsQueryRunning(false);
       }
     }
+  };
+
+  const runQuery = async () => {
+    if (/\.forget\s*\(/.test(query)) {
+      setForgetConfirmQuery(query);
+      return;
+    }
+    await executeQueryNow();
+  };
+
+  const confirmForget = async () => {
+    setForgetConfirmQuery(null);
+    await executeQueryNow();
   };
 
   const trimmedQuery = query.trim().toLowerCase();
@@ -1076,6 +1116,74 @@ export default function QueryConsole({
           </>
         )}
       </div>
+
+      {forgetConfirmQuery && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div
+            className="absolute inset-0 bg-body-bg/95 backdrop-blur-xl transition-opacity duration-300"
+            onClick={() => setForgetConfirmQuery(null)}
+          />
+
+          <div className="relative w-full max-w-md rounded-2xl border border-border-subtle p-6 shadow-2xl transform transition-all duration-300 scale-100 bg-panel-bg">
+            <button
+              onClick={() => setForgetConfirmQuery(null)}
+              className="absolute top-5 right-5 p-1.5 rounded-lg text-zinc-400 hover:text-zinc-200 transition-colors hover:bg-zinc-500/10"
+            >
+              <X className="w-4 h-4" />
+            </button>
+
+            <div className="space-y-5">
+              <div className="flex items-center gap-3 text-red-500">
+                <div className="w-10 h-10 rounded-2xl bg-red-500/10 flex items-center justify-center border border-red-500/20">
+                  <AlertTriangle className="w-5 h-5 animate-pulse" />
+                </div>
+                <div>
+                  <h3 className="text-base font-extrabold text-zinc-900 dark:text-zinc-100">
+                    Forget Memory?
+                  </h3>
+                  <p className="text-[10px] text-red-500 uppercase tracking-widest font-extrabold mt-0.5">
+                    Destructive action
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-3">
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
+                  Are you sure you want to run this query?
+                </p>
+                <div
+                  className={`p-4 rounded border text-[11px] leading-relaxed font-semibold break-all ${
+                    resolvedTheme === "dark"
+                      ? "bg-red-950/15 border-red-500/20 text-red-300"
+                      : "bg-red-50 border-red-150 text-red-800"
+                  }`}
+                >
+                  {forgetConfirmQuery}
+                </div>
+              </div>
+
+              <div className="pt-2 flex justify-end gap-3">
+                <button
+                  onClick={() => setForgetConfirmQuery(null)}
+                  className={`px-5 py-3 rounded text-xs font-bold uppercase tracking-wider border transition-all ${
+                    resolvedTheme === "dark"
+                      ? "bg-transparent border-zinc-800 text-zinc-400 hover:text-zinc-250 hover:bg-zinc-900/40"
+                      : "bg-white border-zinc-200 text-zinc-500 hover:text-zinc-800 hover:bg-zinc-50"
+                  }`}
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={confirmForget}
+                  className="px-6 py-3 bg-red-600 hover:bg-red-500 text-white font-bold text-xs uppercase tracking-wider rounded transition-all shadow-md active:scale-[0.98]"
+                >
+                  Forget Memory
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

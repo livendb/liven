@@ -148,7 +148,7 @@ const RULES: Record<SupportedLanguage, TokenRule[]> = {
     {
       kind: "keyword",
       pattern:
-        /\b(from|select|where|insert|update|delete|filter|chain|correlate|sequence|limit|order by|group by|having|join|left join|right join|inner join|as|and|or|not|between|in|like|is null|is not null|exists|distinct|count|sum|avg|min|max|upper|lower|trim|ltrim|rtrim|substring|length|concat|coalesce|case|when|then|else|end|cast|extract|date_part|interval|over|partition by|order by|rows|range|current_timestamp|current_date|now)\b/i,
+        /\b(from|select|where|insert|update|delete|filter|chain|correlate|sequence|limit|order by|group by|having|join|left join|right join|inner join|as|and|or|not|between|in|like|is null|is not null|exists|distinct|count|sum|avg|min|max|upper|lower|trim|ltrim|rtrim|substring|length|concat|coalesce|case|when|then|else|end|cast|extract|date_part|interval|over|partition by|rows|range|current_timestamp|current_date|now|recall|remember|forget)\b/i,
     },
     { kind: "builtin", pattern: /\b(true|false|null)\b/i },
     {

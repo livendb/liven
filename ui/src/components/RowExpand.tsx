@@ -10,6 +10,22 @@ export interface RowExpandProps {
   resolvedTheme: "light" | "dark";
 }
 
+function compactEmbeddings(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(compactEmbeddings);
+  if (value && typeof value === "object") {
+    const out: { [key: string]: unknown } = {};
+    for (const [key, val] of Object.entries(value as { [key: string]: unknown })) {
+      if (key === "embedding" && Array.isArray(val) && val.length > 16) {
+        out[key] = `[${val.length} values]`;
+      } else {
+        out[key] = compactEmbeddings(val);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
 export default function RowExpand({ record }: RowExpandProps) {
   const [isOpen, setIsOpen] = useState(false);
   // Controls the state of the collapsible internal engine metrics layout (hidden by default)
@@ -19,7 +35,7 @@ export default function RowExpand({ record }: RowExpandProps) {
 
   try {
     const parsedValue = parseStringifiedJson(record.value);
-    formattedValue = JSON.stringify(parsedValue, null, 2);
+    formattedValue = JSON.stringify(compactEmbeddings(parsedValue), null, 2);
   } catch {
     formattedValue = String(record.value);
   }

@@ -420,3 +420,74 @@ export const relationshipSamples = [
     hint: "Each chain stage remaps the join key to the next relationship in the chain.",
   },
 ];
+
+// ============ MEMORY OPERATIONS ============
+export const memorySamples = [
+  {
+    title: "Browse memories",
+    badge: "MEMORY",
+    code: 'from("memories") | limit(50)',
+    desc: "List stored memories in the memory stream.",
+    hint: "Queries operate on the default namespace; use limit() on large memory streams.",
+  },
+  {
+    title: "Recall by meaning",
+    badge: "RECALL",
+    code: 'from("memories") | recall([0.12, -0.4, 0.33], 5)',
+    desc: "Find the closest memories to a query embedding, best first, with a _score field.",
+    hint: "The embedding comes from your model and must match the stream's dimensions.",
+  },
+  {
+    title: "Recall for one user",
+    badge: "RECALL",
+    code: 'from("memories") | recall([0.12, -0.4, 0.33], 20) | filter(metadata.user == "u_123") | limit(5)',
+    desc: "Recall memories and narrow them to one user's metadata before limiting.",
+    hint: "Filter and limit run on the recalled records like on any other stream.",
+  },
+  {
+    title: "Remember",
+    badge: "REMEMBER",
+    code: 'from("memories").remember({"id": "m1", "text": "prefers email", "embedding": [0.12, -0.4, 0.33], "metadata": {"user": "u_123"}})',
+    desc: "Store a memory with its embedding and optional metadata or ttl (milliseconds).",
+    hint: "Returns one record: {\"id\": \"<id>\"}. Omitting id generates one.",
+  },
+  {
+    title: "Memory history",
+    badge: "HISTORY",
+    code: 'from("memories") | history() | filter(key == "m1")',
+    desc: "Show every version of one memory, including its forget tombstone.",
+    hint: "history() returns all versions in sequence order.",
+  },
+  {
+    title: "Forget",
+    badge: "FORGET",
+    code: 'from("memories").forget("m1")',
+    desc: "Write a tombstone for one memory and remove it from recall.",
+    hint: "Returns {\"id\": \"m1\", \"forgotten\": true|false}.",
+  },
+];
+
+// ============ ADMIN OPERATIONS ============
+export const adminSamples = [
+  {
+    title: "Backup",
+    badge: "ADMIN",
+    code: 'backup("nightly")',
+    desc: "Run an online hot backup into the configured backup root.",
+    hint: "Requires administrator capabilities.",
+  },
+  {
+    title: "Rotate tenant key",
+    badge: "ADMIN",
+    code: 'rotate_tenant_key("acme")',
+    desc: "Give a tenant a new data key for new writes; old keys stay readable.",
+    hint: "Requires administrator capabilities.",
+  },
+  {
+    title: "Shred tenant",
+    badge: "ADMIN",
+    code: 'shred_tenant("acme")',
+    desc: "Destroy a tenant's keys and purge its data.",
+    hint: "Irreversible: destroys the tenant's keys and data for good.",
+  },
+];

@@ -111,6 +111,13 @@ export default function PrettifiedGridView({
     }
 
     if (typeof value === "object") {
+      if (colKey === "embedding" && Array.isArray(value) && value.length > 16) {
+        return (
+          <div className="bg-zinc-50 dark:bg-zinc-800/40 rounded p-1.5 text-[11px] text-zinc-600 dark:text-zinc-300 truncate max-w-[200px]">
+            [{value.length} values]
+          </div>
+        );
+      }
       const stringified = JSON.stringify(value);
       return (
         <div
