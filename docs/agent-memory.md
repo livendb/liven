@@ -34,20 +34,30 @@ memory.forget_expired()?;
 db.shred_tenant("acme")?;                             // erase a tenant for good
 ```
 
-## HTTP
+## Queries
 
-Log in first (`POST /api/system/auth/login`) and send the session cookie or
-`Authorization: Bearer <session>`. With `security.mode = "none"` no session is
-needed.
+Queries operate on the default namespace; the memory stream is the one named by
+`from(...)`, usually `memories`. Login is the same as for any other query
+(`POST /api/system/auth/login`, then the session cookie or
+`Authorization: Bearer <session>`).
 
-| Endpoint | Body | Needs |
-|---|---|---|
-| `POST /api/memory/remember` | `{namespace, stream?, text, embedding, metadata?, ttl_ms?, id?}` → `{id}` | write |
-| `POST /api/memory/recall` | `{namespace, stream?, embedding, k?, as_of_ms?}` → `{results: [{id, text, score, metadata, remembered_ms, expires_ms}]}` | read |
-| `POST /api/memory/forget` | `{namespace, stream?, id}` → `{forgotten}` | delete |
+```
+from("memories").remember({"id": "m1", "text": "prefers email",
+                           "embedding": [0.12, -0.4, 0.33],
+                           "metadata": {"user": "u_123"}, "ttl": 86400000})
 
-`namespace` is a path such as `["acme", "agent-7"]`; `stream` defaults to
-`memories`; `k` defaults to 5 (max 1000).
+from("memories") | recall([0.12, -0.4, 0.33], 5)
+from("memories") | recall([0.12, -0.4, 0.33], 20) | filter(metadata.user == "u_123") | limit(5)
+
+from("memories") | history() | filter(key == "m1")
+
+from("memories").forget("m1")
+```
+
+`recall` must come directly after `from(...)`. It returns the closest memories,
+best first, as ordinary records with the stored fields plus `_score` (cosine
+similarity). `.remember` returns `{"id": "<id>"}`; `.forget` returns
+`{"id": "m1", "forgotten": true|false}`.
 
 ## How it works
 
@@ -62,6 +72,8 @@ needed.
   shredded by any path are never returned.
 - The index lives in memory and is rebuilt from the records the first time a
   store is used after a restart (one pass over the stream).
+- Expired memories are deleted in the background once the store has been used
+  since the server started; until then they are hidden from recall.
 - `recall_as_of` scores the versions that were current at that time; it does
   not use the index and is limited by `limits.max_scan_results` history frames.
 

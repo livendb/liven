@@ -167,8 +167,18 @@ fn get_limit_from_stages(stages: &[PipelineStage]) -> Option<usize> {
     None
 }
 
-/// Dynamic field extraction from DataValue (supports JSON in DataValue::String and MessagePack in DataValue::Binary)
+/// Dynamic field extraction from DataValue (supports JSON in DataValue::String and MessagePack in DataValue::Binary).
+/// Dotted paths such as `metadata.user` walk nested objects/JSON strings.
 pub fn extract_field(value: &DataValue, field: &str) -> Option<DataValue> {
+    let mut segments = field.split('.');
+    let mut current = extract_field_one(value, segments.next()?)?;
+    for segment in segments {
+        current = extract_field_one(&current, segment)?;
+    }
+    Some(current)
+}
+
+fn extract_field_one(value: &DataValue, field: &str) -> Option<DataValue> {
     match value {
         DataValue::String(s) => {
             if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(s)
@@ -530,6 +540,30 @@ fn attach_score(mut record: Record, score: f64) -> Record {
     record
 }
 
+/// Convert a JSON array of numbers (integers or floats) into an `f32` vector.
+fn json_number_array_to_f32(value: &serde_json::Value) -> Option<Vec<f32>> {
+    let arr = value.as_array()?;
+    arr.iter().map(|v| v.as_f64().map(|n| n as f32)).collect()
+}
+
+/// Build the single-record result returned by a write command.
+fn command_record(stream_name: &str, key: &str, value: serde_json::Value) -> Record {
+    let timestamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    Record {
+        sequence_id: 1,
+        timestamp,
+        type_tag: 5,
+        flags: 1,
+        namespace: Vec::new(),
+        stream_name: stream_name.to_string(),
+        key: crate::storage::key::StreamKey::from_str_truncated(key),
+        value: DataValue::String(value.to_string()),
+    }
+}
+
 /// A millisecond count from a query, clamped into `i64` range so timestamp
 /// arithmetic cannot wrap or overflow.
 fn ms_to_i64(ms: u64) -> i64 {
@@ -824,6 +858,24 @@ pub fn execute_explain(engine: &StorageEngine, query: &Query) -> Vec<Record> {
                 let (stage_name, cost, note) = describe_stage(stage, engine);
                 steps.push(make_step(step_idx + 1, &stage_name, &cost, &note));
             }
+        }
+
+        Query::Remember { .. } => {
+            steps.push(make_step(
+                0,
+                "remember",
+                "O(log n)",
+                "Writes one memory record and updates the memory index.",
+            ));
+        }
+
+        Query::Forget { .. } => {
+            steps.push(make_step(
+                0,
+                "forget",
+                "O(log n)",
+                "Writes a tombstone for one memory and removes it from the memory index.",
+            ));
         }
 
         Query::Insert {
@@ -1147,6 +1199,12 @@ No ANN index — full scan comparison. Adds a `_score` field to each result.",
                 query_vector.len()
             ),
         ),
+        PipelineStage::Recall { .. } => (
+            "recall".to_string(),
+            "O(log n)".to_string(),
+            "Approximate nearest-neighbour search over the memory index (HNSW). Adds `_score`."
+                .to_string(),
+        ),
         PipelineStage::History => (
             "history".to_string(),
             "O(n) full scan".to_string(),
@@ -1389,6 +1447,46 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                 )));
             }
 
+            let recall_positions: Vec<usize> = stages
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| matches!(s, PipelineStage::Recall { .. }).then_some(i))
+                .collect();
+            if let Some(&pos) = recall_positions.first() {
+                if pos != 1
+                    || recall_positions.len() > 1
+                    || !matches!(stages.first(), Some(PipelineStage::From { .. }))
+                {
+                    return Err(LivenError::Query(
+                        "recall must come directly after from(...)".to_string(),
+                    ));
+                }
+                let (stream_name, query, k) = match (&stages[0], &stages[1]) {
+                    (PipelineStage::From { stream_name }, PipelineStage::Recall { query, k }) => {
+                        (stream_name.as_str(), query.as_slice(), *k)
+                    }
+                    _ => {
+                        return Err(LivenError::Query(
+                            "recall must come directly after from(...)".to_string(),
+                        ));
+                    }
+                };
+                if k == 0 {
+                    return Err(LivenError::Query("recall: k must be >= 1".to_string()));
+                }
+                let hits =
+                    crate::memory::recall_filtered(engine, &[], stream_name, query, k, |_| true)?;
+                let mut records = Vec::with_capacity(hits.len());
+                for hit in &hits {
+                    if let Some(record) = engine.get_ns(&[], stream_name, &hit.memory.id)? {
+                        records.push(attach_score(record, hit.score as f64));
+                    }
+                }
+                let remaining: Vec<PipelineStage> = stages[2..].to_vec();
+                try_apply_pipeline_stages_to_vec(&mut records, engine, &remaining)?;
+                return Ok(records);
+            }
+
             // Fast path: if the pipeline resolves to a single key equality
             // (e.g. from("s").get("k") or from("s") | filter(key == "k")),
             // use the skipmap O(log N) point lookup instead of scanning all segments.
@@ -1624,6 +1722,63 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                     affected_rows
                 )),
             }])
+        }
+        Query::Remember { stream_name, value } => {
+            let obj = value.as_object().ok_or_else(|| {
+                LivenError::Query("remember: value must be an object".to_string())
+            })?;
+            let text = match obj.get("text") {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                _ => {
+                    return Err(LivenError::Query(
+                        "remember: 'text' is required and must be a string".to_string(),
+                    ));
+                }
+            };
+            let embedding = match obj.get("embedding") {
+                Some(v) => json_number_array_to_f32(v).ok_or_else(|| {
+                    LivenError::Query(
+                        "remember: 'embedding' is required and must be a numeric array".to_string(),
+                    )
+                })?,
+                None => {
+                    return Err(LivenError::Query(
+                        "remember: 'embedding' is required and must be a numeric array".to_string(),
+                    ));
+                }
+            };
+            let mut memory = crate::memory::NewMemory::new(text, embedding);
+            if let Some(meta) = obj.get("metadata") {
+                memory = memory.metadata(meta.clone());
+            }
+            if let Some(ttl) = obj.get("ttl") {
+                let ms = ttl.as_u64().ok_or_else(|| {
+                    LivenError::Query(
+                        "remember: 'ttl' must be a non-negative integer (milliseconds)".to_string(),
+                    )
+                })?;
+                memory = memory.ttl_ms(ms);
+            }
+            if let Some(id) = obj.get("id") {
+                let id = id.as_str().ok_or_else(|| {
+                    LivenError::Query("remember: 'id' must be a string".to_string())
+                })?;
+                memory = memory.id(id);
+            }
+            let id = crate::memory::remember(engine, &[], stream_name, memory)?;
+            Ok(vec![command_record(
+                stream_name,
+                "remember",
+                serde_json::json!({ "id": id }),
+            )])
+        }
+        Query::Forget { stream_name, key } => {
+            let forgotten = crate::memory::forget(engine, &[], stream_name, key)?;
+            Ok(vec![command_record(
+                stream_name,
+                "forget",
+                serde_json::json!({ "id": key, "forgotten": forgotten }),
+            )])
         }
         Query::DeleteKey { stream_name, key } => {
             // Validate key length at parse layer
@@ -2172,6 +2327,11 @@ pub fn try_apply_pipeline_stages_to_vec(
                     .into_iter()
                     .map(|c| attach_score(c.record, c.score))
                     .collect();
+            }
+            PipelineStage::Recall { .. } => {
+                return Err(LivenError::Query(
+                    "recall must come directly after from(...)".to_string(),
+                ));
             }
             PipelineStage::Get { key } => {
                 records.retain(|r| r.key.as_str() == *key);

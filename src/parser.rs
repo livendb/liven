@@ -7,7 +7,7 @@ use nom::{
     bytes::complete::{tag, take_while, take_while1},
     character::complete::{char, digit1, multispace0},
     combinator::{map, opt, value},
-    multi::separated_list0,
+    multi::{separated_list0, separated_list1},
     sequence::{delimited, preceded, tuple},
 };
 use ordered_float::OrderedFloat;
@@ -88,32 +88,48 @@ pub fn parse_pipeline(input: &str) -> Result<Vec<PipelineStage>, String> {
         }
     }
 
+    let recall_positions: Vec<usize> = stages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| matches!(s, PipelineStage::Recall { .. }).then_some(i))
+        .collect();
+    if let Some(&pos) = recall_positions.first()
+        && (pos != 1
+            || recall_positions.len() > 1
+            || !matches!(stages.first(), Some(PipelineStage::From { .. })))
+    {
+        return Err("recall must come directly after from(...)".to_string());
+    }
+
     Ok(stages)
 }
 
 fn parse_stage(input: &str) -> IResult<&str, PipelineStage> {
     alt((
-        parse_from_stage,
-        parse_delete_stage,
-        parse_trash_stage,
-        parse_history_stage,
-        parse_filter_stage,
-        parse_vector_filter_stage,
-        parse_map_stage,
-        parse_window_stage,
-        parse_limit_stage,
-        parse_export_stage,
-        parse_enrich_stage,
-        parse_correlate_stage,
-        parse_sequence_stage,
-        parse_chain_stage,
-        parse_distinct_stage,
-        parse_get_stage,
-        parse_count_stage,
-        parse_sort_stage,
-        parse_page_stage,
-        parse_group_stage,
+        parse_recall_stage,
         parse_vector_search_stage,
+        alt((
+            parse_from_stage,
+            parse_delete_stage,
+            parse_trash_stage,
+            parse_history_stage,
+            parse_filter_stage,
+            parse_vector_filter_stage,
+            parse_map_stage,
+            parse_window_stage,
+            parse_limit_stage,
+            parse_export_stage,
+            parse_enrich_stage,
+            parse_correlate_stage,
+            parse_sequence_stage,
+            parse_chain_stage,
+            parse_distinct_stage,
+            parse_get_stage,
+            parse_count_stage,
+            parse_sort_stage,
+            parse_page_stage,
+            parse_group_stage,
+        )),
     ))(input)
 }
 
@@ -323,6 +339,55 @@ fn parse_filter_stage(input: &str) -> IResult<&str, PipelineStage> {
 
 /// Parses `vector_search(field, [<int8>...], k)`. `k` must be a positive integer
 /// (a value of 0 is rejected at execution time with a clear error).
+/// Parses `recall([<number>...], k)`. Integers and floats are accepted and
+/// converted to `f32`; `k` must be a positive integer (0 is rejected at
+/// execution time).
+fn parse_recall_stage(input: &str) -> IResult<&str, PipelineStage> {
+    let (input, _) = tag("recall")(input)?;
+    let (input, _) = char('(')(input)?;
+    let (input, query_val) = ws(parse_data_value)(input)?;
+    let (input, _) = char(',')(input)?;
+    let (input, k_str) = ws(parse_digits)(input)?;
+    let (input, _) = char(')')(input)?;
+
+    let query = match &query_val {
+        DataValue::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let value = match item {
+                    DataValue::Int(i) => *i as f32,
+                    DataValue::UInt(u) => *u as f32,
+                    DataValue::Float(f) => f.into_inner() as f32,
+                    _ => {
+                        return Err(nom::Err::Error(nom::error::Error::new(
+                            input,
+                            nom::error::ErrorKind::Verify,
+                        )));
+                    }
+                };
+                out.push(value);
+            }
+            out
+        }
+        _ => {
+            return Err(nom::Err::Error(nom::error::Error::new(
+                input,
+                nom::error::ErrorKind::Verify,
+            )));
+        }
+    };
+    let k = match k_str.parse::<usize>() {
+        Ok(k) => k,
+        Err(_) => {
+            return Err(nom::Err::Error(nom::error::Error::new(
+                input,
+                nom::error::ErrorKind::Digit,
+            )));
+        }
+    };
+    Ok((input, PipelineStage::Recall { query, k }))
+}
+
 fn parse_vector_search_stage(input: &str) -> IResult<&str, PipelineStage> {
     let (input, _) = tag("vector_search")(input)?;
     let (input, _) = char('(')(input)?;
@@ -453,9 +518,14 @@ fn parse_primary_expr(input: &str) -> IResult<&str, FilterExpr> {
     ))(input)
 }
 
+fn parse_field_path(input: &str) -> IResult<&str, String> {
+    let (input, parts) = separated_list1(char('.'), parse_identifier)(input)?;
+    Ok((input, parts.join(".")))
+}
+
 fn parse_simple_filter_expr(input: &str) -> IResult<&str, FilterExpr> {
     let (input, (field, op, val)) =
-        tuple((ws(parse_identifier), ws(parse_op), ws(parse_data_value)))(input)?;
+        tuple((ws(parse_field_path), ws(parse_op), ws(parse_data_value)))(input)?;
     Ok((
         input,
         FilterExpr::Simple {
@@ -1070,6 +1140,8 @@ pub fn parse_query(input: &str) -> Result<Query, String> {
                         || rest.starts_with(".insert")
                         || rest.starts_with(".upsert")
                         || rest.starts_with(".listen")
+                        || rest.starts_with(".remember")
+                        || rest.starts_with(".forget")
                     {
                         dot_index = Some(i);
                     }
@@ -1108,6 +1180,42 @@ pub fn parse_query(input: &str) -> Result<Query, String> {
                 }
             }
             return Ok(Query::PipelineDelete { pipeline });
+        } else if action_part.starts_with(".remember") {
+            if pipeline.len() == 1
+                && let PipelineStage::From { stream_name } = &pipeline[0]
+            {
+                let arg_str = action_part.strip_prefix(".remember").unwrap().trim();
+                if arg_str.starts_with('(') && arg_str.ends_with(')') {
+                    let inner = arg_str[1..arg_str.len() - 1].trim();
+                    if let Ok((remaining, value)) = parse_js_any_val(inner)
+                        && remaining.trim().is_empty()
+                        && value.is_object()
+                    {
+                        return Ok(Query::Remember {
+                            stream_name: stream_name.clone(),
+                            value,
+                        });
+                    }
+                }
+            }
+            return Err("Remember action must be applied directly to from(stream)".to_string());
+        } else if action_part.starts_with(".forget") {
+            if pipeline.len() == 1
+                && let PipelineStage::From { stream_name } = &pipeline[0]
+            {
+                let arg_str = action_part.strip_prefix(".forget").unwrap().trim();
+                if arg_str.starts_with('(') && arg_str.ends_with(')') {
+                    let inner = arg_str[1..arg_str.len() - 1].trim();
+                    if !inner.is_empty() {
+                        let key = inner.trim_matches('"').to_string();
+                        return Ok(Query::Forget {
+                            stream_name: stream_name.clone(),
+                            key,
+                        });
+                    }
+                }
+            }
+            return Err("Forget action must be applied directly to from(stream)".to_string());
         } else if action_part.starts_with(".empty") {
             if pipeline.len() == 1
                 && let PipelineStage::From { stream_name } = &pipeline[0]

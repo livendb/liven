@@ -518,16 +518,29 @@ pub async fn run_server(
         loop {
             interval.tick().await;
             let eng = retention_engine.clone();
-            match tokio::task::spawn_blocking(move || eng.enforce_retention()).await {
-                Ok(Ok(report)) if report.deleted_segments > 0 => {
-                    tracing::info!(
-                        "Retention deleted {} segment(s), {} key(s), {} bytes",
-                        report.deleted_segments,
-                        report.deleted_keys,
-                        report.freed_bytes
-                    );
+            match tokio::task::spawn_blocking(move || {
+                let report = eng.enforce_retention()?;
+                let forgotten = crate::memory::forget_expired_all(&eng)?;
+                Ok::<_, LivenError>((report, forgotten))
+            })
+            .await
+            {
+                Ok(Ok((report, forgotten))) => {
+                    if report.deleted_segments > 0 {
+                        tracing::info!(
+                            "Retention deleted {} segment(s), {} key(s), {} bytes",
+                            report.deleted_segments,
+                            report.deleted_keys,
+                            report.freed_bytes
+                        );
+                    }
+                    if forgotten > 0 {
+                        tracing::info!(
+                            "Expired memory sweep deleted {} memory record(s)",
+                            forgotten
+                        );
+                    }
                 }
-                Ok(Ok(_)) => {}
                 Ok(Err(e)) => tracing::warn!("Retention pass failed: {}", e),
                 Err(e) => tracing::warn!("Retention task panicked: {}", e),
             }
@@ -571,9 +584,6 @@ pub async fn run_server(
         )
         .route("/api/ingest", post(ingest_handler))
         .route("/api/query", post(query_handler))
-        .route("/api/memory/remember", post(memory_remember_handler))
-        .route("/api/memory/recall", post(memory_recall_handler))
-        .route("/api/memory/forget", post(memory_forget_handler))
         .route("/api/streams", get(list_streams_handler))
         .fallback(static_handler)
         .layer(axum::middleware::from_fn_with_state(
@@ -1174,12 +1184,14 @@ pub fn check_query_capabilities(query_str: &str, capabilities: u8) -> bool {
             | crate::types::Query::Upsert { .. }
             | crate::types::Query::UpsertBatch { .. }
             | crate::types::Query::Update { .. }
-            | crate::types::Query::PipelineUpdate { .. } => {
+            | crate::types::Query::PipelineUpdate { .. }
+            | crate::types::Query::Remember { .. } => {
                 (capabilities & crate::security::CAP_INSERT) != 0
             }
             crate::types::Query::DeleteKey { .. }
             | crate::types::Query::Empty { .. }
-            | crate::types::Query::PipelineDelete { .. } => {
+            | crate::types::Query::PipelineDelete { .. }
+            | crate::types::Query::Forget { .. } => {
                 (capabilities & crate::security::CAP_DELETE) != 0
             }
             crate::types::Query::Drop { .. } => {
@@ -2318,187 +2330,6 @@ fn rcs_to_batch(recs: Vec<RawIngestRecord>) -> Vec<(String, String, DataValue)> 
 #[derive(Deserialize)]
 struct QueryRequest {
     query: String,
-}
-
-// ───────────────────────────── agent memory ─────────────────────────────
-
-#[derive(Deserialize)]
-struct MemoryTarget {
-    /// Namespace path, e.g. `["acme", "agent-7"]`.
-    namespace: Vec<String>,
-    /// Memory stream inside the namespace (default `memories`).
-    #[serde(default)]
-    stream: Option<String>,
-}
-
-impl MemoryTarget {
-    fn store(&self, state: &ServerState) -> crate::memory::MemoryStore {
-        crate::memory::MemoryStore::new(
-            state.engine.clone(),
-            self.namespace.clone(),
-            self.stream
-                .as_deref()
-                .unwrap_or(crate::memory::DEFAULT_MEMORY_STREAM),
-        )
-    }
-}
-
-#[derive(Deserialize)]
-struct MemoryRememberRequest {
-    #[serde(flatten)]
-    target: MemoryTarget,
-    text: String,
-    embedding: Vec<f32>,
-    #[serde(default)]
-    metadata: Option<serde_json::Value>,
-    #[serde(default)]
-    ttl_ms: Option<u64>,
-    #[serde(default)]
-    id: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct MemoryRecallRequest {
-    #[serde(flatten)]
-    target: MemoryTarget,
-    embedding: Vec<f32>,
-    #[serde(default = "default_recall_k")]
-    k: usize,
-    /// Recall as of this time (ms since the epoch) instead of now.
-    #[serde(default)]
-    as_of_ms: Option<i64>,
-}
-
-fn default_recall_k() -> usize {
-    5
-}
-
-#[derive(Deserialize)]
-struct MemoryForgetRequest {
-    #[serde(flatten)]
-    target: MemoryTarget,
-    id: String,
-}
-
-/// Authenticate the request and check it carries `needed` capabilities. The
-/// error is the ready-to-send response (axum handlers return it directly).
-#[allow(clippy::result_large_err)]
-fn memory_auth(
-    state: &ServerState,
-    headers: &HeaderMap,
-    needed: u8,
-) -> Result<HeaderMap, axum::response::Response> {
-    let (_user, role, slide_headers) =
-        validate_session_and_slide(state, headers).map_err(|s| s.into_response())?;
-    if crate::server::capabilities_for_role(&role) & needed != needed {
-        return Err(wire_error_response(
-            StatusCode::FORBIDDEN,
-            WireError::new(
-                "insufficient_capabilities",
-                "Insufficient capabilities for this memory operation",
-            ),
-            slide_headers,
-        ));
-    }
-    Ok(slide_headers)
-}
-
-fn memory_error(e: LivenError, headers: HeaderMap) -> axum::response::Response {
-    let status = match e {
-        LivenError::Query(_) | LivenError::Config(_) => StatusCode::BAD_REQUEST,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    wire_error_response(status, WireError::from_liven(&e), headers)
-}
-
-fn recalled_json(hit: &crate::memory::Recalled) -> serde_json::Value {
-    serde_json::json!({
-        "id": hit.memory.id,
-        "text": hit.memory.text,
-        "score": hit.score,
-        "metadata": hit.memory.metadata,
-        "remembered_ms": hit.memory.remembered_ms,
-        "expires_ms": hit.memory.expires_ms,
-    })
-}
-
-async fn memory_remember_handler(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    Json(req): Json<MemoryRememberRequest>,
-) -> axum::response::Response {
-    let slide = match memory_auth(&state, &headers, crate::security::CAP_INSERT) {
-        Ok(h) => h,
-        Err(resp) => return resp,
-    };
-    let store = req.target.store(&state);
-    let mut memory = crate::memory::NewMemory::new(req.text, req.embedding);
-    memory.metadata = req.metadata;
-    memory.ttl_ms = req.ttl_ms;
-    memory.id = req.id;
-    match tokio::task::spawn_blocking(move || store.remember(memory)).await {
-        Ok(Ok(id)) => {
-            (StatusCode::OK, slide, Json(serde_json::json!({ "id": id }))).into_response()
-        }
-        Ok(Err(e)) => memory_error(e, slide),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
-}
-
-async fn memory_recall_handler(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    Json(req): Json<MemoryRecallRequest>,
-) -> axum::response::Response {
-    let slide = match memory_auth(&state, &headers, crate::security::CAP_READ) {
-        Ok(h) => h,
-        Err(resp) => return resp,
-    };
-    let store = req.target.store(&state);
-    let k = req.k.min(1000);
-    let embedding = req.embedding;
-    let as_of = req.as_of_ms;
-    let result = tokio::task::spawn_blocking(move || match as_of {
-        Some(at) => store.recall_as_of(&embedding, k, at),
-        None => store.recall(&embedding, k),
-    })
-    .await;
-    match result {
-        Ok(Ok(hits)) => {
-            let results: Vec<serde_json::Value> = hits.iter().map(recalled_json).collect();
-            (
-                StatusCode::OK,
-                slide,
-                Json(serde_json::json!({ "results": results })),
-            )
-                .into_response()
-        }
-        Ok(Err(e)) => memory_error(e, slide),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
-}
-
-async fn memory_forget_handler(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    Json(req): Json<MemoryForgetRequest>,
-) -> axum::response::Response {
-    let slide = match memory_auth(&state, &headers, crate::security::CAP_DELETE) {
-        Ok(h) => h,
-        Err(resp) => return resp,
-    };
-    let store = req.target.store(&state);
-    let id = req.id;
-    match tokio::task::spawn_blocking(move || store.forget(&id)).await {
-        Ok(Ok(existed)) => (
-            StatusCode::OK,
-            slide,
-            Json(serde_json::json!({ "forgotten": existed })),
-        )
-            .into_response(),
-        Ok(Err(e)) => memory_error(e, slide),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
 }
 
 async fn query_handler(

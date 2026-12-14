@@ -75,12 +75,12 @@ previous note (0.1.4, October) is in git history.
 
 Present (`docs/agent-memory.md`): `Liven::memory(namespace)` with remember / recall /
 recall_filtered / forget / history / recall_as_of, per-memory expiry, f32 embeddings (stored
-as int8), an HNSW index with filtering inside the search, and HTTP endpoints
-`/api/memory/{remember,recall,forget}`. Also: namespaces with per-namespace RAM quota,
+as int8), an HNSW index with filtering inside the search, and memory commands in the query
+language (`recall`, `.remember`, `.forget`). Also: namespaces with per-namespace RAM quota,
 brute-force `vector_search` in the query language, live subscriptions, crypto-shredding.
 
-Not yet built: an MCP server (needs an embedding source), memory operations in the native
-query language and client libraries, a persisted index (it is rebuilt on first use).
+Not yet built: an MCP server (needs an embedding source), memory helpers in the client
+libraries, a persisted index (it is rebuilt on first use).
 
 ---
 

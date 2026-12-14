@@ -550,6 +550,19 @@ fn test_continuous_edge_check_query_capabilities() {
     assert!(check_query_capabilities("tail(\"stream\")", CAP_READ));
     assert!(check_query_capabilities("status()", CAP_READ));
     assert!(check_query_capabilities("streams()", CAP_READ));
+    // Memory: recall is a read, remember/forget are writes
+    assert!(check_query_capabilities(
+        r#"from("memories") | recall([0.12, -0.4, 0.33], 5)"#,
+        CAP_READ
+    ));
+    assert!(!check_query_capabilities(
+        r#"from("memories").remember({"id": "m1", "text": "t", "embedding": [0.1, 0.2]})"#,
+        CAP_READ
+    ));
+    assert!(!check_query_capabilities(
+        r#"from("memories").forget("m1")"#,
+        CAP_READ
+    ));
     // CAP_READ must NOT allow inserts or deletes
     assert!(!check_query_capabilities(
         "from(\"stream\").insert(\"key\", {val: 1})",
@@ -577,6 +590,18 @@ fn test_continuous_edge_check_query_capabilities() {
     ));
     assert!(check_query_capabilities(
         "from(\"stream\").upsert(\"key\", {val: 1})",
+        write_caps
+    ));
+    assert!(check_query_capabilities(
+        r#"from("memories") | recall([0.12, -0.4, 0.33], 5)"#,
+        write_caps
+    ));
+    assert!(check_query_capabilities(
+        r#"from("memories").remember({"id": "m1", "text": "t", "embedding": [0.1, 0.2]})"#,
+        write_caps
+    ));
+    assert!(!check_query_capabilities(
+        r#"from("memories").forget("m1")"#,
         write_caps
     ));
     // write role must NOT allow deletes

@@ -76,6 +76,11 @@ impl IndexRegistry {
                 != Some(tenant)
         });
     }
+
+    /// Snapshot of the registered memory store keys.
+    pub(crate) fn keys(&self) -> Vec<IndexKey> {
+        self.indexes.lock().unwrap().keys().cloned().collect()
+    }
 }
 
 /// A memory to store.
@@ -197,33 +202,34 @@ pub struct MemoryStore {
     params: HnswParams,
 }
 
-impl MemoryStore {
-    pub(crate) fn new(engine: Arc<StorageEngine>, namespace: Vec<String>, stream: &str) -> Self {
+/// Borrowed view of one memory store, usable without owning an `Arc`.
+struct MemoryCore<'a> {
+    engine: &'a StorageEngine,
+    namespace: &'a [String],
+    stream: &'a str,
+    params: HnswParams,
+}
+
+impl<'a> MemoryCore<'a> {
+    fn new(
+        engine: &'a StorageEngine,
+        namespace: &'a [String],
+        stream: &'a str,
+        params: HnswParams,
+    ) -> Self {
         Self {
             engine,
             namespace,
-            stream: stream.to_string(),
-            params: HnswParams::default(),
+            stream,
+            params,
         }
     }
 
-    /// Use non-default index parameters (only affects an index built after this
-    /// call, e.g. on first use or [`MemoryStore::rebuild_index`]).
-    pub fn with_index_params(mut self, params: HnswParams) -> Self {
-        self.params = params;
-        self
-    }
-
-    pub fn namespace(&self) -> &[String] {
-        &self.namespace
-    }
-
     fn registry_key(&self) -> Result<IndexKey> {
-        IndexKey::stream_prefix(&self.namespace, &self.stream)
+        IndexKey::stream_prefix(self.namespace, self.stream)
             .map_err(|e| LivenError::Config(format!("memory namespace: {e}")))
     }
 
-    /// The index for this store, built from the records on first use.
     fn index(&self) -> Result<Arc<RwLock<Hnsw>>> {
         let key = self.registry_key()?;
         if let Some(index) = self.engine.memory_indexes.indexes.lock().unwrap().get(&key) {
@@ -239,7 +245,7 @@ impl MemoryStore {
         let now = now_ms();
         let mut failure = None;
         self.engine
-            .for_each_live_ns(&self.namespace, &self.stream, |record| {
+            .for_each_live_ns(self.namespace, self.stream, |record| {
                 if let Some((memory, vector)) = decode(&record)
                     && !is_expired(&memory, now)
                     && let Err(e) = index.insert(&memory.id, vector)
@@ -255,23 +261,7 @@ impl MemoryStore {
         Ok(index)
     }
 
-    /// Rebuild the vector index from the records (after writing the memory
-    /// stream by other means, or to drop accumulated tombstones).
-    pub fn rebuild_index(&self) -> Result<()> {
-        let key = self.registry_key()?;
-        let built = Arc::new(RwLock::new(self.build()?));
-        self.engine
-            .memory_indexes
-            .indexes
-            .lock()
-            .unwrap()
-            .insert(key, built);
-        Ok(())
-    }
-
-    /// Store a memory and return its id. Remembering an existing id replaces
-    /// that memory (the previous version stays in its history).
-    pub fn remember(&self, memory: NewMemory) -> Result<String> {
+    fn remember(&self, memory: NewMemory) -> Result<String> {
         if memory.embedding.is_empty() {
             return Err(LivenError::Query(
                 "a memory needs a non-empty embedding".to_string(),
@@ -303,7 +293,7 @@ impl MemoryStore {
             obj.insert("metadata".to_string(), DataValue::String(meta.to_string()));
         }
         self.engine
-            .replace_ns(&self.namespace, &self.stream, &id, DataValue::Object(obj))?;
+            .replace_ns(self.namespace, self.stream, &id, DataValue::Object(obj))?;
         index
             .write()
             .unwrap()
@@ -312,25 +302,7 @@ impl MemoryStore {
         Ok(id)
     }
 
-    /// The current version of a memory (`None` if forgotten or expired).
-    pub fn get(&self, id: &str) -> Result<Option<MemoryRecord>> {
-        let Some(record) = self.engine.get_ns(&self.namespace, &self.stream, id)? else {
-            return Ok(None);
-        };
-        Ok(decode(&record)
-            .map(|(m, _)| m)
-            .filter(|m| !is_expired(m, now_ms())))
-    }
-
-    /// Up to `k` live memories closest in meaning to `query`, best first.
-    pub fn recall(&self, query: &[f32], k: usize) -> Result<Vec<Recalled>> {
-        self.recall_filtered(query, k, |_| true)
-    }
-
-    /// Like [`MemoryStore::recall`], keeping only memories for which `keep`
-    /// returns true. The filter runs inside the index search, so filtered-out
-    /// memories do not reduce the number of results.
-    pub fn recall_filtered(
+    fn recall_filtered(
         &self,
         query: &[f32],
         k: usize,
@@ -356,7 +328,7 @@ impl MemoryStore {
             guard.search(&q, k, |id| {
                 // Confirm against the record: it may have been deleted,
                 // replaced or shredded by another path, or have expired.
-                match self.engine.get_ns(&self.namespace, &self.stream, id) {
+                match self.engine.get_ns(self.namespace, self.stream, id) {
                     Ok(Some(record)) => match decode(&record) {
                         Some((memory, _)) if !is_expired(&memory, now) => {
                             let accept = keep(&memory);
@@ -389,28 +361,24 @@ impl MemoryStore {
             .collect())
     }
 
-    /// Forget one memory (a tombstone; its earlier versions stay in history
-    /// until compaction, and for erasure that cannot be undone use
-    /// `shred_tenant`). Returns whether it existed.
-    pub fn forget(&self, id: &str) -> Result<bool> {
+    fn forget(&self, id: &str) -> Result<bool> {
         let existed = self
             .engine
-            .get_ns(&self.namespace, &self.stream, id)?
+            .get_ns(self.namespace, self.stream, id)?
             .is_some();
         if existed {
             self.engine
-                .append_ns(&self.namespace, &self.stream, id, DataValue::Null, true)?;
+                .append_ns(self.namespace, self.stream, id, DataValue::Null, true)?;
         }
         self.index()?.write().unwrap().remove(id);
         Ok(existed)
     }
 
-    /// Delete every expired memory. Returns how many were deleted.
-    pub fn forget_expired(&self) -> Result<usize> {
+    fn forget_expired(&self) -> Result<usize> {
         let now = now_ms();
         let mut expired = Vec::new();
         self.engine
-            .for_each_live_ns(&self.namespace, &self.stream, |record| {
+            .for_each_live_ns(self.namespace, self.stream, |record| {
                 if let Some((memory, _)) = decode(&record)
                     && is_expired(&memory, now)
                 {
@@ -421,6 +389,154 @@ impl MemoryStore {
             self.forget(id)?;
         }
         Ok(expired.len())
+    }
+}
+
+/// Store a memory in `(namespace, stream)` and return its id.
+pub(crate) fn remember(
+    engine: &StorageEngine,
+    namespace: &[String],
+    stream: &str,
+    memory: NewMemory,
+) -> Result<String> {
+    MemoryCore::new(engine, namespace, stream, HnswParams::default()).remember(memory)
+}
+
+/// Recall memories in `(namespace, stream)`, keeping those matching `keep`.
+pub(crate) fn recall_filtered(
+    engine: &StorageEngine,
+    namespace: &[String],
+    stream: &str,
+    query: &[f32],
+    k: usize,
+    keep: impl FnMut(&MemoryRecord) -> bool,
+) -> Result<Vec<Recalled>> {
+    MemoryCore::new(engine, namespace, stream, HnswParams::default())
+        .recall_filtered(query, k, keep)
+}
+
+/// Forget one memory in `(namespace, stream)`, returning whether it existed.
+pub(crate) fn forget(
+    engine: &StorageEngine,
+    namespace: &[String],
+    stream: &str,
+    id: &str,
+) -> Result<bool> {
+    MemoryCore::new(engine, namespace, stream, HnswParams::default()).forget(id)
+}
+
+/// Delete expired memories from every memory store that has been used since the
+/// engine started. Returns how many memories were deleted.
+pub fn forget_expired_all(engine: &StorageEngine) -> Result<usize> {
+    let mut total = 0;
+    for key in engine.memory_indexes.keys() {
+        let Some((namespace, stream)) = key.decode_stream() else {
+            continue;
+        };
+        total += memory_core(engine, &namespace, &stream).forget_expired()?;
+    }
+    Ok(total)
+}
+
+fn memory_core<'a>(
+    engine: &'a StorageEngine,
+    namespace: &'a [String],
+    stream: &'a str,
+) -> MemoryCore<'a> {
+    MemoryCore::new(engine, namespace, stream, HnswParams::default())
+}
+
+impl MemoryStore {
+    pub(crate) fn new(engine: Arc<StorageEngine>, namespace: Vec<String>, stream: &str) -> Self {
+        Self {
+            engine,
+            namespace,
+            stream: stream.to_string(),
+            params: HnswParams::default(),
+        }
+    }
+
+    /// Use non-default index parameters (only affects an index built after this
+    /// call, e.g. on first use or [`MemoryStore::rebuild_index`]).
+    pub fn with_index_params(mut self, params: HnswParams) -> Self {
+        self.params = params;
+        self
+    }
+
+    pub fn namespace(&self) -> &[String] {
+        &self.namespace
+    }
+
+    fn core(&self) -> MemoryCore<'_> {
+        MemoryCore::new(&self.engine, &self.namespace, &self.stream, self.params)
+    }
+
+    fn registry_key(&self) -> Result<IndexKey> {
+        self.core().registry_key()
+    }
+
+    /// The index for this store, built from the records on first use.
+    fn index(&self) -> Result<Arc<RwLock<Hnsw>>> {
+        self.core().index()
+    }
+
+    /// Rebuild the vector index from the records (after writing the memory
+    /// stream by other means, or to drop accumulated tombstones).
+    pub fn rebuild_index(&self) -> Result<()> {
+        let key = self.registry_key()?;
+        let built = Arc::new(RwLock::new(self.core().build()?));
+        self.engine
+            .memory_indexes
+            .indexes
+            .lock()
+            .unwrap()
+            .insert(key, built);
+        Ok(())
+    }
+
+    /// Store a memory and return its id. Remembering an existing id replaces
+    /// that memory (the previous version stays in its history).
+    pub fn remember(&self, memory: NewMemory) -> Result<String> {
+        self.core().remember(memory)
+    }
+
+    /// The current version of a memory (`None` if forgotten or expired).
+    pub fn get(&self, id: &str) -> Result<Option<MemoryRecord>> {
+        let Some(record) = self.engine.get_ns(&self.namespace, &self.stream, id)? else {
+            return Ok(None);
+        };
+        Ok(decode(&record)
+            .map(|(m, _)| m)
+            .filter(|m| !is_expired(m, now_ms())))
+    }
+
+    /// Up to `k` live memories closest in meaning to `query`, best first.
+    pub fn recall(&self, query: &[f32], k: usize) -> Result<Vec<Recalled>> {
+        self.recall_filtered(query, k, |_| true)
+    }
+
+    /// Like [`MemoryStore::recall`], keeping only memories for which `keep`
+    /// returns true. The filter runs inside the index search, so filtered-out
+    /// memories do not reduce the number of results.
+    pub fn recall_filtered(
+        &self,
+        query: &[f32],
+        k: usize,
+        keep: impl FnMut(&MemoryRecord) -> bool,
+    ) -> Result<Vec<Recalled>> {
+        self.core().recall_filtered(query, k, keep)
+    }
+
+    /// Forget one memory (a tombstone; its earlier versions stay in history
+    /// until compaction, and for erasure that cannot be undone use
+    /// `shred_tenant`). Returns whether it existed.
+    pub fn forget(&self, id: &str) -> Result<bool> {
+        self.core().forget(id)
+    }
+
+    /// Delete every expired memory. Returns how many were deleted.
+    pub fn forget_expired(&self) -> Result<usize> {
+        self.core().forget_expired()
     }
 
     /// Every version of a memory, oldest first (`text: ""` marks a forget).

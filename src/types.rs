@@ -44,7 +44,7 @@ pub enum FilterExpr {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum PipelineStage {
     From {
         stream_name: String,
@@ -66,6 +66,11 @@ pub enum PipelineStage {
         field: String,
         query_vector: Vec<i8>,
         top_k: usize,
+    },
+    /// Recall memories by meaning. Must come directly after `from(...)`.
+    Recall {
+        query: Vec<f32>,
+        k: usize,
     },
     Get {
         key: String,
@@ -203,6 +208,14 @@ pub enum Query {
         stream_name: String,
         key: String,
     },
+    Remember {
+        stream_name: String,
+        value: serde_json::Value,
+    },
+    Forget {
+        stream_name: String,
+        key: String,
+    },
     Empty {
         stream_name: String,
     },
@@ -255,6 +268,8 @@ impl Query {
             Query::UpsertBatch { .. } => "upsert_batch",
             Query::Update { .. } => "update",
             Query::DeleteKey { .. } => "delete_key",
+            Query::Remember { .. } => "remember",
+            Query::Forget { .. } => "forget",
             Query::Empty { .. } => "empty",
             Query::Drop { .. } => "drop",
             Query::PipelineUpdate { .. } => "pipeline_update",
@@ -326,6 +341,13 @@ impl Query {
             }
             Query::DeleteKey { stream_name, key } => {
                 format!("from(\"{}\").delete(\"{}\")", stream_name, key)
+            }
+            Query::Remember { stream_name, value } => {
+                let val = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
+                format!("from(\"{}\").remember({})", stream_name, val)
+            }
+            Query::Forget { stream_name, key } => {
+                format!("from(\"{}\").forget(\"{}\")", stream_name, key)
             }
             Query::Empty { stream_name } => format!("from(\"{}\").empty()", stream_name),
             Query::Drop { stream_name } => format!("from(\"{}\").drop()", stream_name),
@@ -421,6 +443,14 @@ impl PipelineStage {
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!("vector_search({}, [{}], {})", field, vec_str, top_k)
+            }
+            PipelineStage::Recall { query, k } => {
+                let vec_str = query
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("recall([{}], {})", vec_str, k)
             }
             PipelineStage::History => "history()".to_string(),
             PipelineStage::Get { key } => format!("get(\"{}\")", key),
