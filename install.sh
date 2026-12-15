@@ -391,11 +391,24 @@ PLIST
 fi
 
 # ---- Ensure install directory is in PATH (user-local only) ----
+SHELL_RC=""
+SOURCE_CMD="source ~/.bashrc (or ~/.zshrc)"
 if [ "$SYSTEM_WIDE" = false ]; then
   case ":$PATH:" in
     *":$INSTALL_DIR:"*) : ;; # already in PATH
     *)
       echo "Adding $INSTALL_DIR to PATH in shell configuration..."
+      shell_name="$(basename "${SHELL:-sh}")"
+      case "$shell_name" in
+        zsh) SHELL_RC="${HOME}/.zshrc"; SOURCE_CMD="source ~/.zshrc" ;;
+        bash) SHELL_RC="${HOME}/.bashrc"; SOURCE_CMD="source ~/.bashrc" ;;
+        fish) SHELL_RC="${HOME}/.config/fish/config.fish"; SOURCE_CMD="source ~/.config/fish/config.fish" ;;
+        *) SHELL_RC="${HOME}/.profile"; SOURCE_CMD="source ~/.profile" ;;
+      esac
+      # Make sure the active shell has an rc file to update.
+      if [ "$shell_name" != "fish" ] && [ -n "$SHELL_RC" ] && [ ! -f "$SHELL_RC" ]; then
+        touch "$SHELL_RC"
+      fi
       for rc in "${HOME}/.bashrc" "${HOME}/.zshrc" "${HOME}/.profile"; do
         if [ -f "$rc" ]; then
           if ! grep -q "export PATH=.*\$HOME/\.liven/bin" "$rc"; then
@@ -415,8 +428,9 @@ if [ "$SYSTEM_WIDE" = false ]; then
           echo "fish_add_path \$HOME/.liven/bin" >> "$fish_conf"
         fi
       fi
+      # This only affects this script's subshell; the user's shell needs the rc file.
       export PATH="$INSTALL_DIR:$PATH"
-      echo "  ✓ Added to PATH for current and future shell sessions."
+      echo "  ✓ Added to PATH in shell configuration."
       ;;
   esac
 fi
@@ -427,6 +441,7 @@ echo "   Config: $CONFIG_DIR/liven.toml"
 
 if [ "$SYSTEM_WIDE" = false ]; then
   echo ""
-  echo "   Open a new terminal or run: source ~/.bashrc (or ~/.zshrc)"
+  echo "   Open a new terminal, or run: $SOURCE_CMD"
   echo "   Then: liven start"
+  echo "   Or run directly now: $INSTALL_DIR/liven start"
 fi
