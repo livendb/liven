@@ -1,5 +1,4 @@
 import { useState } from "react";
-import hljs from "highlight.js";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { Record } from "../types";
 import { parseStringifiedJson } from "../utils/api";
@@ -31,7 +30,7 @@ export default function RowExpand({ record }: RowExpandProps) {
   // Controls the state of the collapsible internal engine metrics layout (hidden by default)
   const [isMetricsOpen, setIsMetricsOpen] = useState(false);
 
-  let formattedValue = "";
+  let formattedValue: string;
 
   try {
     const parsedValue = parseStringifiedJson(record.value);
@@ -39,15 +38,6 @@ export default function RowExpand({ record }: RowExpandProps) {
   } catch {
     formattedValue = String(record.value);
   }
-
-  // Generate gorgeous syntax-highlighted HTML for raw payload visual scan
-  const highlightedHtml = (() => {
-    try {
-      return hljs.highlight(formattedValue, { language: "json" }).value;
-    } catch {
-      return formattedValue;
-    }
-  })();
 
   // Clean, ISO-standard UTC timestamp representation for the Center Block
   const dateStr = new Date(record.timestamp).toISOString();
@@ -168,7 +158,7 @@ export default function RowExpand({ record }: RowExpandProps) {
               Raw Payload Document
             </span>
             <div className="relative">
-              <CodeBlock language="liven" code={highlightedHtml} />
+              <CodeBlock language="json" code={formattedValue} />
             </div>
           </div>
         </div>

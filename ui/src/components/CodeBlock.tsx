@@ -4,7 +4,7 @@ import { useMemo } from "react";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-export type SupportedLanguage = "txt" | "bash" | "liven";
+export type SupportedLanguage = "txt" | "bash" | "liven" | "json";
 
 interface HighlightProps {
   code: string | string[];
@@ -162,6 +162,14 @@ const RULES: Record<SupportedLanguage, TokenRule[]> = {
     { kind: "func", pattern: /\b([a-z_][a-zA-Z0-9_]*)\s*\(/ },
     { kind: "number", pattern: /\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b/ },
     { kind: "macro", pattern: /\$\{[^}]*\}/ },
+  ],
+
+  json: [
+    { kind: "type", pattern: /"(?:[^"\\]|\\.)*"(?=\s*:)/ },
+    { kind: "string", pattern: /"(?:[^"\\]|\\.)*"/ },
+    { kind: "builtin", pattern: /\b(?:true|false|null)\b/ },
+    { kind: "number", pattern: /-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b/ },
+    { kind: "operator", pattern: /[{}[],:]/ },
   ],
 
   txt: [], // no highlighting — falls through to plain

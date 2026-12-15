@@ -3,6 +3,23 @@
 All notable changes to LivenDB are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow semver.
 
+## [0.2.2]
+
+Patch release: dashboard UI fixes and Query Console sample data.
+
+### Fixed
+
+- Raw payload syntax highlighting in the Query Console list view now highlights
+  JSON directly instead of rendering escaped HTML span markup as text.
+- The sidebar version now reads `/api/system/config` and displays a bundled
+  fallback version if the request fails.
+
+### Added
+
+- `tests/query_console_samples.rs`: integration test that creates sample data
+  for every Query Console / Query Guide use case and can push it into a running
+  server for the dashboard.
+
 ## [0.2.1]
 
 Patch release: documentation update for the 0.2.0 agent memory API and query

@@ -34,21 +34,21 @@ export default function Navbar({
   onLogout,
 }: NavbarProps) {
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
-  const [apiVersion, setApiVersion] = useState<string | null>(null);
+  const [apiVersion, setApiVersion] = useState<string>("0.2.2");
 
-  // Fetch version from the API /config endpoint once on mount
+  // Fetch version from the system config endpoint once on mount
   useEffect(() => {
     let cancelled = false;
     void (async () => {
       try {
-        const res = await fetch("/config");
+        const res = await fetch("/api/system/config");
         if (!res.ok || cancelled) return;
         const data = await res.json();
         if (!cancelled && data.version) {
           setApiVersion(data.version);
         }
       } catch {
-        // Ignore fetch errors — fall back to hardcoded version
+        // Ignore fetch errors — keep the bundled fallback version
       }
     })();
     return () => {
