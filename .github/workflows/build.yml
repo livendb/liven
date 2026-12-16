@@ -128,10 +128,13 @@ jobs:
             native: true
             platform: macos
             arch: arm64
-          # ── macOS Intel (cross-compiled via Xcode's multi-arch clang) ──
-          - os: macos-latest
+          # ── macOS Intel (native — macos-15-intel is x86_64) ──
+          # Use the Intel runner image instead of cross-compiling on the
+          # arm64 runner: hosted macOS arm64 capacity is constrained, and
+          # two arm64 jobs in this matrix can leave one queued until cancelled.
+          - os: macos-15-intel
             target: x86_64-apple-darwin
-            native: false
+            native: true
             platform: macos
             arch: amd64
           # ── Windows amd64 (native) ──
