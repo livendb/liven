@@ -3,6 +3,29 @@
 All notable changes to LivenDB are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow semver.
 
+## [0.2.3]
+
+Patch release: CI and installer fixes, UI dependency security updates, and
+documentation cleanup.
+
+### Fixed
+
+- `install.sh` now detects the active shell, creates its rc file when missing,
+  prints the matching `source` command, and shows a direct binary fallback when
+  the current shell has not reloaded `PATH`.
+- macOS Intel release builds now run natively on `macos-15-intel`, avoiding
+  hosted macOS arm64 runner capacity queue timeouts.
+- Updated dashboard UI dependencies to clear `pnpm audit`: Vite 8.4.4 and
+  scoped semver overrides (6.3.2 for 6.x, 7.8.6 for 7.x).
+
+### Added
+
+- Added the web dashboard walkthrough video to the README.
+
+### Changed
+
+- Removed outdated `RELEASE.md` and `STATUS.md` documents.
+
 ## [0.2.2]
 
 Patch release: dashboard UI fixes and Query Console sample data.
