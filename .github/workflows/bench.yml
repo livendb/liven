@@ -119,7 +119,7 @@ jobs:
         run: mkdir -p bench-results
 
       - name: Build benchmark (release)
-        run: cargo bench --bench load_bench --no-run
+        run: cargo bench --features full --bench load_bench --no-run
 
       - name: Embedded, hot page cache
         if: env.BENCH_MODE == 'embedded' || env.BENCH_MODE == 'both'
@@ -133,7 +133,7 @@ jobs:
           for i in 1 2 3 4 5; do
             if [ "$i" -gt "$BENCH_RUNS" ]; then break; fi
             TAG="ci-embedded-hot-r${i}"
-            cargo bench --bench load_bench -- \
+            cargo bench --features full --bench load_bench -- \
               --records "$BENCH_RECORDS" \
               --reads "$BENCH_READS" \
               --value-size 128 \
@@ -163,7 +163,7 @@ jobs:
           for i in 1 2 3 4 5; do
             if [ "$i" -gt "$BENCH_RUNS" ]; then break; fi
             TAG="ci-tcp-hot-r${i}"
-            cargo bench --bench load_bench -- \
+            cargo bench --features full --bench load_bench -- \
               --records "$BENCH_RECORDS" \
               --reads "$BENCH_READS" \
               --value-size 128 \
@@ -193,7 +193,7 @@ jobs:
           for i in 1 2 3 4 5; do
             if [ "$i" -gt "$BENCH_RUNS" ]; then break; fi
             TAG="ci-embedded-cold-r${i}"
-            cargo bench --bench load_bench -- \
+            cargo bench --features full --bench load_bench -- \
               --records "$BENCH_RECORDS" \
               --reads "$BENCH_READS" \
               --value-size 128 \
@@ -219,7 +219,7 @@ jobs:
           for i in 1 2 3 4 5; do
             if [ "$i" -gt "$BENCH_RUNS" ]; then break; fi
             TAG="ci-tcp-cold-r${i}"
-            cargo bench --bench load_bench -- \
+            cargo bench --features full --bench load_bench -- \
               --records "$BENCH_RECORDS" \
               --reads "$BENCH_READS" \
               --value-size 128 \
