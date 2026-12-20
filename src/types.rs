@@ -316,28 +316,20 @@ impl Query {
                     .iter()
                     .map(|(k, v)| {
                         let val = serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string());
-                        format!("(\"{}\", {})", k, val)
+                        format!("[\"{}\", {}]", k, val)
                     })
                     .collect();
-                format!(
-                    "from(\"{}\").insert_batch([{}])",
-                    stream_name,
-                    items.join(", ")
-                )
+                format!("from(\"{}\").insert([{}])", stream_name, items.join(", "))
             }
             Query::UpsertBatch { stream_name, batch } => {
                 let items: Vec<String> = batch
                     .iter()
                     .map(|(k, v)| {
                         let val = serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string());
-                        format!("(\"{}\", {})", k, val)
+                        format!("[\"{}\", {}]", k, val)
                     })
                     .collect();
-                format!(
-                    "from(\"{}\").upsert_batch([{}])",
-                    stream_name,
-                    items.join(", ")
-                )
+                format!("from(\"{}\").upsert([{}])", stream_name, items.join(", "))
             }
             Query::DeleteKey { stream_name, key } => {
                 format!("from(\"{}\").delete(\"{}\")", stream_name, key)
@@ -350,7 +342,7 @@ impl Query {
                 format!("from(\"{}\").forget(\"{}\")", stream_name, key)
             }
             Query::Empty { stream_name } => format!("from(\"{}\").empty()", stream_name),
-            Query::Drop { stream_name } => format!("from(\"{}\").drop()", stream_name),
+            Query::Drop { stream_name } => format!("drop(\"{}\")", stream_name),
             Query::Pipeline(stages) => {
                 let mut parts: Vec<String> = Vec::new();
                 for stage in stages {
@@ -374,11 +366,11 @@ impl Query {
             } => {
                 let val = serde_json::to_string(update_value).unwrap_or_else(|_| "{}".to_string());
                 let base = Query::Pipeline(pipeline.clone()).to_dsl_string();
-                format!("{} | update({})", base, val)
+                format!("{} .update({})", base, val)
             }
             Query::PipelineDelete { pipeline } => {
                 let base = Query::Pipeline(pipeline.clone()).to_dsl_string();
-                format!("{} | delete()", base)
+                format!("{} .delete()", base)
             }
             Query::ListStreams => "streams()".to_string(),
             Query::Status => "status()".to_string(),
@@ -486,14 +478,14 @@ impl PipelineStage {
             PipelineStage::Count => "count()".to_string(),
             PipelineStage::Sort { field, descending } => {
                 let dir = if *descending { "desc" } else { "asc" };
-                format!("sort({} {})", field, dir)
+                format!("sort({}, {})", field, dir)
             }
             PipelineStage::Page {
                 page_number,
                 page_size,
             } => format!("page({}, {})", page_number, page_size),
             PipelineStage::PageCursor { cursor, page_size } => {
-                format!("page_cursor(\"{}\", {})", cursor, page_size)
+                format!("page(cursor(\"{}\"), {})", cursor, page_size)
             }
             PipelineStage::Group {
                 field,
@@ -504,12 +496,19 @@ impl PipelineStage {
                 join_key,
                 within_ms,
             } => format!(
-                "correlate(\"{}\", {}, {})",
+                "correlate(\"{}\", \"{}\", within: {})",
                 source_stream, join_key, within_ms
             ),
             PipelineStage::Sequence { steps, within_ms } => {
-                let steps_str: Vec<String> = steps.iter().map(|s| s.to_dsl_string()).collect();
-                format!("sequence([{}], {})", steps_str.join(", "), within_ms)
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(first) = steps.first() {
+                    parts.push(first.to_dsl_string());
+                    for step in steps.iter().skip(1) {
+                        parts.push(format!("then: {}", step.to_dsl_string()));
+                    }
+                }
+                parts.push(format!("within: {}", within_ms));
+                format!("sequence({})", parts.join(", "))
             }
             PipelineStage::Chain {
                 target_stream,
@@ -546,10 +545,10 @@ impl FilterExpr {
                 format!("{} {} {}", field, op_str, val_str)
             }
             FilterExpr::And { left, right } => {
-                format!("{} and {}", left.to_dsl_string(), right.to_dsl_string())
+                format!("({}) and ({})", left.to_dsl_string(), right.to_dsl_string())
             }
             FilterExpr::Or { left, right } => {
-                format!("{} or {}", left.to_dsl_string(), right.to_dsl_string())
+                format!("({}) or ({})", left.to_dsl_string(), right.to_dsl_string())
             }
             FilterExpr::Not { expr } => format!("not({})", expr.to_dsl_string()),
         }
@@ -565,7 +564,9 @@ impl DataValue {
             DataValue::Int(i) => i.to_string(),
             DataValue::UInt(u) => u.to_string(),
             DataValue::Float(f) => f.to_string(),
-            DataValue::String(s) => format!("\"{}\"", s),
+            DataValue::String(s) => {
+                serde_json::to_string(s).unwrap_or_else(|_| format!("\"{}\"", s))
+            }
             DataValue::Binary(b) => format!("<binary:{}>", b.len()),
             DataValue::Array(arr) => {
                 let items: Vec<String> = arr.iter().map(|v| v.to_dsl_string()).collect();
@@ -574,11 +575,17 @@ impl DataValue {
             DataValue::Object(obj) => {
                 let items: Vec<String> = obj
                     .iter()
-                    .map(|(k, v)| format!("{}: {}", k, v.to_dsl_string()))
+                    .map(|(k, v)| {
+                        let key = serde_json::to_string(k).unwrap_or_else(|_| format!("\"{}\"", k));
+                        format!("{}: {}", key, v.to_dsl_string())
+                    })
                     .collect();
                 format!("{{{}}}", items.join(", "))
             }
-            DataValue::Vector(v) => format!("{:?}", v),
+            DataValue::Vector(v) => {
+                let items: Vec<String> = v.iter().map(|x| x.to_string()).collect();
+                format!("vec([{}])", items.join(", "))
+            }
         }
     }
 }
