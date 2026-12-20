@@ -224,6 +224,60 @@ impl LivenClient {
         .await
     }
 
+    // ── Agent memory ──────────────────────────────────────────────────
+
+    /// Store a memory and return the command record (`{"id": ...}`).
+    pub async fn remember(
+        &mut self,
+        stream_name: &str,
+        memory: crate::memory::NewMemory,
+    ) -> io::Result<Vec<Record>> {
+        self.run(&crate::types::Query::Remember {
+            stream_name: stream_name.to_string(),
+            value: memory.to_query_value(),
+        })
+        .await
+    }
+
+    /// Recall up to `k` memories closest in meaning to `query`.
+    pub async fn recall(
+        &mut self,
+        stream_name: &str,
+        query: &[f32],
+        k: usize,
+    ) -> io::Result<Vec<Record>> {
+        self.run(&crate::types::Query::Pipeline(vec![
+            crate::types::PipelineStage::From {
+                stream_name: stream_name.to_string(),
+            },
+            crate::types::PipelineStage::Recall {
+                query: query.to_vec(),
+                k,
+            },
+        ]))
+        .await
+    }
+
+    /// Forget a memory by id, returning `{"id": ..., "forgotten": bool}`.
+    pub async fn forget(&mut self, stream_name: &str, id: &str) -> io::Result<Vec<Record>> {
+        self.run(&crate::types::Query::Forget {
+            stream_name: stream_name.to_string(),
+            key: id.to_string(),
+        })
+        .await
+    }
+
+    /// Return every version of a memory stream's records.
+    pub async fn history(&mut self, stream_name: &str) -> io::Result<Vec<Record>> {
+        self.run(&crate::types::Query::Pipeline(vec![
+            crate::types::PipelineStage::From {
+                stream_name: stream_name.to_string(),
+            },
+            crate::types::PipelineStage::History,
+        ]))
+        .await
+    }
+
     /// List all streams.
     pub async fn streams(&mut self) -> io::Result<Vec<Record>> {
         self.run(&crate::types::Query::ListStreams).await

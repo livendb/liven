@@ -127,6 +127,34 @@ impl NewMemory {
         self.id = Some(id.into());
         self
     }
+
+    /// Convert to the JSON object accepted by the `remember` query action.
+    pub(crate) fn to_query_value(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "text".to_string(),
+            serde_json::Value::String(self.text.clone()),
+        );
+        map.insert(
+            "embedding".to_string(),
+            serde_json::Value::Array(
+                self.embedding
+                    .iter()
+                    .map(|v| serde_json::json!(v))
+                    .collect(),
+            ),
+        );
+        if let Some(metadata) = &self.metadata {
+            map.insert("metadata".to_string(), metadata.clone());
+        }
+        if let Some(ttl_ms) = self.ttl_ms {
+            map.insert("ttl".to_string(), serde_json::json!(ttl_ms));
+        }
+        if let Some(id) = &self.id {
+            map.insert("id".to_string(), serde_json::Value::String(id.clone()));
+        }
+        serde_json::Value::Object(map)
+    }
 }
 
 /// A stored memory.

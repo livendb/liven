@@ -185,6 +185,12 @@ impl Pipeline {
         self
     }
 
+    /// Add a memory recall stage. Must come directly after `from(...)`.
+    pub fn recall(mut self, query: Vec<f32>, k: usize) -> Self {
+        self.stages.push(PipelineStage::Recall { query, k });
+        self
+    }
+
     /// Add a get-by-key stage.
     pub fn get(mut self, key: impl Into<String>) -> Self {
         self.stages.push(PipelineStage::Get { key: key.into() });
