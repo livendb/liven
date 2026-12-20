@@ -1487,6 +1487,15 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                 return Ok(records);
             }
 
+            // Fast path: From | PageCursor reads directly from the sorted key
+            // index, starting just after the cursor key.
+            if stages.len() == 2
+                && let Some(PipelineStage::From { stream_name }) = stages.first()
+                && let PipelineStage::PageCursor { cursor, page_size } = &stages[1]
+            {
+                return engine.scan_live_stream_after_key(stream_name, cursor, *page_size);
+            }
+
             // Fast path: if the pipeline resolves to a single key equality
             // (e.g. from("s").get("k") or from("s") | filter(key == "k")),
             // use the skipmap O(log N) point lookup instead of scanning all segments.
@@ -2384,6 +2393,7 @@ pub fn try_apply_pipeline_stages_to_vec(
                 }
             }
             PipelineStage::PageCursor { cursor, page_size } => {
+                records.sort_by(|a, b| a.key.as_str().cmp(b.key.as_str()));
                 records.retain(|r| r.key.as_str() > cursor.as_str());
                 records.truncate(*page_size);
             }

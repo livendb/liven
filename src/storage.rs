@@ -4810,6 +4810,54 @@ impl StorageEngine {
         self.scan_live_stream_ns(&[], stream_name, max_records)
     }
 
+    /// Return up to `limit` live records of a stream whose keys are strictly
+    /// greater than `after_key`, in ascending key order. An empty `after_key`
+    /// starts at the first key. This ranges directly over the primary skipmap
+    /// index, so cost is O(log n + limit).
+    pub(crate) fn scan_live_stream_after_key(
+        &self,
+        stream_name: &str,
+        after_key: &str,
+        limit: usize,
+    ) -> crate::error::Result<Vec<Record>> {
+        use std::ops::Bound;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let prefix = IndexKey::stream_prefix(&[], stream_name)?;
+        let start_key = if after_key.is_empty() {
+            prefix.clone()
+        } else {
+            IndexKey::new(&[], stream_name, after_key.as_bytes())?
+        };
+        let lower = if after_key.is_empty() {
+            Bound::Included(&start_key)
+        } else {
+            Bound::Excluded(&start_key)
+        };
+        let mut records = Vec::with_capacity(limit.min(64));
+        for entry in self.skipmap.range::<IndexKey, _>((lower, Bound::Unbounded)) {
+            if !prefix.is_prefix_of(entry.key()) {
+                break;
+            }
+            let pointer = *entry.value();
+            let record = match self.read_record(pointer) {
+                Ok(record) => record,
+                Err(_) => {
+                    let Some(current) = self.skipmap.get(entry.key()) else {
+                        continue;
+                    };
+                    self.read_record(*current.value())?
+                }
+            };
+            records.push(record);
+            if records.len() >= limit {
+                break;
+            }
+        }
+        Ok(records)
+    }
+
     /// Namespace-aware [`scan_live_stream`](Self::scan_live_stream).
     /// Visit every live record of one namespaced stream, without the
     /// `max_scan_results` cap (used to build derived structures such as the
