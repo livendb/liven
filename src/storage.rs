@@ -492,6 +492,10 @@ pub struct StorageEngine {
     pub write_lock: Arc<Mutex<()>>,
     pub(crate) timestamp_indexes:
         Arc<Mutex<HashMap<IndexKey, Arc<timestamp_index::TimestampIndex>>>>,
+    /// Per-segment history metadata (all frames, including superseded versions and
+    /// tombstones), keyed by segment id. Rebuilt on startup/lazily when a segment
+    /// file is new, changed or missing from the cache.
+    history_segments: Arc<RwLock<HashMap<u64, SegmentHistoryMeta>>>,
     /// Highest log sequence applied to derived indexes.
     derived_watermark: Arc<AtomicU64>,
     /// Exact per-namespace index-RAM counters. Looked up once per handle/write so
@@ -582,6 +586,81 @@ use std::cell::RefCell;
 struct FooterState {
     enabled: bool,
     entries: Vec<footer::FooterEntry>,
+}
+
+/// Per-stream metadata for one segment: every historical frame (including
+/// tombstones and superseded versions) indexed by timestamp and by full key.
+struct StreamHistoryMeta {
+    times: timestamp_index::TimestampIndex,
+    by_key: HashMap<IndexKey, Vec<LogPointer>>,
+    min_timestamp: i64,
+    max_timestamp: i64,
+}
+
+impl StreamHistoryMeta {
+    fn new() -> Self {
+        Self {
+            times: timestamp_index::TimestampIndex::new(),
+            by_key: HashMap::new(),
+            min_timestamp: i64::MAX,
+            max_timestamp: i64::MIN,
+        }
+    }
+
+    fn add(&mut self, key: &IndexKey, pointer: LogPointer) {
+        self.times
+            .insert(pointer.timestamp, pointer.seq_id, pointer);
+        self.by_key.entry(key.clone()).or_default().push(pointer);
+        self.min_timestamp = self.min_timestamp.min(pointer.timestamp);
+        self.max_timestamp = self.max_timestamp.max(pointer.timestamp);
+    }
+}
+
+/// Per-segment history metadata. `file_len` fingerprints the segment file so
+/// appends/truncations/compaction replacements invalidate the cache.
+struct SegmentHistoryMeta {
+    file_len: u64,
+    streams: HashMap<IndexKey, StreamHistoryMeta>,
+}
+
+impl SegmentHistoryMeta {
+    fn new(file_len: u64) -> Self {
+        Self {
+            file_len,
+            streams: HashMap::new(),
+        }
+    }
+
+    fn add_record(&mut self, record: &Record, pointer: LogPointer) -> crate::error::Result<()> {
+        let index_key = IndexKey::new(
+            &record.namespace,
+            &record.stream_name,
+            record.key.as_bytes(),
+        )?;
+        let stream_prefix = index_key.stream_prefix_of();
+        self.streams
+            .entry(stream_prefix)
+            .or_insert_with(StreamHistoryMeta::new)
+            .add(&index_key, pointer);
+        Ok(())
+    }
+}
+
+fn record_history_frame(
+    history_segments: &Arc<RwLock<HashMap<u64, SegmentHistoryMeta>>>,
+    segment_id: u64,
+    index_key: &IndexKey,
+    pointer: LogPointer,
+) {
+    let stream_prefix = index_key.stream_prefix_of();
+    let mut map = history_segments.write().unwrap();
+    let meta = map
+        .entry(segment_id)
+        .or_insert_with(|| SegmentHistoryMeta::new(0));
+    meta.streams
+        .entry(stream_prefix)
+        .or_insert_with(StreamHistoryMeta::new)
+        .add(index_key, pointer);
 }
 
 thread_local! {
@@ -1179,6 +1258,7 @@ impl StorageEngine {
         let compaction_threshold_bytes = 64 * 1024 * 1024;
         let segment_id_counter = Arc::new(AtomicU64::new(1));
         let timestamp_indexes = Arc::new(Mutex::new(HashMap::new()));
+        let history_segments = Arc::new(RwLock::new(HashMap::new()));
         let derived_watermark = Arc::new(AtomicU64::new(0));
         let namespace_ram = Arc::new(Mutex::new(HashMap::new()));
         let ns_high_water = Arc::new(Mutex::new(HashSet::new()));
@@ -1228,6 +1308,7 @@ impl StorageEngine {
             segment_id_counter: segment_id_counter.clone(),
             write_lock: write_lock.clone(),
             timestamp_indexes: timestamp_indexes.clone(),
+            history_segments: history_segments.clone(),
             derived_watermark: derived_watermark.clone(),
             namespace_ram: namespace_ram.clone(),
             ns_high_water: ns_high_water.clone(),
@@ -1291,6 +1372,9 @@ impl StorageEngine {
         // Complete any shred whose key was destroyed but whose frames were not
         // yet purged. Runs before the flusher starts, so purges are serialized.
         engine.resume_pending_purges()?;
+        // Build the per-segment history metadata for existing files. New/later
+        // segments are maintained by the flusher and refreshed on demand.
+        engine.rebuild_history_metadata()?;
 
         let flusher_data_dir = engine.data_dir.clone();
         let flusher_max_size = engine.max_segment_size;
@@ -1316,6 +1400,7 @@ impl StorageEngine {
         let flusher_batches = flush_batches.clone();
         let flusher_entries = flush_entries.clone();
         let flusher_timestamp_indexes = engine.timestamp_indexes.clone();
+        let flusher_history_segments = engine.history_segments.clone();
         let flusher_derived_watermark = engine.derived_watermark.clone();
         let flusher_drain_window_us = engine.commit_drain_window_us;
         let flusher_max_batch = engine.commit_max_batch_size;
@@ -1354,6 +1439,7 @@ impl StorageEngine {
                 flusher_batches,
                 flusher_entries,
                 flusher_timestamp_indexes,
+                flusher_history_segments,
                 flusher_derived_watermark,
                 flusher_drain_window_us,
                 flusher_max_batch,
@@ -1599,6 +1685,7 @@ impl StorageEngine {
         let streams_set = Arc::new(Mutex::new(HashSet::new()));
         let file_handles = Arc::new(Mutex::new(HashMap::new()));
         let timestamp_indexes = Arc::new(Mutex::new(HashMap::new()));
+        let history_segments = Arc::new(RwLock::new(HashMap::new()));
         let derived_watermark = Arc::new(AtomicU64::new(0));
         let namespace_ram = Arc::new(Mutex::new(HashMap::new()));
         let ns_high_water = Arc::new(Mutex::new(HashSet::new()));
@@ -1652,6 +1739,7 @@ impl StorageEngine {
             segment_id_counter: Arc::new(AtomicU64::new(1)),
             write_lock: Arc::new(Mutex::new(())),
             timestamp_indexes,
+            history_segments,
             derived_watermark,
             namespace_ram,
             ns_high_water,
@@ -4814,27 +4902,364 @@ impl StorageEngine {
         self.scan_segment_frames(max_records, Some(stream_name), false, true)
     }
 
+    /// Rebuild the in-memory history metadata for every segment on disk.
+    fn rebuild_history_metadata(&self) -> crate::error::Result<()> {
+        let mut map = self.history_segments.write().unwrap();
+        map.clear();
+        drop(map);
+        self.ensure_history_metadata()
+    }
+
+    /// Refresh per-segment history metadata: drop entries for removed segments
+    /// and rebuild entries whose file is new or changed. Only files whose
+    /// fingerprint differs are scanned.
+    fn ensure_history_metadata(&self) -> crate::error::Result<()> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(&self.data_dir).map_err(LivenError::Io)? {
+            let entry = entry.map_err(LivenError::Io)?;
+            let path = entry.path();
+            if path.is_file()
+                && path.extension().and_then(|s| s.to_str()) == Some("liven")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && let Ok(segment_id) = stem.parse::<u64>()
+            {
+                let file_len = path.metadata().map(|m| m.len()).unwrap_or(0);
+                files.push((segment_id, path, file_len));
+            }
+        }
+        let present: HashSet<u64> = files.iter().map(|(id, _, _)| *id).collect();
+        let existing = self.history_segments.read().unwrap();
+        let stale: Vec<(u64, Option<(u64, PathBuf, u64)>)> = files
+            .iter()
+            .map(|(id, path, len)| {
+                let ok = existing.get(id).is_some_and(|m| m.file_len == *len);
+                if ok {
+                    (*id, None)
+                } else {
+                    (*id, Some((*id, path.clone(), *len)))
+                }
+            })
+            .collect();
+        drop(existing);
+        let to_build: Vec<(u64, PathBuf, u64)> =
+            stale.into_iter().filter_map(|(_, item)| item).collect();
+
+        if !to_build.is_empty() || {
+            let existing = self.history_segments.read().unwrap();
+            existing.len() != present.len() || existing.keys().any(|id| !present.contains(id))
+        } {
+            let mut built = Vec::with_capacity(to_build.len());
+            for (segment_id, path, file_len) in to_build {
+                let meta = self.read_segment_history_meta(segment_id, &path, file_len)?;
+                built.push((segment_id, meta));
+            }
+            let mut map = self.history_segments.write().unwrap();
+            map.retain(|id, _| present.contains(id));
+            for (id, meta) in built {
+                map.insert(id, meta);
+            }
+        }
+        Ok(())
+    }
+
+    /// Build history metadata for one segment by reading its frame headers and
+    /// metadata (skipping drop markers, torn/corrupt frames and shredded keys).
+    fn read_segment_history_meta(
+        &self,
+        segment_id: u64,
+        path: &Path,
+        file_len: u64,
+    ) -> crate::error::Result<SegmentHistoryMeta> {
+        let mut meta = SegmentHistoryMeta::new(file_len);
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(_) => return Ok(meta),
+        };
+        let (format, frame_start) = match detect_segment_format(&file, segment_id) {
+            Ok(value) => value,
+            Err(_) => return Ok(meta),
+        };
+        if format == SegmentFormat::V2TornHeader {
+            return Ok(meta);
+        }
+        let mut scan_end = file_len;
+        if format == SegmentFormat::V3
+            && let Some((_, start)) = read_segment_footer(&file, file_len)?
+        {
+            scan_end = start;
+        }
+        let mut offset = frame_start;
+        while offset + 26 <= scan_end {
+            let mut header = [0u8; 26];
+            if file.read_exact_at(&mut header, offset).is_err() {
+                break;
+            }
+            let (seq_id, timestamp, type_tag, flags, payload_len, crc32) =
+                decode_frame_header(&header);
+            let frame_offset = offset;
+            offset += 26 + payload_len as u64;
+            if flags & FLAG_STREAM_DROP != 0 {
+                continue;
+            }
+            if frame_offset + 26 + payload_len as u64 > scan_end {
+                break;
+            }
+            let mut payload = vec![0u8; payload_len as usize];
+            if file.read_exact_at(&mut payload, frame_offset + 26).is_err() {
+                break;
+            }
+            if crc32fast::hash(&payload) != crc32 {
+                continue;
+            }
+            if flags & FLAG_ENCRYPTED_PAYLOAD != 0 {
+                let Some(cipher) = self.cipher.as_deref() else {
+                    return Err(LivenError::EncryptedPayloadUnsupported {
+                        segment_id,
+                        offset: frame_offset,
+                    });
+                };
+                if flags & FLAG_ENCRYPTED_METADATA != 0 {
+                    if cipher.key_shredded(&payload) {
+                        continue;
+                    }
+                } else if parse_payload_metadata(&payload, flags & FLAG_PAYLOAD_V2 != 0)
+                    .is_ok_and(|p| cipher.key_shredded(&payload[p.value_offset..]))
+                {
+                    continue;
+                }
+            }
+            let decoded = decode_frame_payload(
+                self.cipher.as_deref(),
+                &payload,
+                crc32,
+                segment_id,
+                frame_offset,
+                seq_id,
+                timestamp,
+                type_tag,
+                flags,
+            );
+            match decoded {
+                Ok(record) => {
+                    let pointer = LogPointer {
+                        segment_id,
+                        file_offset: frame_offset,
+                        seq_id,
+                        timestamp,
+                    };
+                    let _ = meta.add_record(&record, pointer);
+                }
+                Err(e @ LivenError::EncryptedPayloadUnsupported { .. })
+                | Err(e @ LivenError::Encryption(_)) => return Err(e),
+                Err(_) => {}
+            }
+        }
+        Ok(meta)
+    }
+
+    fn history_stream_matches(
+        stream_prefix: &IndexKey,
+        stream_name: &str,
+        namespace: Option<&[String]>,
+    ) -> bool {
+        let Some((ns, stream)) = stream_prefix.decode_stream() else {
+            return false;
+        };
+        stream == stream_name && namespace.is_none_or(|expected| ns == expected)
+    }
+
+    fn history_stream_pointers(
+        &self,
+        stream_name: &str,
+        namespace: Option<&[String]>,
+        time_range: Option<(i64, i64)>,
+    ) -> crate::error::Result<Vec<LogPointer>> {
+        self.ensure_history_metadata()?;
+        let guard = self.history_segments.read().unwrap();
+        let mut pointers = Vec::new();
+        for meta in guard.values() {
+            for (prefix, stream) in &meta.streams {
+                if !Self::history_stream_matches(prefix, stream_name, namespace) {
+                    continue;
+                }
+                match time_range {
+                    Some((start, end)) => {
+                        if stream.min_timestamp <= end && stream.max_timestamp >= start {
+                            pointers.extend(stream.times.range(start, end));
+                        }
+                    }
+                    None => pointers.extend(stream.times.range(i64::MIN, i64::MAX)),
+                }
+            }
+        }
+        Ok(pointers)
+    }
+
+    fn history_key_pointers(
+        &self,
+        stream_name: &str,
+        key: &str,
+        namespace: Option<&[String]>,
+    ) -> crate::error::Result<Vec<LogPointer>> {
+        self.ensure_history_metadata()?;
+        let guard = self.history_segments.read().unwrap();
+        let mut pointers = Vec::new();
+        for meta in guard.values() {
+            for (prefix, stream) in &meta.streams {
+                let Some((ns, name)) = prefix.decode_stream() else {
+                    continue;
+                };
+                if name != stream_name || namespace.is_some_and(|expected| ns != expected) {
+                    continue;
+                }
+                let Ok(full_key) = IndexKey::new(&ns, &name, key.as_bytes()) else {
+                    continue;
+                };
+                if let Some(entries) = stream.by_key.get(&full_key) {
+                    pointers.extend(entries.iter().copied());
+                }
+            }
+        }
+        Ok(pointers)
+    }
+
+    fn history_latest_at_ns_pointers(
+        &self,
+        namespace: &[String],
+        stream_name: &str,
+        at_ms: i64,
+    ) -> crate::error::Result<Vec<LogPointer>> {
+        self.ensure_history_metadata()?;
+        let guard = self.history_segments.read().unwrap();
+        let mut latest: HashMap<IndexKey, LogPointer> = HashMap::new();
+        for meta in guard.values() {
+            for (prefix, stream) in &meta.streams {
+                if !Self::history_stream_matches(prefix, stream_name, Some(namespace)) {
+                    continue;
+                }
+                for (key, entries) in &stream.by_key {
+                    for pointer in entries {
+                        if pointer.timestamp > at_ms {
+                            continue;
+                        }
+                        let replace = latest
+                            .get(key)
+                            .is_none_or(|current| pointer.seq_id > current.seq_id);
+                        if replace {
+                            latest.insert(key.clone(), *pointer);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(latest.into_values().collect())
+    }
+
+    fn read_history_pointers(
+        &self,
+        mut pointers: Vec<LogPointer>,
+        max_records: usize,
+    ) -> crate::error::Result<Vec<Record>> {
+        let effective_limit = std::cmp::min(max_records, self.max_scan_results);
+        pointers.sort_by_key(|p| p.seq_id);
+        if max_records > self.max_scan_results && pointers.len() >= self.max_scan_results {
+            return Err(LivenError::Query(format!(
+                "Scan result limit reached ({} records).\n   Refine your query with filter(), limit(), or a key-based lookup.\n   Override with max_scan_results in liven.toml.",
+                self.max_scan_results
+            )));
+        }
+        let mut records = Vec::with_capacity(pointers.len().min(effective_limit));
+        for pointer in pointers.into_iter().take(effective_limit) {
+            self.frames_read.fetch_add(1, Ordering::Relaxed);
+            match self.read_record(pointer) {
+                Ok(record) => records.push(record),
+                Err(LivenError::Integrity(message)) => {
+                    return Err(LivenError::Integrity(message));
+                }
+                Err(_) => {}
+            }
+        }
+        records.sort_by_key(|r| r.sequence_id);
+        Ok(records)
+    }
+
     /// Opt-in history view for `stream_name`: **every** frame, including tombstones
     /// and superseded versions, in ascending `sequence_id` order.
     ///
-    /// Cost is proportional to the whole database (full segment scan), so this is
-    /// only used when a query explicitly asks for history.
+    /// Uses per-segment history metadata to skip segments that do not contain
+    /// the stream; falls back to rebuilding a segment's metadata when it is
+    /// missing or stale.
     pub fn scan_history_stream(
         &self,
         stream_name: &str,
         max_records: usize,
     ) -> crate::error::Result<Vec<Record>> {
-        let mut records = self.scan_segment_frames(max_records, Some(stream_name), true, false)?;
-        records.sort_by_key(|r| r.sequence_id);
-        Ok(records)
+        let pointers = self.history_stream_pointers(stream_name, None, None)?;
+        self.read_history_pointers(pointers, max_records)
+    }
+
+    /// History for one stream restricted to frames whose timestamps fall in
+    /// `[start_ms, end_ms]` inclusive.
+    pub fn scan_history_stream_time(
+        &self,
+        stream_name: &str,
+        start_ms: i64,
+        end_ms: i64,
+        max_records: usize,
+    ) -> crate::error::Result<Vec<Record>> {
+        let pointers = self.history_stream_pointers(stream_name, None, Some((start_ms, end_ms)))?;
+        self.read_history_pointers(pointers, max_records)
+    }
+
+    /// History for one key in a stream (all versions, including tombstones).
+    pub fn scan_history_stream_key(
+        &self,
+        stream_name: &str,
+        key: &str,
+        max_records: usize,
+    ) -> crate::error::Result<Vec<Record>> {
+        let pointers = self.history_key_pointers(stream_name, key, None)?;
+        self.read_history_pointers(pointers, max_records)
+    }
+
+    /// Namespace-scoped history for one key.
+    pub(crate) fn scan_history_stream_key_ns(
+        &self,
+        namespace: &[String],
+        stream_name: &str,
+        key: &str,
+        max_records: usize,
+    ) -> crate::error::Result<Vec<Record>> {
+        let pointers = self.history_key_pointers(stream_name, key, Some(namespace))?;
+        self.read_history_pointers(pointers, max_records)
+    }
+
+    /// Latest version per key at `at_ms` (including tombstones) for a stream in
+    /// a namespace. Used by `MemoryStore::recall_as_of`.
+    pub(crate) fn scan_history_stream_latest_at_ns(
+        &self,
+        namespace: &[String],
+        stream_name: &str,
+        at_ms: i64,
+        max_records: usize,
+    ) -> crate::error::Result<Vec<Record>> {
+        let pointers = self.history_latest_at_ns_pointers(namespace, stream_name, at_ms)?;
+        self.read_history_pointers(pointers, max_records)
     }
 
     /// Opt-in history view across **all** streams: every frame, including tombstones
-    /// and superseded versions, in ascending `sequence_id` order. Full-database scan.
+    /// and superseded versions, in ascending `sequence_id` order.
     pub fn scan_history_all(&self, max_records: usize) -> crate::error::Result<Vec<Record>> {
-        let mut records = self.scan_segment_frames(max_records, None, true, false)?;
-        records.sort_by_key(|r| r.sequence_id);
-        Ok(records)
+        self.ensure_history_metadata()?;
+        let guard = self.history_segments.read().unwrap();
+        let mut pointers = Vec::new();
+        for meta in guard.values() {
+            for stream in meta.streams.values() {
+                pointers.extend(stream.times.range(i64::MIN, i64::MAX));
+            }
+        }
+        drop(guard);
+        self.read_history_pointers(pointers, max_records)
     }
 
     /// Default read path: return the live records of one stream by ranging over the
@@ -6565,6 +6990,7 @@ fn run_flusher_loop(
     flush_batches: Arc<AtomicU64>,
     flush_entries: Arc<AtomicU64>,
     timestamp_indexes: Arc<Mutex<HashMap<IndexKey, Arc<timestamp_index::TimestampIndex>>>>,
+    history_segments: Arc<RwLock<HashMap<u64, SegmentHistoryMeta>>>,
     derived_watermark: Arc<AtomicU64>,
     drain_window_us: u64,
     max_batch: usize,
@@ -6636,6 +7062,7 @@ fn run_flusher_loop(
             &high_water_reached,
             &flush_fsyncs,
             &timestamp_indexes,
+            &history_segments,
             &derived_watermark,
             format_version,
             &active_segment_v2,
@@ -6705,6 +7132,7 @@ fn execute_batch_append(
     high_water_reached: &Arc<AtomicBool>,
     flush_fsyncs: &Arc<AtomicU64>,
     timestamp_indexes: &Arc<Mutex<HashMap<IndexKey, Arc<timestamp_index::TimestampIndex>>>>,
+    history_segments: &Arc<RwLock<HashMap<u64, SegmentHistoryMeta>>>,
     derived_watermark: &Arc<AtomicU64>,
     format_version: u8,
     active_segment_v2: &Arc<AtomicBool>,
@@ -7546,6 +7974,12 @@ fn execute_batch_append(
                     );
                     let node_overhead = primary_charge(&index_key);
                     let previous = skipmap.get(&index_key).map(|e| *e.value());
+                    let pointer = LogPointer {
+                        segment_id,
+                        file_offset: offset_acc,
+                        seq_id: record.sequence_id,
+                        timestamp: record.timestamp,
+                    };
                     if is_tombstone {
                         if skipmap.remove(&index_key).is_some() {
                             index_ram_bytes.fetch_sub(node_overhead, Ordering::SeqCst);
@@ -7554,19 +7988,15 @@ fn execute_batch_append(
                         if let Some(prev) = previous {
                             derived.on_tombstone(&index_key, &stream_prefix, prev);
                         }
+                        record_history_frame(history_segments, segment_id, &index_key, pointer);
                     } else {
-                        let pointer = LogPointer {
-                            segment_id,
-                            file_offset: offset_acc,
-                            seq_id: record.sequence_id,
-                            timestamp: record.timestamp,
-                        };
                         skipmap.insert(index_key.clone(), pointer);
                         if previous.is_none() {
                             index_ram_bytes.fetch_add(node_overhead, Ordering::SeqCst);
                             ns_ram.fetch_add(node_overhead, Ordering::SeqCst);
                         }
                         derived.on_append(&index_key, &stream_prefix, previous, pointer);
+                        record_history_frame(history_segments, segment_id, &index_key, pointer);
                     }
 
                     let _ = broadcast_tx.send(record.clone());
@@ -7603,6 +8033,7 @@ fn execute_batch_append(
                         ns_ram.fetch_add(node_overhead, Ordering::SeqCst);
                     }
                     derived.on_append(&index_key, &stream_prefix, previous, pointer);
+                    record_history_frame(history_segments, segment_id, &index_key, pointer);
 
                     let _ = broadcast_tx.send(record.clone());
                     let _ = response_tx.send(Ok(record));
@@ -7628,6 +8059,12 @@ fn execute_batch_append(
                         );
                         let node_overhead = primary_charge(&index_key);
                         let previous = skipmap.get(&index_key).map(|e| *e.value());
+                        let pointer = LogPointer {
+                            segment_id,
+                            file_offset: offset_acc,
+                            seq_id: record.sequence_id,
+                            timestamp: record.timestamp,
+                        };
                         if is_tombstone {
                             if skipmap.remove(&index_key).is_some() {
                                 index_ram_bytes.fetch_sub(node_overhead, Ordering::SeqCst);
@@ -7636,19 +8073,15 @@ fn execute_batch_append(
                             if let Some(prev) = previous {
                                 derived.on_tombstone(&index_key, &stream_prefix, prev);
                             }
+                            record_history_frame(history_segments, segment_id, &index_key, pointer);
                         } else {
-                            let pointer = LogPointer {
-                                segment_id,
-                                file_offset: offset_acc,
-                                seq_id: record.sequence_id,
-                                timestamp: record.timestamp,
-                            };
                             skipmap.insert(index_key.clone(), pointer);
                             if previous.is_none() {
                                 index_ram_bytes.fetch_add(node_overhead, Ordering::SeqCst);
                                 ns_ram.fetch_add(node_overhead, Ordering::SeqCst);
                             }
                             derived.on_append(&index_key, &stream_prefix, previous, pointer);
+                            record_history_frame(history_segments, segment_id, &index_key, pointer);
                         }
 
                         let _ = broadcast_tx.send(record.clone());
@@ -7668,6 +8101,12 @@ fn execute_batch_append(
     }
 
     *active_size_guard = offset_acc;
+    {
+        let mut history = history_segments.write().unwrap();
+        if let Some(meta) = history.get_mut(&segment_id) {
+            meta.file_len = offset_acc;
+        }
+    }
     current_sequence_id.store(current_seq, Ordering::SeqCst);
 
     let mut handles_guard = file_handles.lock().unwrap();
@@ -8692,6 +9131,7 @@ mod ack_tests {
             &high_water,
             &fsyncs,
             &timestamp_indexes,
+            &Arc::new(RwLock::new(HashMap::new())),
             &Arc::new(AtomicU64::new(0)),
             2,
             &active_v2,
@@ -8756,5 +9196,137 @@ impl Drop for StorageEngine {
                 pl_sync(&path, len);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod history_equivalence_tests {
+    use super::*;
+
+    fn legacy_history_stream(engine: &StorageEngine, stream: &str) -> Vec<Record> {
+        let mut records = engine
+            .scan_segment_frames(usize::MAX, Some(stream), true, false)
+            .unwrap();
+        records.sort_by_key(|r| r.sequence_id);
+        records
+    }
+
+    fn summary(records: &[Record]) -> Vec<(u64, String, u8, DataValue)> {
+        let mut out: Vec<_> = records
+            .iter()
+            .map(|r| (r.sequence_id, r.key.to_string(), r.flags, r.value.clone()))
+            .collect();
+        out.sort_by_key(|(seq, _, _, _)| *seq);
+        out
+    }
+
+    fn assert_matches_legacy(engine: &StorageEngine, streams: &[&str]) {
+        for stream in streams {
+            let legacy = legacy_history_stream(engine, stream);
+            let new = engine.scan_history_stream(stream, usize::MAX).unwrap();
+            assert_eq!(
+                summary(&new),
+                summary(&legacy),
+                "history mismatch for stream {stream}"
+            );
+            let by_key = |key: &str| {
+                let mut records = engine
+                    .scan_history_stream_key(stream, key, usize::MAX)
+                    .unwrap();
+                records.sort_by_key(|r| r.sequence_id);
+                records
+            };
+            let legacy_key: Vec<Record> = legacy
+                .iter()
+                .filter(|r| r.key.as_str() == "hot")
+                .cloned()
+                .collect();
+            assert_eq!(summary(&by_key("hot")), summary(&legacy_key));
+        }
+        let legacy_all = {
+            let mut records = engine
+                .scan_segment_frames(usize::MAX, None, true, false)
+                .unwrap();
+            records.sort_by_key(|r| r.sequence_id);
+            records
+        };
+        let new_all = engine.scan_history_all(usize::MAX).unwrap();
+        assert_eq!(summary(&new_all), summary(&legacy_all));
+    }
+
+    #[test]
+    fn history_index_matches_legacy_across_compaction_retention_drop_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = || {
+            StorageOptions::new(dir.path())
+                .segment_size(2048)
+                .max_streams(64)
+                .max_index_ram_bytes(128 * 1024 * 1024)
+        };
+        let streams = ["alpha", "beta", "gamma"];
+        {
+            let engine = options().open().unwrap();
+            for round in 0..20 {
+                let mut batch = Vec::new();
+                for stream in streams {
+                    for i in 0..4 {
+                        batch.push((
+                            stream.to_string(),
+                            format!("k{round}-{i}"),
+                            DataValue::Int((round * 10 + i) as i64),
+                        ));
+                    }
+                }
+                batch.push((
+                    "alpha".to_string(),
+                    "hot".to_string(),
+                    DataValue::Int(round),
+                ));
+                engine.append_batch(batch).unwrap();
+                if round % 3 == 0 {
+                    engine
+                        .append("beta", "hot", DataValue::Int(round), false)
+                        .unwrap();
+                    engine.append("beta", "hot", DataValue::Null, true).unwrap();
+                }
+            }
+            engine.append_drop_marker_ns(&[], "gamma").unwrap();
+            assert_matches_legacy(&engine, &streams);
+
+            engine.compact().unwrap();
+            assert_matches_legacy(&engine, &streams);
+
+            // Retention: roll the active segment over, age it, and enforce.
+            engine
+                .append_batch(vec![(
+                    "alpha".to_string(),
+                    "after-compact".to_string(),
+                    DataValue::Int(999),
+                )])
+                .unwrap();
+            engine.force_rollover().unwrap();
+            engine
+                .append_batch(vec![(
+                    "alpha".to_string(),
+                    "live".to_string(),
+                    DataValue::Int(1000),
+                )])
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            engine.set_stream_retention("alpha", Some(1));
+            engine.set_stream_retention("beta", Some(1));
+            let _ = engine.enforce_retention().unwrap();
+            assert_matches_legacy(&engine, &streams);
+        }
+        // Restart: metadata is rebuilt from the segment files.
+        let engine = options().open().unwrap();
+        assert_matches_legacy(&engine, &streams);
+        assert_eq!(
+            engine
+                .scan_history_stream("gamma", usize::MAX)
+                .unwrap()
+                .len(),
+            legacy_history_stream(&engine, "gamma").len()
+        );
     }
 }

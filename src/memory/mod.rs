@@ -576,10 +576,14 @@ impl MemoryStore {
 
     /// Every version of a memory, oldest first (`text: ""` marks a forget).
     pub fn history(&self, id: &str) -> Result<Vec<MemoryRecord>> {
-        Ok(self
-            .versions()?
+        let records = self.engine.scan_history_stream_key_ns(
+            &self.namespace,
+            &self.stream,
+            id,
+            usize::MAX,
+        )?;
+        Ok(records
             .into_iter()
-            .filter(|r| r.key.to_string() == id)
             .map(|r| match decode(&r) {
                 Some((m, _)) => m,
                 None => MemoryRecord {
@@ -594,13 +598,6 @@ impl MemoryStore {
             .collect())
     }
 
-    fn versions(&self) -> Result<Vec<Record>> {
-        let mut records = self.engine.scan_history_stream(&self.stream, usize::MAX)?;
-        records.retain(|r| r.namespace == self.namespace);
-        records.sort_by_key(|r| r.sequence_id);
-        Ok(records)
-    }
-
     /// Recall as the agent would have at time `at_ms` (milliseconds since the
     /// epoch): only memories remembered by then, in the version current then,
     /// not yet forgotten or expired. Scores every candidate (no index), so it
@@ -612,10 +609,13 @@ impl MemoryStore {
         let q = quantize(query);
         // Latest version per id with timestamp <= at_ms (a tombstone wins).
         let mut current: HashMap<String, Option<(MemoryRecord, Vec<i8>)>> = HashMap::new();
-        for record in self.versions()? {
-            if record.timestamp > at_ms {
-                continue;
-            }
+        let records = self.engine.scan_history_stream_latest_at_ns(
+            &self.namespace,
+            &self.stream,
+            at_ms,
+            usize::MAX,
+        )?;
+        for record in records {
             let id = record.key.to_string();
             current.insert(id, decode(&record));
         }

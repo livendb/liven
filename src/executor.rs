@@ -1501,6 +1501,24 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             // use the skipmap O(log N) point lookup instead of scanning all segments.
             // Skipped for history() pipelines, which must see every version.
             let history = has_history_stage(stages);
+            if history && let Some(PipelineStage::From { stream_name }) = stages.first() {
+                if let Some(key) = extract_unique_key_from_pipeline(stages) {
+                    let mut records =
+                        engine.scan_history_stream_key(stream_name, &key, usize::MAX)?;
+                    try_apply_pipeline_stages_to_vec(&mut records, engine, stages)?;
+                    return Ok(records);
+                }
+                if let Some((start_ms, end_ms)) = has_time_range_filter(stages) {
+                    let mut records = engine.scan_history_stream_time(
+                        stream_name,
+                        start_ms,
+                        end_ms,
+                        usize::MAX,
+                    )?;
+                    try_apply_pipeline_stages_to_vec(&mut records, engine, stages)?;
+                    return Ok(records);
+                }
+            }
             if !history && let Some(key) = extract_unique_key_from_pipeline(stages) {
                 let stream_name =
                     if let Some(PipelineStage::From { stream_name: sn }) = stages.first() {
