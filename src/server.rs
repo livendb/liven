@@ -2478,8 +2478,8 @@ async fn health_handler(
                     .into_response();
             }
 
-            // 2. Write lock must not be stuck (non-blocking try).
-            if state.engine.write_lock.try_lock().is_err() {
+            // 2. Stream write locks must not be stuck (non-blocking try).
+            if state.engine.write_locks_held() {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     Json(serde_json::json!({
@@ -2489,8 +2489,6 @@ async fn health_handler(
                 )
                     .into_response();
             }
-            // Drop the lock guard immediately so we don't hold it.
-            drop(state.engine.write_lock.try_lock());
 
             // 3. If recovery had issues, surface them in the response body.
             //    The DB is still healthy (it recovered), but operators should know.

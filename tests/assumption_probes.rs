@@ -282,17 +282,16 @@ only against the queried stream (from(\"a\") over the limit still errors)"
 
 // ── Probe 3: write lock on single insert ─────────────────────────────────────
 
-/// Goal: is `write_lock` held for the duration of a single Insert / Upsert?
+/// Goal: is the stream write lock held for the duration of a single Insert / Upsert?
 ///
-/// Method: we take `write_lock` ourselves, then run the operation on another
+/// Method: we take the stream lock ourselves, then run the operation on another
 /// thread. If the operation acquires the same lock, it cannot complete until we
-/// release it. This is a real behavioral probe (not a code-path assertion) and
-/// uses only the public `engine.write_lock` field.
+/// release it. This is a real behavioral probe (not a code-path assertion).
 fn blocked_by_write_lock<F>(engine: &Arc<StorageEngine>, op: F) -> bool
 where
     F: FnOnce(Arc<StorageEngine>) + Send + 'static,
 {
-    let guard = engine.write_lock.lock().unwrap();
+    let guard = engine.lock_stream_writes(&[], "t");
     let (tx, rx) = mpsc::channel();
     let engine_for_op = engine.clone();
     let handle = thread::spawn(move || {
@@ -339,29 +338,29 @@ fn probe_3_write_lock_on_single_insert() {
     });
 
     println!(
-        "[probe3] single Insert acquires write_lock: {}",
+        "[probe3] single Insert acquires stream write lock: {}",
         insert_blocked
     );
     println!(
-        "[probe3] single Upsert acquires write_lock: {}",
+        "[probe3] single Upsert acquires stream write lock: {}",
         upsert_blocked
     );
 
-    // Insert still acquires write_lock for the existence check and enqueue, but
-    // releases it before the ack wait. Upsert is a one-frame last-writer-wins
-    // replacement and does not take the lock.
+    // Insert acquires the stream write lock for the existence check and
+    // enqueue, but releases it before the ack wait. Upsert is a one-frame
+    // last-writer-wins replacement and does not take the lock.
     assert!(
         insert_blocked,
-        "CURRENT behavior: single Insert acquires write_lock for validation"
+        "CURRENT behavior: single Insert acquires the stream write lock for validation"
     );
     assert!(
         !upsert_blocked,
-        "CURRENT behavior: single Upsert does not acquire write_lock"
+        "CURRENT behavior: single Upsert does not acquire the stream write lock"
     );
 
     println!(
-        "PROBE RESULT: probe_3_write_lock_on_single_insert - Insert=YES, Upsert=YES \
-(both serialize on the global write_lock; the struct doc comment claiming otherwise is wrong)"
+        "PROBE RESULT: probe_3_write_lock_on_single_insert - Insert=YES, Upsert=NO \
+(Insert takes the per-stream write lock for validation; Upsert is last-writer-wins)"
     );
 }
 
@@ -395,9 +394,9 @@ fn probe_4_empty_and_drop_take_write_lock() {
     });
 
     println!(
-        "[probe4] Empty holds write_lock: {}, Drop holds write_lock: {}",
+        "[probe4] Empty holds stream write lock: {}, Drop holds stream write lock: {}",
         empty_blocked, drop_blocked
     );
-    assert!(empty_blocked, "Empty must acquire write_lock");
-    assert!(drop_blocked, "Drop must acquire write_lock");
+    assert!(empty_blocked, "Empty must acquire the stream write lock");
+    assert!(drop_blocked, "Drop must acquire the stream write lock");
 }

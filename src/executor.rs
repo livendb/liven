@@ -909,7 +909,7 @@ pub fn execute_explain(engine: &StorageEngine, query: &Query) -> Vec<Record> {
                 0,
                 "write_lock",
                 "O(1)",
-                "Acquires write_lock mutex to prevent concurrent insert races.",
+                "Acquires the per-stream write lock to prevent concurrent insert races.",
             ));
             steps.push(make_step(
                 1,
@@ -1586,12 +1586,13 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             validate_key_length(key, engine.max_key_bytes)?;
 
             let index_key = engine.index_key_ns(&[], stream_name, key)?;
-            // Hold write_lock only for validation, sequencing and enqueue. The
-            // ack wait happens after the guard is dropped, so concurrent callers
-            // can share a group-commit batch. The pending set preserves insert
-            // uniqueness while an earlier insert is in flight.
+            // Hold the stream write lock only for validation, sequencing and
+            // enqueue. The ack wait happens after the guard is dropped, so
+            // concurrent callers can share a group-commit batch. The pending
+            // set preserves insert uniqueness while an earlier insert is in
+            // flight.
             let (rx, pending) = {
-                let _guard = engine.write_lock.lock().unwrap();
+                let _guard = engine.lock_stream_writes(&[], stream_name);
                 if engine.get(stream_name, key)?.is_some()
                     || !engine.mark_insert_pending(&index_key)
                 {
@@ -1627,7 +1628,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             // Validate and reserve every key under the lock, enqueue one
             // all-or-nothing batch, then wait for the ack outside the lock.
             let (rx, pending) = {
-                let _guard = engine.write_lock.lock().unwrap();
+                let _guard = engine.lock_stream_writes(&[], stream_name);
                 let mut pending = PendingInsertGuard {
                     engine,
                     keys: Vec::with_capacity(batch.len()),
@@ -1708,8 +1709,8 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                 )));
             }
 
-            // Acquire write_lock to prevent concurrent operations on the same key
-            let _guard = engine.write_lock.lock().unwrap();
+            // Lock the stream to prevent concurrent operations on the same key.
+            let _guard = engine.lock_stream_writes(&[], stream_name);
 
             let mut affected_rows = 0;
             if let Some(existing) = engine.get(stream_name, key)? {
@@ -1819,10 +1820,9 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             }
             let mut affected_rows = 0;
 
-            // Hold write_lock to prevent concurrent Insert/Upsert from racing with this delete.
-            // The same lock is used by every mutating path, including single Insert and
-            // Upsert (writers are globally serialised).
-            let _guard = engine.write_lock.lock().unwrap();
+            // Hold the stream write lock to prevent concurrent Insert/Upsert
+            // from racing with this delete.
+            let _guard = engine.lock_stream_writes(&[], stream_name);
 
             if engine.contains_key(stream_name, key) {
                 let _ = engine.append_tombstone_batch(stream_name, &[key.clone()])?;
@@ -1847,7 +1847,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             }])
         }
         Query::Empty { stream_name } => {
-            let _guard = engine.write_lock.lock().unwrap();
+            let _guard = engine.lock_stream_writes(&[], stream_name);
             if !engine.list_streams().contains(stream_name) {
                 return Err(LivenError::Query(format!(
                     "Stream '{}' does not exist",
@@ -1878,7 +1878,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             }])
         }
         Query::Drop { stream_name } => {
-            let _guard = engine.write_lock.lock().unwrap();
+            let _guard = engine.lock_stream_writes(&[], stream_name);
             if !engine.list_streams().contains(stream_name) {
                 return Err(LivenError::Query(format!(
                     "Stream '{}' does not exist",
@@ -1933,9 +1933,9 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                     stream_name
                 )));
             }
-            // Acquire write_lock to prevent concurrent inserts from racing between
+            // Lock the stream to prevent concurrent inserts from racing between
             // the historical scan and the append of updated records.
-            let _guard = engine.write_lock.lock().unwrap();
+            let _guard = engine.lock_stream_writes(&[], &stream_name);
             let mut records = engine.scan_live_stream(&stream_name, usize::MAX)?;
             try_apply_pipeline_stages_to_vec(&mut records, engine, pipeline)?;
             let affected_rows = records.len();
@@ -2004,9 +2004,9 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                     }
                 }
             } else {
-                // Acquire write_lock to prevent concurrent inserts from racing between
+                // Lock the stream to prevent concurrent inserts from racing between
                 // the historical scan and the tombstone batch.
-                let _guard = engine.write_lock.lock().unwrap();
+                let _guard = engine.lock_stream_writes(&[], &stream_name);
                 let mut records = engine.scan_live_stream(&stream_name, usize::MAX)?;
                 try_apply_pipeline_stages_to_vec(&mut records, engine, pipeline)?;
 

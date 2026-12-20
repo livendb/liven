@@ -403,6 +403,51 @@ impl FlushMetrics {
     }
 }
 
+/// Fixed-stripe table of write locks keyed by `(namespace, stream)`.
+///
+/// One stream maps to one stripe, so same-stream operations serialize.
+/// Different streams normally map to different stripes; a hash collision only
+/// adds contention and never changes correctness. A fixed array keeps
+/// acquisition allocation-free and lets whole-namespace operations take every
+/// stripe in ascending index order (a single documented lock order).
+const WRITE_LOCK_STRIPES: usize = 1024;
+
+struct WriteLockTable {
+    stripes: Vec<Mutex<()>>,
+}
+
+impl WriteLockTable {
+    fn new() -> Self {
+        Self {
+            stripes: (0..WRITE_LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
+        }
+    }
+
+    fn stripe(&self, namespace: &[String], stream: &str) -> usize {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        namespace.hash(&mut hasher);
+        stream.hash(&mut hasher);
+        (hasher.finish() as usize) % self.stripes.len()
+    }
+
+    fn lock_stream(&self, namespace: &[String], stream: &str) -> std::sync::MutexGuard<'_, ()> {
+        self.stripes[self.stripe(namespace, stream)].lock().unwrap()
+    }
+
+    fn lock_all(&self) -> Vec<std::sync::MutexGuard<'_, ()>> {
+        self.stripes
+            .iter()
+            .map(|stripe| stripe.lock().unwrap())
+            .collect()
+    }
+
+    #[cfg(feature = "server")]
+    fn any_held(&self) -> bool {
+        self.stripes.iter().any(|stripe| stripe.try_lock().is_err())
+    }
+}
+
 pub struct StorageEngine {
     data_dir: PathBuf,
     /// Exclusive advisory lock on `<data_dir>/LOCK`, held for the engine's
@@ -450,7 +495,7 @@ pub struct StorageEngine {
     pub(crate) streams_set: Arc<Mutex<HashSet<IndexKey>>>,
     /// Keys with an in-flight `insert` that has been enqueued but not yet
     /// acknowledged. Used to preserve insert uniqueness after the executor
-    /// releases `write_lock` before the ack wait.
+    /// releases the per-stream write lock before the ack wait.
     pending_inserts: Arc<Mutex<HashSet<IndexKey>>>,
     /// Serializes compaction and retention, which both rewrite/delete inactive
     /// segments and move index pointers.
@@ -483,13 +528,18 @@ pub struct StorageEngine {
     /// Dedicated monotonic counter for segment file IDs.
     /// Incremented on each segment rollover, independent of the sequence ID.
     pub segment_id_counter: Arc<AtomicU64>,
-    /// Serialises operations that do a read-check-then-write.
-    /// Held by Insert, InsertBatch, Update, DeleteKey, Empty, Drop,
-    /// PipelineUpdate and PipelineDelete. Upsert and UpsertBatch do **not**
-    /// take it: they are last-writer-wins and replace a key with a single
-    /// active frame. All writers still serialise on the flusher thread and the
-    /// `active_file` mutex, so writes are globally ordered regardless.
-    pub write_lock: Arc<Mutex<()>>,
+    /// Per-`(namespace, stream)` write locks for read-check-then-write
+    /// operations. Held by Insert, InsertBatch, Update, DeleteKey, Empty,
+    /// Drop, PipelineUpdate, PipelineDelete and `insert_ns`. Upsert,
+    /// UpsertBatch and Replace do **not** take it: they are last-writer-wins
+    /// and replace a key with a single active frame. All writers still
+    /// serialize on the flusher thread and the `active_file` mutex, so writes
+    /// remain globally ordered on disk regardless.
+    ///
+    /// Lock order: a single stream lock, or every stripe in ascending index
+    /// order for whole-tenant purge. Never acquire a stream lock while holding
+    /// another stream lock.
+    write_locks: WriteLockTable,
     pub(crate) timestamp_indexes:
         Arc<Mutex<HashMap<IndexKey, Arc<timestamp_index::TimestampIndex>>>>,
     /// Per-segment history metadata (all frames, including superseded versions and
@@ -1251,7 +1301,6 @@ impl StorageEngine {
         let backup_lock = Arc::new(RwLock::new(()));
         let retention = Arc::new(Mutex::new(RetentionPolicy::default()));
         let compaction_counter = Arc::new(AtomicU64::new(u64::MAX / 2));
-        let write_lock = Arc::new(Mutex::new(()));
         // Auto-compaction defaults: trigger after 4 inactive segments or 64 MB of inactive data
         // These can be overridden via config or LivenConfig before the engine is used.
         let compaction_threshold_segments = 4;
@@ -1306,7 +1355,7 @@ impl StorageEngine {
             compaction_threshold_segments,
             compaction_threshold_bytes,
             segment_id_counter: segment_id_counter.clone(),
-            write_lock: write_lock.clone(),
+            write_locks: WriteLockTable::new(),
             timestamp_indexes: timestamp_indexes.clone(),
             history_segments: history_segments.clone(),
             derived_watermark: derived_watermark.clone(),
@@ -1737,7 +1786,7 @@ impl StorageEngine {
             compaction_threshold_segments: 4,
             compaction_threshold_bytes: 64 * 1024 * 1024,
             segment_id_counter: Arc::new(AtomicU64::new(1)),
-            write_lock: Arc::new(Mutex::new(())),
+            write_locks: WriteLockTable::new(),
             timestamp_indexes,
             history_segments,
             derived_watermark,
@@ -4260,6 +4309,29 @@ impl StorageEngine {
             .map_err(Into::into)
     }
 
+    /// Locks writes for one `(namespace, stream)` pair. Callers that touch
+    /// more than one stream acquire their stripes in ascending stripe-index
+    /// order; whole-namespace operations use the internal all-stripe lock.
+    pub fn lock_stream_writes(
+        &self,
+        namespace: &[String],
+        stream_name: &str,
+    ) -> std::sync::MutexGuard<'_, ()> {
+        self.write_locks.lock_stream(namespace, stream_name)
+    }
+
+    /// Locks every write stripe in ascending index order. Used only by
+    /// whole-namespace (tenant purge) operations.
+    pub(crate) fn lock_all_stream_writes(&self) -> Vec<std::sync::MutexGuard<'_, ()>> {
+        self.write_locks.lock_all()
+    }
+
+    /// Returns true if any stream write lock is currently held.
+    #[cfg(feature = "server")]
+    pub(crate) fn write_locks_held(&self) -> bool {
+        self.write_locks.any_held()
+    }
+
     /// Unique insert into a namespace: fails if the key is already live or an
     /// insert for the same key is in flight.
     pub(crate) fn insert_ns(
@@ -4271,7 +4343,7 @@ impl StorageEngine {
     ) -> crate::error::Result<Record> {
         let index_key = self.index_key_ns(namespace, stream_name, key)?;
         let rx = {
-            let _guard = self.write_lock.lock().unwrap();
+            let _guard = self.lock_stream_writes(namespace, stream_name);
             if self.skipmap.contains_key(&index_key) || !self.mark_insert_pending(&index_key) {
                 return Err(LivenError::KeyAlreadyExists {
                     key: key.to_string(),
@@ -4452,6 +4524,9 @@ impl StorageEngine {
                 "shred_tenant requires a configured cipher".to_string(),
             ));
         };
+        // Hold every stream write lock across key destruction and the purge so
+        // no writer can interleave with the tenant-wide operation.
+        let _all_writes = self.lock_all_stream_writes();
         cipher.shred_tenant(tenant)?;
         // The key is destroyed and `PurgePending` is durable in the manifest.
         // A crash here resumes the purge in `open_engine`.
@@ -4488,6 +4563,7 @@ impl StorageEngine {
     /// segment over, then compact. The rollover is what guarantees the tenant's
     /// frames are no longer in the active segment, so compaction can delete every
     /// segment that held them.
+    /// Caller must hold every stream write lock (`lock_all_stream_writes`).
     fn purge_tenant_frames(&self, tenant: &str) -> crate::error::Result<()> {
         let mut removed: Vec<(IndexKey, Vec<String>, LogPointer)> = Vec::new();
         for entry in self.skipmap.iter() {
@@ -4542,6 +4618,7 @@ impl StorageEngine {
         };
         for tenant in cipher.pending_purges() {
             info!("resuming pending shred purge for tenant {tenant}");
+            let _all_writes = self.lock_all_stream_writes();
             self.purge_tenant_frames(&tenant)?;
             cipher.mark_purge_complete(&tenant)?;
         }
