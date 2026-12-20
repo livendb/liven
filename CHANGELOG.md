@@ -3,6 +3,57 @@
 All notable changes to LivenDB are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow semver.
 
+## [0.3.0]
+
+Release notes: parser fixes, key-ordered cursor paging, group commit, persistent
+stream drops and object memory results. A data folder written by 0.3.0 that
+contains a stream drop has to be read by 0.3.0 or later.
+
+### Breaking changes
+
+- Memory results are objects: recall hits are
+  `{text, embedding, remembered_ms, expires_ms?, metadata, _score}`, remember
+  returns `{id}`, and forget returns `{id, forgotten}` (previously JSON strings).
+- The parser rejects malformed values and leftover input after `.insert`,
+  `.upsert`, `.update` and `.remember` instead of storing truncated strings.
+- The on-disk format has a new stream drop marker written by 0.3.0.
+
+### Fixed
+
+- Exponent numbers (`1e-7`) parse correctly.
+- Rust network client `drop_stream`, `insert_many`, `upsert_many`, `page_cursor`,
+  `pipeline_update` and `pipeline_delete` work; `pipeline_delete` no longer runs
+  as a read, and every query type round-trips through the parser.
+- Stream, key and cursor names are escaped.
+- Cursor paging is key-ordered and O(log n + page) instead of reading the whole
+  stream.
+- Group commit syncs as soon as the queue is empty. Benchmark (`write_path_bench`,
+  before → after) on Apple M4, 24 GB RAM, macOS 27.0.1 (arm64):
+
+| mode | writers | ops/s | p50 µs | p99 µs | fsync/s | avg batch |
+|---|---:|---:|---:|---:|---:|---:|
+| embedded | 1 | 255 → 271 | 3997.70 → 3973.12 | 5148.67 → 4063.23 | 255 → 271 | 1.00 → 1.00 |
+| embedded | 4 | 452 → 552 | 8978.43 → 7827.45 | 9216.00 → 9060.35 | 113 → 268 | 4.00 → 2.06 |
+| embedded | 8 | 889 → 1980 | 8994.82 → 3979.26 | 11583.49 → 7966.72 | 111 → 268 | 8.00 → 7.37 |
+| embedded | 64 | 7270 → 13539 | 8970.24 → 4907.01 | 10133.50 → 6934.53 | 114 → 215 | 64.00 → 63.05 |
+| executor-narrow | 1 | 260 → 264 | 3989.50 → 3966.97 | 5025.79 → 4313.09 | 260 → 264 | 1.00 → 1.00 |
+| executor-narrow | 4 | 453 → 522 | 8986.62 → 7979.01 | 9396.22 → 9175.04 | 113 → 259 | 4.00 → 2.02 |
+| executor-narrow | 8 | 909 → 1258 | 8978.43 → 6979.58 | 9191.42 → 9289.73 | 114 → 266 | 8.00 → 4.72 |
+| executor-narrow | 64 | 7230 → 10918 | 8945.66 → 4993.02 | 10182.66 → 10010.62 | 113 → 229 | 64.00 → 47.76 |
+
+- Dropped streams stay dropped after a restart, and the memory index count
+  updates immediately.
+
+### Added
+
+- Memory helpers in the Rust network client (`remember`, `recall`, `forget`,
+  `history`) and `Pipeline::recall`.
+
+### Clients
+
+Node, Python and Go 0.1.0 read the new object results and keep a fallback for
+older servers. Go `MemoryInput.TTL` is now `*uint64`.
+
 ## [0.2.3]
 
 Patch release: CI and installer fixes, UI dependency security updates, and

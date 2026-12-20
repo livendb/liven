@@ -34,7 +34,7 @@ export default function Navbar({
   onLogout,
 }: NavbarProps) {
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
-  const [apiVersion, setApiVersion] = useState<string>("0.2.3");
+  const [apiVersion, setApiVersion] = useState<string>("0.3.0");
 
   // Fetch version from the system config endpoint once on mount
   useEffect(() => {
