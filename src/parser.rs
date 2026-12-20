@@ -5,7 +5,7 @@ use nom::{
     IResult,
     branch::alt,
     bytes::complete::{tag, take_while, take_while1},
-    character::complete::{char, digit1, multispace0},
+    character::complete::{char, digit1, multispace0, one_of},
     combinator::{map, opt, value},
     multi::{separated_list0, separated_list1},
     sequence::{delimited, preceded, tuple},
@@ -19,17 +19,24 @@ fn split_pipeline_stages(input: &str) -> Vec<&str> {
     let mut depth_paren: i32 = 0;
     let mut depth_bracket: i32 = 0;
     let mut depth_brace: i32 = 0;
-    let mut in_quotes = false;
+    let mut quote_char: Option<char> = None;
+    let mut escaped = false;
     let mut last = 0;
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let c = bytes[i] as char;
-        if c == '"' && !in_quotes {
-            in_quotes = true;
-        } else if c == '"' && in_quotes {
-            in_quotes = false;
-        } else if !in_quotes {
+        if let Some(q) = quote_char {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote_char = None;
+            }
+        } else if c == '"' || c == '\'' {
+            quote_char = Some(c);
+        } else {
             match c {
                 '(' => depth_paren += 1,
                 ')' => depth_paren -= 1,
@@ -252,7 +259,7 @@ fn parse_tag_and(input: &str) -> IResult<&str, &str> {
 }
 
 fn parse_string_literal(input: &str) -> IResult<&str, String> {
-    let (input, _) = char('"')(input)?;
+    let (input, quote) = alt((char('"'), char('\'')))(input)?;
     let mut result = String::new();
     let mut chars = input.char_indices().peekable();
     let mut end_byte = 0;
@@ -264,6 +271,7 @@ fn parse_string_literal(input: &str) -> IResult<&str, String> {
                 if let Some((_, escaped)) = chars.next() {
                     match escaped {
                         '"' => result.push('"'),
+                        '\'' => result.push('\''),
                         '\\' => result.push('\\'),
                         'n' => result.push('\n'),
                         't' => result.push('\t'),
@@ -275,7 +283,7 @@ fn parse_string_literal(input: &str) -> IResult<&str, String> {
                     }
                 }
             }
-            '"' => {
+            c if c == quote => {
                 end_byte = i;
                 closed = true;
                 break;
@@ -593,32 +601,45 @@ fn parse_data_value(input: &str) -> IResult<&str, DataValue> {
 fn parse_number(input: &str) -> IResult<&str, DataValue> {
     let (input, sign) = opt(char('-'))(input)?;
     let (input, whole) = digit1(input)?;
-    let (input, decimal) = opt(preceded(char('.'), digit1))(input)?;
+    let (input, fraction) = opt(preceded(char('.'), digit1))(input)?;
+    let (input, exponent) = opt(tuple((one_of("eE"), opt(one_of("+-")), digit1)))(input)?;
 
     let is_negative = sign.is_some();
-    let neg_str = if is_negative { "-" } else { "" };
+    let is_float = fraction.is_some() || exponent.is_some();
+    let mut val_str = String::new();
+    if is_negative {
+        val_str.push('-');
+    }
+    val_str.push_str(whole);
+    if let Some(frac) = fraction {
+        val_str.push('.');
+        val_str.push_str(frac);
+    }
+    if let Some((exp_char, exp_sign, exp_digits)) = exponent {
+        val_str.push(exp_char);
+        if let Some(exp_sign) = exp_sign {
+            val_str.push(exp_sign);
+        }
+        val_str.push_str(exp_digits);
+    }
 
-    if let Some(dec) = decimal {
-        let val_str = format!("{}{}.{}", neg_str, whole, dec);
+    if is_float {
         let val = val_str.parse::<f64>().map_err(|_| {
             nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Float))
         })?;
         Ok((input, DataValue::Float(OrderedFloat(val))))
+    } else if is_negative {
+        let val = val_str.parse::<i64>().map_err(|_| {
+            nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Digit))
+        })?;
+        Ok((input, DataValue::Int(val)))
+    } else if let Ok(val) = val_str.parse::<u64>() {
+        Ok((input, DataValue::UInt(val)))
     } else {
-        let val_str = format!("{}{}", neg_str, whole);
-        if is_negative {
-            let val = val_str.parse::<i64>().map_err(|_| {
-                nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Digit))
-            })?;
-            Ok((input, DataValue::Int(val)))
-        } else if let Ok(val) = val_str.parse::<u64>() {
-            Ok((input, DataValue::UInt(val)))
-        } else {
-            let val = val_str.parse::<i64>().map_err(|_| {
-                nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Digit))
-            })?;
-            Ok((input, DataValue::Int(val)))
-        }
+        let val = val_str.parse::<i64>().map_err(|_| {
+            nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Digit))
+        })?;
+        Ok((input, DataValue::Int(val)))
     }
 }
 
@@ -894,11 +915,20 @@ fn find_outer_comma(input: &str) -> Option<usize> {
     let mut bracket_depth = 0;
     let mut paren_depth = 0;
     let mut brace_depth = 0;
-    let mut in_quotes = false;
+    let mut quote_char: Option<char> = None;
+    let mut escaped = false;
     for (i, c) in input.char_indices() {
-        if c == '"' {
-            in_quotes = !in_quotes;
-        } else if !in_quotes {
+        if let Some(q) = quote_char {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote_char = None;
+            }
+        } else if c == '"' || c == '\'' {
+            quote_char = Some(c);
+        } else {
             match c {
                 '[' => bracket_depth += 1,
                 ']' => bracket_depth -= 1,
@@ -931,28 +961,92 @@ fn parse_js_value(input: &str) -> IResult<&str, serde_json::Value> {
         value(serde_json::Value::Bool(true), tag("true")),
         value(serde_json::Value::Bool(false), tag("false")),
         value(serde_json::Value::Null, tag("null")),
-        map(
-            take_while1(|c| c != ',' && c != '}' && c != ']'),
-            |s: &str| {
-                let s_trimmed = s.trim();
-                if s_trimmed == "true" {
-                    serde_json::Value::Bool(true)
-                } else if s_trimmed == "false" {
-                    serde_json::Value::Bool(false)
-                } else if s_trimmed == "null" {
-                    serde_json::Value::Null
-                } else if let Ok(i) = s_trimmed.parse::<i64>() {
-                    serde_json::Value::Number(i.into())
-                } else if let Ok(f) = s_trimmed.parse::<f64>() {
-                    serde_json::Number::from_f64(f)
-                        .map(serde_json::Value::Number)
-                        .unwrap_or(serde_json::Value::Null)
-                } else {
-                    serde_json::Value::String(s_trimmed.to_string())
-                }
-            },
-        ),
+        // Unquoted identifiers are accepted as string values for backwards
+        // compatibility with existing queries such as `{name: test}`.
+        map(parse_identifier, serde_json::Value::String),
     ))(input)
+}
+
+fn invalid_token_message(e: &nom::error::Error<&str>) -> String {
+    let bad = e.input.trim();
+    if bad.is_empty() {
+        "invalid JSON value".to_string()
+    } else {
+        format!("invalid JSON value near '{}'", bad)
+    }
+}
+
+fn parse_js_error(e: nom::Err<nom::error::Error<&str>>) -> String {
+    match e {
+        nom::Err::Error(err) | nom::Err::Failure(err) => invalid_token_message(&err),
+        nom::Err::Incomplete(_) => "incomplete JSON value".to_string(),
+    }
+}
+
+/// Parse a complete JS/JSON value and report the offending token on failure.
+fn parse_js_full(input: &str) -> Result<serde_json::Value, String> {
+    match parse_js_any_val(input) {
+        Ok((remaining, value)) => {
+            let remaining = remaining.trim();
+            if remaining.is_empty() {
+                Ok(value)
+            } else {
+                Err(format!("unexpected trailing input '{}'", remaining))
+            }
+        }
+        Err(e) => Err(parse_js_error(e)),
+    }
+}
+
+fn parse_js_array_full(input: &str) -> Result<serde_json::Value, String> {
+    match parse_js_array(input) {
+        Ok((remaining, value)) => {
+            let remaining = remaining.trim();
+            if remaining.is_empty() {
+                Ok(value)
+            } else {
+                Err(format!("unexpected trailing input '{}'", remaining))
+            }
+        }
+        Err(e) => Err(parse_js_error(e)),
+    }
+}
+
+fn parse_batch_entries(input: &str) -> Result<Vec<(String, serde_json::Value)>, String> {
+    let value = parse_js_array_full(input)?;
+    let serde_json::Value::Array(arr) = value else {
+        return Err("batch must be an array".to_string());
+    };
+    let mut batch = Vec::with_capacity(arr.len());
+    for item in arr {
+        let serde_json::Value::Array(pair) = item else {
+            return Err("batch entries must be [key, value]".to_string());
+        };
+        if pair.len() != 2 {
+            return Err("batch entries must be [key, value]".to_string());
+        }
+        let key = match &pair[0] {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        batch.push((key, pair[1].clone()));
+    }
+    Ok(batch)
+}
+
+fn parse_key_expr(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("empty key".to_string());
+    }
+    if trimmed.starts_with('"') || trimmed.starts_with('\'') {
+        return match parse_string_literal(trimmed) {
+            Ok((remaining, key)) if remaining.trim().is_empty() => Ok(key),
+            _ => Err(format!("invalid key '{}'", trimmed)),
+        };
+    }
+    // Preserve the historical behaviour of accepting bare keys verbatim.
+    Ok(trimmed.to_string())
 }
 
 fn parse_js_array(input: &str) -> IResult<&str, serde_json::Value> {
@@ -1117,14 +1211,23 @@ pub fn parse_query(input: &str) -> Result<Query, String> {
     let mut bracket_depth = 0;
     let mut paren_depth = 0;
     let mut brace_depth = 0;
-    let mut in_quotes = false;
+    let mut quote_char: Option<char> = None;
+    let mut escaped = false;
     // `dot_index` is a byte offset into `trimmed` (it is used to slice it), so
     // walk byte positions, not char positions: non-ASCII text before the dot
     // would otherwise split mid-character and panic.
     for (i, c) in trimmed.char_indices() {
-        if c == '"' {
-            in_quotes = !in_quotes;
-        } else if !in_quotes {
+        if let Some(q) = quote_char {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote_char = None;
+            }
+        } else if c == '"' || c == '\'' {
+            quote_char = Some(c);
+        } else {
             match c {
                 '[' => bracket_depth += 1,
                 ']' => bracket_depth -= 1,
@@ -1172,7 +1275,7 @@ pub fn parse_query(input: &str) -> Result<Query, String> {
                     && pipeline.len() == 1
                     && let PipelineStage::From { stream_name } = &pipeline[0]
                 {
-                    let key = inner.trim_matches('"').to_string();
+                    let key = parse_key_expr(inner).map_err(|e| format!("Delete action: {}", e))?;
                     return Ok(Query::DeleteKey {
                         stream_name: stream_name.clone(),
                         key,
@@ -1187,15 +1290,18 @@ pub fn parse_query(input: &str) -> Result<Query, String> {
                 let arg_str = action_part.strip_prefix(".remember").unwrap().trim();
                 if arg_str.starts_with('(') && arg_str.ends_with(')') {
                     let inner = arg_str[1..arg_str.len() - 1].trim();
-                    if let Ok((remaining, value)) = parse_js_any_val(inner)
-                        && remaining.trim().is_empty()
-                        && value.is_object()
-                    {
-                        return Ok(Query::Remember {
-                            stream_name: stream_name.clone(),
-                            value,
-                        });
+                    let value =
+                        parse_js_full(inner).map_err(|e| format!("Remember action: {}", e))?;
+                    if !value.is_object() {
+                        return Err(format!(
+                            "Remember action: expected an object, got '{}'",
+                            inner
+                        ));
                     }
+                    return Ok(Query::Remember {
+                        stream_name: stream_name.clone(),
+                        value,
+                    });
                 }
             }
             return Err("Remember action must be applied directly to from(stream)".to_string());
@@ -1207,7 +1313,8 @@ pub fn parse_query(input: &str) -> Result<Query, String> {
                 if arg_str.starts_with('(') && arg_str.ends_with(')') {
                     let inner = arg_str[1..arg_str.len() - 1].trim();
                     if !inner.is_empty() {
-                        let key = inner.trim_matches('"').to_string();
+                        let key =
+                            parse_key_expr(inner).map_err(|e| format!("Forget action: {}", e))?;
                         return Ok(Query::Forget {
                             stream_name: stream_name.clone(),
                             key,
@@ -1233,36 +1340,23 @@ pub fn parse_query(input: &str) -> Result<Query, String> {
                 if arg_str.starts_with('(') && arg_str.ends_with(')') {
                     let inner = arg_str[1..arg_str.len() - 1].trim();
                     if inner.starts_with('[') {
-                        if let Ok((_, batch_val)) = parse_js_array(inner)
-                            && let serde_json::Value::Array(arr) = batch_val
-                        {
-                            let mut batch = Vec::new();
-                            for item in arr {
-                                if let serde_json::Value::Array(pair) = item
-                                    && pair.len() == 2
-                                {
-                                    let key = match &pair[0] {
-                                        serde_json::Value::String(s) => s.clone(),
-                                        other => other.to_string(),
-                                    };
-                                    batch.push((key, pair[1].clone()));
-                                }
-                            }
-                            return Ok(Query::InsertBatch {
-                                stream_name: stream_name.clone(),
-                                batch,
-                            });
-                        }
+                        let batch = parse_batch_entries(inner)
+                            .map_err(|e| format!("Insert action: {}", e))?;
+                        return Ok(Query::InsertBatch {
+                            stream_name: stream_name.clone(),
+                            batch,
+                        });
                     } else if let Some(comma_idx) = find_outer_comma(inner) {
-                        let key_part = inner[..comma_idx].trim().trim_matches('"').to_string();
+                        let key = parse_key_expr(&inner[..comma_idx])
+                            .map_err(|e| format!("Insert action: {}", e))?;
                         let val_part = inner[comma_idx + 1..].trim();
-                        if let Ok((_, value)) = parse_js_any_val(val_part) {
-                            return Ok(Query::Insert {
-                                stream_name: stream_name.clone(),
-                                key: key_part,
-                                value,
-                            });
-                        }
+                        let value =
+                            parse_js_full(val_part).map_err(|e| format!("Insert action: {}", e))?;
+                        return Ok(Query::Insert {
+                            stream_name: stream_name.clone(),
+                            key,
+                            value,
+                        });
                     }
                 }
             }
@@ -1275,36 +1369,23 @@ pub fn parse_query(input: &str) -> Result<Query, String> {
                 if arg_str.starts_with('(') && arg_str.ends_with(')') {
                     let inner = arg_str[1..arg_str.len() - 1].trim();
                     if inner.starts_with('[') {
-                        if let Ok((_, batch_val)) = parse_js_array(inner)
-                            && let serde_json::Value::Array(arr) = batch_val
-                        {
-                            let mut batch = Vec::new();
-                            for item in arr {
-                                if let serde_json::Value::Array(pair) = item
-                                    && pair.len() == 2
-                                {
-                                    let key = match &pair[0] {
-                                        serde_json::Value::String(s) => s.clone(),
-                                        other => other.to_string(),
-                                    };
-                                    batch.push((key, pair[1].clone()));
-                                }
-                            }
-                            return Ok(Query::UpsertBatch {
-                                stream_name: stream_name.clone(),
-                                batch,
-                            });
-                        }
+                        let batch = parse_batch_entries(inner)
+                            .map_err(|e| format!("Upsert action: {}", e))?;
+                        return Ok(Query::UpsertBatch {
+                            stream_name: stream_name.clone(),
+                            batch,
+                        });
                     } else if let Some(comma_idx) = find_outer_comma(inner) {
-                        let key_part = inner[..comma_idx].trim().trim_matches('"').to_string();
+                        let key = parse_key_expr(&inner[..comma_idx])
+                            .map_err(|e| format!("Upsert action: {}", e))?;
                         let val_part = inner[comma_idx + 1..].trim();
-                        if let Ok((_, value)) = parse_js_any_val(val_part) {
-                            return Ok(Query::Upsert {
-                                stream_name: stream_name.clone(),
-                                key: key_part,
-                                value,
-                            });
-                        }
+                        let value =
+                            parse_js_full(val_part).map_err(|e| format!("Upsert action: {}", e))?;
+                        return Ok(Query::Upsert {
+                            stream_name: stream_name.clone(),
+                            key,
+                            value,
+                        });
                     }
                 }
             }
@@ -1317,23 +1398,24 @@ pub fn parse_query(input: &str) -> Result<Query, String> {
                     && let PipelineStage::From { stream_name } = &pipeline[0]
                     && let Some(comma_idx) = find_outer_comma(inner)
                 {
-                    let key_part = inner[..comma_idx].trim().trim_matches('"').to_string();
+                    let key = parse_key_expr(&inner[..comma_idx])
+                        .map_err(|e| format!("Update action: {}", e))?;
                     let val_part = inner[comma_idx + 1..].trim();
-                    if let Ok((_, value)) = parse_js_any_val(val_part) {
-                        return Ok(Query::Update {
-                            stream_name: stream_name.clone(),
-                            key: key_part,
-                            value,
-                        });
-                    }
-                }
-                if let Ok((_, value)) = parse_js_any_val(inner) {
-                    return Ok(Query::PipelineUpdate {
-                        pipeline,
-                        update_value: value,
+                    let value =
+                        parse_js_full(val_part).map_err(|e| format!("Update action: {}", e))?;
+                    return Ok(Query::Update {
+                        stream_name: stream_name.clone(),
+                        key,
+                        value,
                     });
                 }
+                let value = parse_js_full(inner).map_err(|e| format!("Update action: {}", e))?;
+                return Ok(Query::PipelineUpdate {
+                    pipeline,
+                    update_value: value,
+                });
             }
+            return Err(format!("Update action: invalid syntax '{}'", action_part));
         }
     }
 
