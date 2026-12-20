@@ -40,9 +40,10 @@ async fn cursor_paging_through_network_client() {
         Vec::<String>::new()
     );
 
-    client.insert("empty", "only", json!({"x": 1})).await.unwrap();
+    client
+        .insert("empty", "only", json!({"x": 1}))
+        .await
+        .unwrap();
     client.delete("empty", "only").await.unwrap();
-    assert!(
-        keys(client.page_cursor("empty", "", 2).await.unwrap()).is_empty()
-    );
+    assert!(keys(client.page_cursor("empty", "", 2).await.unwrap()).is_empty());
 }
