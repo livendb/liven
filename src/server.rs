@@ -2575,13 +2575,13 @@ async fn health_handler(
                     .into_response();
             }
 
-            // 2. Stream write locks must not be stuck (non-blocking try).
-            if state.engine.write_locks_held() {
+            // 2. Queued commits must be making progress (flusher not stuck).
+            if let Err(reason) = state.engine.commit_queue_health(Duration::from_secs(5)) {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     Json(serde_json::json!({
                         "status": "unhealthy",
-                        "reason": "write lock is held — possible stuck writer"
+                        "reason": reason
                     })),
                 )
                     .into_response();

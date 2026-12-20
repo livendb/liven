@@ -441,11 +441,6 @@ impl WriteLockTable {
             .map(|stripe| stripe.lock().unwrap())
             .collect()
     }
-
-    #[cfg(feature = "server")]
-    fn any_held(&self) -> bool {
-        self.stripes.iter().any(|stripe| stripe.try_lock().is_err())
-    }
 }
 
 pub struct StorageEngine {
@@ -492,6 +487,11 @@ pub struct StorageEngine {
     flush_fsyncs: Arc<AtomicU64>,
     flush_batches: Arc<AtomicU64>,
     flush_entries: Arc<AtomicU64>,
+    /// Enqueued look entries not yet processed by the flusher.
+    pending_flush_entries: Arc<AtomicU64>,
+    /// Unix milliseconds of the last commit-queue progress (enqueue when the
+    /// queue was empty, or batch completion).
+    last_flush_progress_ms: Arc<AtomicU64>,
     pub(crate) streams_set: Arc<Mutex<HashSet<IndexKey>>>,
     /// Keys with an in-flight `insert` that has been enqueued but not yet
     /// acknowledged. Used to preserve insert uniqueness after the executor
@@ -1312,7 +1312,13 @@ impl StorageEngine {
         let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         let (tx, rx) = std::sync::mpsc::sync_channel(2048);
-        let ring_buffer = ring_buffer::LogRingBuffer::new(tx);
+        let pending_flush_entries = Arc::new(AtomicU64::new(0));
+        let last_flush_progress_ms = Arc::new(AtomicU64::new(ring_buffer::now_ms_u64()));
+        let ring_buffer = ring_buffer::LogRingBuffer::new(
+            tx,
+            pending_flush_entries.clone(),
+            last_flush_progress_ms.clone(),
+        );
 
         let index_ram_bytes = Arc::new(AtomicU64::new(0));
         let index_high_water_reached = Arc::new(AtomicBool::new(false));
@@ -1365,6 +1371,8 @@ impl StorageEngine {
             flush_fsyncs: flush_fsyncs.clone(),
             flush_batches: flush_batches.clone(),
             flush_entries: flush_entries.clone(),
+            pending_flush_entries: pending_flush_entries.clone(),
+            last_flush_progress_ms: last_flush_progress_ms.clone(),
             streams_set: streams_set.clone(),
             pending_inserts: pending_inserts.clone(),
             maintenance_lock: maintenance_lock.clone(),
@@ -1472,6 +1480,8 @@ impl StorageEngine {
         let flusher_fsyncs = flush_fsyncs.clone();
         let flusher_batches = flush_batches.clone();
         let flusher_entries = flush_entries.clone();
+        let flusher_pending_entries = engine.pending_flush_entries.clone();
+        let flusher_last_progress = engine.last_flush_progress_ms.clone();
         let flusher_timestamp_indexes = engine.timestamp_indexes.clone();
         let flusher_history_segments = engine.history_segments.clone();
         let flusher_derived_watermark = engine.derived_watermark.clone();
@@ -1511,6 +1521,8 @@ impl StorageEngine {
                 flusher_fsyncs,
                 flusher_batches,
                 flusher_entries,
+                flusher_pending_entries,
+                flusher_last_progress,
                 flusher_timestamp_indexes,
                 flusher_history_segments,
                 flusher_derived_watermark,
@@ -1777,7 +1789,11 @@ impl StorageEngine {
             file_handles,
             ring_buffer: {
                 let (tx, _rx) = std::sync::mpsc::sync_channel(2048);
-                ring_buffer::LogRingBuffer::new(tx)
+                ring_buffer::LogRingBuffer::new(
+                    tx,
+                    Arc::new(AtomicU64::new(0)),
+                    Arc::new(AtomicU64::new(ring_buffer::now_ms_u64())),
+                )
             },
             sync_mode: String::new(),
             is_running: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -1796,6 +1812,8 @@ impl StorageEngine {
             flush_fsyncs: Arc::new(AtomicU64::new(0)),
             flush_batches: Arc::new(AtomicU64::new(0)),
             flush_entries: Arc::new(AtomicU64::new(0)),
+            pending_flush_entries: Arc::new(AtomicU64::new(0)),
+            last_flush_progress_ms: Arc::new(AtomicU64::new(ring_buffer::now_ms_u64())),
             streams_set: streams_set.clone(),
             pending_inserts: Arc::new(Mutex::new(HashSet::new())),
             maintenance_lock: Arc::new(Mutex::new(())),
@@ -4348,12 +4366,6 @@ impl StorageEngine {
     /// whole-namespace (tenant purge) operations.
     pub(crate) fn lock_all_stream_writes(&self) -> Vec<std::sync::MutexGuard<'_, ()>> {
         self.write_locks.lock_all()
-    }
-
-    /// Returns true if any stream write lock is currently held.
-    #[cfg(feature = "server")]
-    pub(crate) fn write_locks_held(&self) -> bool {
-        self.write_locks.any_held()
     }
 
     /// Unique insert into a namespace: fails if the key is already live or an
@@ -7068,6 +7080,25 @@ impl StorageEngine {
                 .is_some_and(|h| !h.is_finished())
     }
 
+    /// Returns an error when entries are queued but the flusher has made no
+    /// progress for longer than `timeout`. Idle engines are healthy.
+    pub fn commit_queue_health(&self, timeout: std::time::Duration) -> Result<(), String> {
+        let pending = self.pending_flush_entries.load(Ordering::Relaxed);
+        if pending == 0 {
+            return Ok(());
+        }
+        let now = ring_buffer::now_ms_u64();
+        let last = self.last_flush_progress_ms.load(Ordering::Relaxed);
+        let elapsed = now.saturating_sub(last);
+        if elapsed > timeout.as_millis() as u64 {
+            Err(format!(
+                "commit queue has not made progress for {elapsed} ms ({pending} pending)"
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Returns the recovery report, if one was produced during startup.
     pub fn recovery_report(&self) -> Option<&RecoveryReport> {
         self.recovery_report.as_ref()
@@ -7170,6 +7201,8 @@ fn run_flusher_loop(
     flush_fsyncs: Arc<AtomicU64>,
     flush_batches: Arc<AtomicU64>,
     flush_entries: Arc<AtomicU64>,
+    pending_flush_entries: Arc<AtomicU64>,
+    last_flush_progress_ms: Arc<AtomicU64>,
     timestamp_indexes: Arc<Mutex<HashMap<IndexKey, Arc<timestamp_index::TimestampIndex>>>>,
     history_segments: Arc<RwLock<HashMap<u64, SegmentHistoryMeta>>>,
     derived_watermark: Arc<AtomicU64>,
@@ -7219,9 +7252,17 @@ fn run_flusher_loop(
         }
 
         // Process the batch!
+        let batch_len = batch.len() as u64;
         if !matches!(batch.first(), Some(ring_buffer::LogEntry::Shutdown)) {
             flush_batches.fetch_add(1, Ordering::Relaxed);
-            flush_entries.fetch_add(batch.len() as u64, Ordering::Relaxed);
+            flush_entries.fetch_add(batch_len, Ordering::Relaxed);
+        }
+        #[cfg(feature = "test-hooks")]
+        if let Ok(ms) = std::env::var("LIVEN_TEST_FLUSH_STALL_MS")
+            && let Ok(ms) = ms.parse::<u64>()
+            && ms > 0
+        {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
         }
         if let Err(e) = execute_batch_append(
             &mut batch,
@@ -7288,6 +7329,12 @@ fn run_flusher_loop(
             if failed.load(Ordering::Relaxed) {
                 is_running.store(false, Ordering::Relaxed);
             }
+        }
+        if batch_len > 0 {
+            let _ = pending_flush_entries.try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+                Some(value.saturating_sub(batch_len))
+            });
+            last_flush_progress_ms.store(ring_buffer::now_ms_u64(), Ordering::SeqCst);
         }
         batch.clear();
     }
