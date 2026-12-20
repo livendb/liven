@@ -1,0 +1,851 @@
+//! Per-stream access control: rule matching, capability enforcement across
+//! streams, memory commands, admin bypass and transport-level error parity.
+
+use liven::error::LivenError;
+use liven::executor::{authorize_query, authorize_query_str};
+use liven::security::{
+    AccessPolicy, CAP_DELETE, CAP_INSERT, CAP_NONE, CAP_READ, CAP_ROOT, StreamRule,
+    normalize_stream_rules,
+};
+use liven::types::{PipelineStage, Query};
+
+fn rule(stream: &str, capabilities: &[&str]) -> StreamRule {
+    StreamRule {
+        stream: stream.to_string(),
+        capabilities: capabilities.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+fn normalized(rules: &[StreamRule]) -> Vec<StreamRule> {
+    normalize_stream_rules(rules).expect("valid rules")
+}
+
+fn policy_with(rules: &[StreamRule]) -> AccessPolicy {
+    AccessPolicy::new(CAP_READ | CAP_INSERT | CAP_DELETE, normalized(rules))
+}
+
+fn read_query(stream: &str) -> Query {
+    Query::Pipeline(vec![PipelineStage::From {
+        stream_name: stream.to_string(),
+    }])
+}
+
+fn insert_query(stream: &str) -> Query {
+    Query::Insert {
+        stream_name: stream.to_string(),
+        key: "k".to_string(),
+        value: serde_json::json!({"v": 1}),
+    }
+}
+
+fn delete_query(stream: &str) -> Query {
+    Query::DeleteKey {
+        stream_name: stream.to_string(),
+        key: "k".to_string(),
+    }
+}
+
+fn denial(err: &LivenError) -> &'static str {
+    match err {
+        LivenError::PermissionDenied { .. } => "permission_denied",
+        LivenError::InsufficientCapabilities => "insufficient_capabilities",
+        _ => "other",
+    }
+}
+
+#[test]
+fn exact_and_prefix_rules_union_capabilities_and_deny_others() {
+    let policy = policy_with(&[
+        rule("memories", &["read"]),
+        rule("memories-*", &["read", "insert"]),
+        rule("memories-1", &["delete"]),
+    ]);
+
+    // Exact rule: read only.
+    assert!(authorize_query(&read_query("memories"), &policy).is_ok());
+    assert!(authorize_query(&insert_query("memories"), &policy).is_err());
+    assert!(authorize_query(&delete_query("memories"), &policy).is_err());
+
+    // Prefix rule: read + insert, no delete.
+    assert!(authorize_query(&read_query("memories-2"), &policy).is_ok());
+    assert!(authorize_query(&insert_query("memories-2"), &policy).is_ok());
+    assert!(authorize_query(&delete_query("memories-2"), &policy).is_err());
+
+    // Union of prefix + exact for memories-1: read, insert and delete.
+    assert!(authorize_query(&read_query("memories-1"), &policy).is_ok());
+    assert!(authorize_query(&insert_query("memories-1"), &policy).is_ok());
+    assert!(authorize_query(&delete_query("memories-1"), &policy).is_ok());
+
+    // Unmatched stream is denied for every capability.
+    for q in [
+        read_query("secret"),
+        insert_query("secret"),
+        delete_query("secret"),
+    ] {
+        let err = authorize_query(&q, &policy).expect_err("must be denied");
+        assert_eq!(denial(&err), "permission_denied");
+        assert_eq!(err.to_string(), "permission denied for stream `secret`");
+    }
+}
+
+#[test]
+fn key_without_rules_behaves_as_before() {
+    // read-only: read allowed on any stream, insert/delete denied globally.
+    let read_only = AccessPolicy::from_caps(CAP_READ);
+    assert!(authorize_query(&read_query("anything"), &read_only).is_ok());
+    let err = authorize_query(&insert_query("anything"), &read_only).unwrap_err();
+    assert_eq!(denial(&err), "insufficient_capabilities");
+
+    // write: read+insert allowed anywhere, delete denied.
+    let write = AccessPolicy::from_caps(CAP_READ | CAP_INSERT);
+    assert!(authorize_query(&insert_query("anything"), &write).is_ok());
+    assert!(authorize_query(&delete_query("anything"), &write).is_err());
+
+    // write-delete: delete allowed anywhere.
+    let write_delete = AccessPolicy::from_caps(CAP_READ | CAP_INSERT | CAP_DELETE);
+    assert!(authorize_query(&delete_query("anything"), &write_delete).is_ok());
+
+    // CAP_NONE can do nothing.
+    let none = AccessPolicy::from_caps(CAP_NONE);
+    assert!(authorize_query(&read_query("anything"), &none).is_err());
+}
+
+#[test]
+fn multi_stream_queries_require_access_to_every_stream() {
+    let read_policy = policy_with(&[rule("orders-*", &["read"])]);
+    let allowed = Query::Pipeline(vec![
+        PipelineStage::From {
+            stream_name: "orders-1".into(),
+        },
+        PipelineStage::Enrich {
+            source_stream: "orders-2".into(),
+            join_key: "id".into(),
+        },
+    ]);
+    assert!(authorize_query(&allowed, &read_policy).is_ok());
+
+    let enrich = Query::Pipeline(vec![
+        PipelineStage::From {
+            stream_name: "orders-1".into(),
+        },
+        PipelineStage::Enrich {
+            source_stream: "customers".into(),
+            join_key: "id".into(),
+        },
+    ]);
+    let err = authorize_query(&enrich, &read_policy).unwrap_err();
+    assert_eq!(err.to_string(), "permission denied for stream `customers`");
+
+    let correlate = Query::Pipeline(vec![
+        PipelineStage::From {
+            stream_name: "orders-1".into(),
+        },
+        PipelineStage::Correlate {
+            source_stream: "customers".into(),
+            join_key: "id".into(),
+            within_ms: 1000,
+        },
+    ]);
+    let err = authorize_query(&correlate, &read_policy).unwrap_err();
+    assert_eq!(err.to_string(), "permission denied for stream `customers`");
+
+    let chain = Query::Pipeline(vec![
+        PipelineStage::From {
+            stream_name: "orders-1".into(),
+        },
+        PipelineStage::Chain {
+            target_stream: "customers".into(),
+            join_key: "id".into(),
+        },
+    ]);
+    let err = authorize_query(&chain, &read_policy).unwrap_err();
+    assert_eq!(err.to_string(), "permission denied for stream `customers`");
+
+    // Sequence keeps the base stream's read requirement.
+    let sequence_ok = Query::Pipeline(vec![
+        PipelineStage::From {
+            stream_name: "orders-1".into(),
+        },
+        PipelineStage::Sequence {
+            steps: Vec::new(),
+            within_ms: 100,
+        },
+    ]);
+    assert!(authorize_query(&sequence_ok, &read_policy).is_ok());
+    let sequence_denied = Query::Pipeline(vec![
+        PipelineStage::From {
+            stream_name: "customers".into(),
+        },
+        PipelineStage::Sequence {
+            steps: Vec::new(),
+            within_ms: 100,
+        },
+    ]);
+    let err = authorize_query(&sequence_denied, &read_policy).unwrap_err();
+    assert_eq!(err.to_string(), "permission denied for stream `customers`");
+
+    // Pipeline update/delete also require the write/delete capability on every
+    // stream the pipeline touches.
+    let update_policy = policy_with(&[rule("orders-*", &["insert"])]);
+    let update = Query::PipelineUpdate {
+        pipeline: vec![
+            PipelineStage::From {
+                stream_name: "orders-1".into(),
+            },
+            PipelineStage::Enrich {
+                source_stream: "customers".into(),
+                join_key: "id".into(),
+            },
+        ],
+        update_value: serde_json::json!({"x": 1}),
+    };
+    let err = authorize_query(&update, &update_policy).unwrap_err();
+    assert_eq!(err.to_string(), "permission denied for stream `customers`");
+
+    let delete_policy = policy_with(&[rule("orders-*", &["delete"])]);
+    let delete = Query::PipelineDelete {
+        pipeline: vec![
+            PipelineStage::From {
+                stream_name: "orders-1".into(),
+            },
+            PipelineStage::Chain {
+                target_stream: "customers".into(),
+                join_key: "id".into(),
+            },
+        ],
+    };
+    let err = authorize_query(&delete, &delete_policy).unwrap_err();
+    assert_eq!(err.to_string(), "permission denied for stream `customers`");
+}
+
+#[test]
+fn memory_commands_and_history_respect_rules() {
+    let policy = policy_with(&[rule("memories-*", &["read", "insert", "delete"])]);
+
+    // Remember requires insert on the target memory stream.
+    let remember_ok = Query::Remember {
+        stream_name: "memories-1".into(),
+        value: serde_json::json!({"text": "t", "embedding": [0.1, 0.2]}),
+    };
+    assert!(authorize_query(&remember_ok, &policy).is_ok());
+    let remember_denied = Query::Remember {
+        stream_name: "other".into(),
+        value: serde_json::json!({"text": "t", "embedding": [0.1, 0.2]}),
+    };
+    let err = authorize_query(&remember_denied, &policy).unwrap_err();
+    assert_eq!(err.to_string(), "permission denied for stream `other`");
+
+    // Forget requires delete on the memory stream.
+    let forget_ok = Query::Forget {
+        stream_name: "memories-1".into(),
+        key: "m1".into(),
+    };
+    assert!(authorize_query(&forget_ok, &policy).is_ok());
+    let forget_denied = Query::Forget {
+        stream_name: "other".into(),
+        key: "m1".into(),
+    };
+    let err = authorize_query(&forget_denied, &policy).unwrap_err();
+    assert_eq!(err.to_string(), "permission denied for stream `other`");
+
+    // Recall and history require read on the stream.
+    let recall_ok = Query::Pipeline(vec![
+        PipelineStage::From {
+            stream_name: "memories-1".into(),
+        },
+        PipelineStage::Recall {
+            query: vec![0.1, 0.2],
+            k: 3,
+        },
+    ]);
+    assert!(authorize_query(&recall_ok, &policy).is_ok());
+    let recall_denied = Query::Pipeline(vec![
+        PipelineStage::From {
+            stream_name: "other".into(),
+        },
+        PipelineStage::Recall {
+            query: vec![0.1, 0.2],
+            k: 3,
+        },
+    ]);
+    let err = authorize_query(&recall_denied, &policy).unwrap_err();
+    assert_eq!(err.to_string(), "permission denied for stream `other`");
+
+    let history_ok = Query::Pipeline(vec![
+        PipelineStage::From {
+            stream_name: "memories-1".into(),
+        },
+        PipelineStage::History,
+    ]);
+    assert!(authorize_query(&history_ok, &policy).is_ok());
+    let history_denied = Query::Pipeline(vec![
+        PipelineStage::From {
+            stream_name: "other".into(),
+        },
+        PipelineStage::History,
+    ]);
+    let err = authorize_query(&history_denied, &policy).unwrap_err();
+    assert_eq!(err.to_string(), "permission denied for stream `other`");
+}
+
+#[test]
+fn admin_key_is_unaffected_by_rules() {
+    let admin = AccessPolicy::from_role("admin", &[rule("memories-*", &["read"])]);
+    assert!(admin.is_admin());
+    for q in [
+        read_query("secret"),
+        insert_query("secret"),
+        delete_query("secret"),
+        Query::Drop {
+            stream_name: "secret".into(),
+        },
+    ] {
+        assert!(authorize_query(&q, &admin).is_ok());
+    }
+    assert_eq!(admin.effective_for_stream("secret"), CAP_ROOT);
+}
+
+#[test]
+fn stream_rule_validation_accepts_only_exact_or_trailing_wildcard() {
+    assert!(normalize_stream_rules(&[rule("memories", &["read"])]).is_ok());
+    assert!(normalize_stream_rules(&[rule("memories-*", &["read", "insert"])]).is_ok());
+    assert!(normalize_stream_rules(&[rule("*", &["read"])]).is_ok());
+    assert!(normalize_stream_rules(&[rule("mem*", &["read"])]).is_ok());
+    assert!(normalize_stream_rules(&[rule("  memories-* ", &[" READ ", "Delete"])]).is_ok());
+
+    for bad in ["", "m*em", "a*b", "**", "*a"] {
+        assert!(
+            normalize_stream_rules(&[rule(bad, &["read"])]).is_err(),
+            "pattern {bad:?} must be rejected"
+        );
+    }
+    assert!(normalize_stream_rules(&[rule("s", &["admin"])]).is_err());
+    assert!(normalize_stream_rules(&[rule("s", &["write"])]).is_err());
+}
+
+#[test]
+fn tail_queries_respect_rules() {
+    let prefix_policy = policy_with(&[rule("memories-*", &["read"])]);
+    assert!(authorize_query_str(r#"tail("memories-1")"#, &prefix_policy).is_ok());
+    let err = authorize_query_str(r#"tail("secret")"#, &prefix_policy).unwrap_err();
+    assert_eq!(err.to_string(), "permission denied for stream `secret`");
+    let err = authorize_query_str(r#"tail("*")"#, &prefix_policy).unwrap_err();
+    assert_eq!(err.to_string(), "permission denied for stream `*`");
+
+    let all_policy = policy_with(&[rule("*", &["read"])]);
+    assert!(authorize_query_str(r#"tail("*")"#, &all_policy).is_ok());
+    assert!(authorize_query_str(r#"tail("anything")"#, &all_policy).is_ok());
+}
+
+#[cfg(feature = "server")]
+mod server_tests {
+    use super::*;
+    use futures_util::StreamExt;
+    use liven::client::LivenClient;
+    use liven::config::{
+        AppConfig, AuthKeyConfig, LimitsConfig, SecurityConfig, ServerConfig, StorageConfig,
+    };
+    use liven::server::{AuthKeyRecord, run_server};
+    use liven::storage::StorageEngine;
+    use liven::types::DataValue;
+    use std::fs;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    const ADMIN_KEY: &str = "admin-key-for-access-control-tests-0123456789abcdef";
+    const AGENT_KEY: &str = "agent-key-for-access-control-tests-fedcba9876543210";
+
+    fn free_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    fn config_for(dir: &std::path::Path, db_port: u16, ui_port: u16) -> AppConfig {
+        AppConfig {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            server: ServerConfig {
+                environment: "test".to_string(),
+                host: "127.0.0.1".to_string(),
+                db_port,
+                webui_port: ui_port,
+                max_connections: 1000,
+                broadcast_capacity: 256,
+                max_frame_mb: 64,
+                auth_timeout_secs: 10,
+                idle_timeout_secs: 0,
+                max_pending_connections: 256,
+                allow_insecure_transport: false,
+                cors_allowed_origins: Vec::new(),
+            },
+            storage: StorageConfig {
+                data_directory: dir.to_string_lossy().to_string(),
+                max_segment_size_mb: 10,
+                sync_mode: "always".to_string(),
+                format_version: 2,
+                snapshot_interval_secs: 600,
+            },
+            limits: LimitsConfig {
+                max_concurrent_streams: 64,
+                max_streams_per_namespace: 0,
+                max_key_bytes: 1024,
+                max_namespace_component_bytes: 256,
+                max_namespace_index_ram_mb: None,
+                max_open_file_descriptors: 64,
+                max_index_ram_mb: 64,
+                max_segment_size_mb: 10,
+                max_scan_results: 100_000,
+                index_high_water_percent: 90,
+                scan_threads: 0,
+            },
+            security: SecurityConfig {
+                mode: "auth_key".to_string(),
+                auth_key: Some(AuthKeyConfig {
+                    system_stream: "auth_keys".to_string(),
+                    allow_local_auto_generation: true,
+                }),
+                master_key: Some(
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+                ),
+                encryption: Default::default(),
+                ztna: None,
+            },
+            retention: Default::default(),
+            integrity: Default::default(),
+            backup: Default::default(),
+        }
+    }
+
+    fn key_record(
+        key_id: &str,
+        role: &str,
+        raw_key: &str,
+        rules: Vec<StreamRule>,
+    ) -> AuthKeyRecord {
+        let hash = blake3::hash(raw_key.as_bytes());
+        AuthKeyRecord {
+            key_id: key_id.to_string(),
+            role: role.to_string(),
+            auth_key: liven::security::hex_encode(hash.as_bytes()),
+            status: "active".to_string(),
+            allowed_tags: Vec::new(),
+            stream_rules: rules,
+        }
+    }
+
+    async fn send_http(
+        port: u16,
+        method: &str,
+        path: &str,
+        headers: Vec<(String, String)>,
+        body: Option<&str>,
+    ) -> (u16, Vec<(String, String)>, String) {
+        let mut stream = TcpStream::connect(format!("127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        let content_len = body.map(|b| b.len()).unwrap_or(0);
+        let mut req =
+            format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if body.is_some() {
+            req.push_str(&format!("Content-Length: {content_len}\r\n"));
+        }
+        req.push_str("\r\n");
+        if let Some(b) = body {
+            req.push_str(b);
+        }
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let resp = String::from_utf8(response).unwrap();
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+        let status: u16 = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let mut parsed = Vec::new();
+        for line in head.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                parsed.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+            }
+        }
+        (status, parsed, body.to_string())
+    }
+
+    async fn login(ui_port: u16, raw_key: &str) -> String {
+        let body = serde_json::json!({ "token": raw_key }).to_string();
+        let (status, headers, _) = send_http(
+            ui_port,
+            "POST",
+            "/api/system/auth/login",
+            vec![("content-type".to_string(), "application/json".to_string())],
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, 200, "login failed");
+        headers
+            .into_iter()
+            .find_map(|(k, v)| {
+                if k == "set-cookie" {
+                    v.strip_prefix("liven_session=")
+                        .and_then(|s| s.split(';').next())
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            })
+            .expect("session cookie")
+    }
+
+    async fn ws_connect(ui_port: u16, session: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(format!("127.0.0.1:{ui_port}"))
+            .await
+            .unwrap();
+        let req = format!(
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{ui_port}\r\n\
+             Upgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Cookie: liven_session={session}\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        loop {
+            let mut byte = [0u8; 1];
+            stream.read_exact(&mut byte).await.unwrap();
+            buf.push(byte[0]);
+            if buf.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head = String::from_utf8(buf).unwrap();
+        assert!(
+            head.starts_with("HTTP/1.1 101"),
+            "websocket handshake failed: {head}"
+        );
+        stream
+    }
+
+    async fn ws_send_text(stream: &mut TcpStream, text: &str) {
+        let payload = text.as_bytes();
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut frame = vec![0x81u8];
+        if payload.len() < 126 {
+            frame.push(0x80 | payload.len() as u8);
+        } else {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        stream.write_all(&frame).await.unwrap();
+    }
+
+    async fn ws_read_text(stream: &mut TcpStream) -> Option<String> {
+        let mut head = [0u8; 2];
+        stream.read_exact(&mut head).await.ok()?;
+        let opcode = head[0] & 0x0f;
+        let masked = head[1] & 0x80 != 0;
+        let mut len = (head[1] & 0x7f) as usize;
+        if len == 126 {
+            let mut b = [0u8; 2];
+            stream.read_exact(&mut b).await.ok()?;
+            len = u16::from_be_bytes(b) as usize;
+        } else if len == 127 {
+            let mut b = [0u8; 8];
+            stream.read_exact(&mut b).await.ok()?;
+            len = u64::from_be_bytes(b) as usize;
+        }
+        let mut mask = [0u8; 4];
+        if masked {
+            stream.read_exact(&mut mask).await.ok()?;
+        }
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).await.ok()?;
+        if masked {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+        }
+        if opcode == 0x8 {
+            return None;
+        }
+        Some(String::from_utf8(payload).ok()?)
+    }
+
+    #[test]
+    fn legacy_key_record_without_stream_rules_loads() {
+        let json = r#"{"key_id":"old","role":"read-only","auth_key":"abc","status":"active"}"#;
+        let rec: AuthKeyRecord = serde_json::from_str(json).expect("legacy record");
+        assert!(rec.stream_rules.is_empty());
+        assert!(rec.allowed_tags.is_empty());
+    }
+
+    #[tokio::test]
+    async fn transports_agree_on_stream_denial_and_revocation_closes_listeners() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_port = free_port();
+        let ui_port = loop {
+            let p = free_port();
+            if p != db_port {
+                break p;
+            }
+        };
+        let config = config_for(dir.path(), db_port, ui_port);
+        let engine = Arc::new(StorageEngine::new(dir.path(), 1024 * 1024).unwrap());
+        let admin_rec = key_record("admin", "admin", ADMIN_KEY, Vec::new());
+        let agent_rules = normalized(&[rule("memories-*", &["read", "insert", "delete"])]);
+        let agent_rec = key_record("agent", "write-delete", AGENT_KEY, agent_rules);
+        for rec in [&admin_rec, &agent_rec] {
+            engine
+                .append(
+                    "auth_keys",
+                    &rec.key_id,
+                    DataValue::String(serde_json::to_string(rec).unwrap()),
+                    false,
+                )
+                .unwrap();
+        }
+        for stream in ["memories-1", "other-1", "secret"] {
+            engine
+                .append(stream, "seed", DataValue::String("seed".into()), false)
+                .unwrap();
+        }
+
+        let engine_clone = engine.clone();
+        let config_clone = config.clone();
+        tokio::spawn(async move {
+            let _ = run_server(engine_clone, config_clone, true).await;
+        });
+        // Wait for both listeners.
+        for port in [db_port, ui_port] {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        let agent_session = login(ui_port, AGENT_KEY).await;
+        let admin_session = login(ui_port, ADMIN_KEY).await;
+
+        // 1. REST denial carries the structured code and message.
+        let (status, headers, body) = send_http(
+            ui_port,
+            "POST",
+            "/api/query",
+            vec![
+                ("cookie".into(), format!("liven_session={agent_session}")),
+                ("content-type".into(), "application/json".into()),
+            ],
+            Some(r#"{"query":"from(\"secret\")"}"#),
+        )
+        .await;
+        assert_eq!(status, 403, "REST denial status: body={body}");
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "x-liven-error-code" && v == "permission_denied"),
+            "missing permission_denied header: {headers:?}"
+        );
+        assert_eq!(body, "permission denied for stream `secret`");
+
+        // Allowed REST read still works.
+        let (status, _, body) = send_http(
+            ui_port,
+            "POST",
+            "/api/query",
+            vec![
+                ("cookie".into(), format!("liven_session={agent_session}")),
+                ("content-type".into(), "application/json".into()),
+            ],
+            Some(r#"{"query":"from(\"memories-1\")"}"#),
+        )
+        .await;
+        assert_eq!(status, 200, "allowed REST query failed: {body}");
+
+        // 2. Native wire denial uses the same code and message.
+        let addr = format!("127.0.0.1:{db_port}?auth_key={AGENT_KEY}");
+        let mut native = LivenClient::connect_with_auth_mode(&addr, "agent", "auth_key")
+            .await
+            .expect("native connect");
+        let native_err = native
+            .query(r#"from("secret")"#)
+            .await
+            .expect_err("native denial");
+        let native_msg = native_err.to_string();
+        assert!(native_msg.contains("permission_denied"), "{native_msg}");
+        assert!(
+            native_msg.contains("permission denied for stream `secret`"),
+            "{native_msg}"
+        );
+
+        // 3. WebSocket denial uses the same code and message.
+        let mut ws = ws_connect(ui_port, &agent_session).await;
+        ws_send_text(&mut ws, r#"{"type":"query","query":"from(\"secret\")"}"#).await;
+        let error_json = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let text = ws_read_text(&mut ws).await?;
+                let val: serde_json::Value = serde_json::from_str(&text).ok()?;
+                if val["type"] == "error" {
+                    return Some(val);
+                }
+            }
+        })
+        .await
+        .expect("websocket response timeout")
+        .expect("websocket closed before error");
+        assert_eq!(error_json["code"], "permission_denied");
+        assert_eq!(
+            error_json["message"],
+            "permission denied for stream `secret`"
+        );
+
+        // 4. Admin is unaffected and can manage keys with stream rules.
+        let (status, _, body) = send_http(
+            ui_port,
+            "POST",
+            "/api/query",
+            vec![
+                ("cookie".into(), format!("liven_session={admin_session}")),
+                ("content-type".into(), "application/json".into()),
+            ],
+            Some(r#"{"query":"from(\"secret\")"}"#),
+        )
+        .await;
+        assert_eq!(status, 200, "admin query failed: {body}");
+
+        let create_body = serde_json::json!({
+            "key_id": "created-agent",
+            "role": "write",
+            "stream_rules": [{"stream": "memories-*", "capabilities": ["read", "insert"]}]
+        })
+        .to_string();
+        let (status, _, body) = send_http(
+            ui_port,
+            "POST",
+            "/api/system/auth/keys",
+            vec![
+                ("cookie".into(), format!("liven_session={admin_session}")),
+                ("content-type".into(), "application/json".into()),
+            ],
+            Some(&create_body),
+        )
+        .await;
+        assert_eq!(status, 200, "create key failed: {body}");
+        let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(created["stream_rules"][0]["stream"], "memories-*");
+        let created_raw = created["raw_key"].as_str().unwrap();
+
+        let created_addr = format!("127.0.0.1:{db_port}?auth_key={created_raw}");
+        let mut created_client =
+            LivenClient::connect_with_auth_mode(&created_addr, "created", "auth_key")
+                .await
+                .expect("created client connect");
+        assert!(created_client.query(r#"from("memories-1")"#).await.is_ok());
+        assert!(created_client.query(r#"from("secret")"#).await.is_err());
+
+        // 5. Live subscription is closed when the key's stream rules change.
+        let listen_addr = format!("127.0.0.1:{db_port}?auth_key={AGENT_KEY}");
+        let listener_client =
+            LivenClient::connect_with_auth_mode(&listen_addr, "agent", "auth_key")
+                .await
+                .expect("listen connect");
+        let mut live = listener_client.listen("memories-1").await.expect("listen");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        engine
+            .append("memories-1", "m0", DataValue::String("hello".into()), false)
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(3), live.next())
+            .await
+            .expect("live record timeout")
+            .expect("stream ended")
+            .expect("live record error");
+        assert_eq!(first.stream_name, "memories-1");
+
+        // Also open a WebSocket session to verify it is closed on rule change.
+        let mut ws2 = ws_connect(ui_port, &agent_session).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let update_body = serde_json::json!({
+            "key_id": "agent",
+            "role": "write-delete",
+            "stream_rules": [{"stream": "other-*", "capabilities": ["read"]}]
+        })
+        .to_string();
+        let (status, _, body) = send_http(
+            ui_port,
+            "POST",
+            "/api/system/auth/keys/role",
+            vec![
+                ("cookie".into(), format!("liven_session={admin_session}")),
+                ("content-type".into(), "application/json".into()),
+            ],
+            Some(&update_body),
+        )
+        .await;
+        assert_eq!(status, 200, "update rules failed: {body}");
+
+        let live_closed = tokio::time::timeout(Duration::from_secs(3), live.next()).await;
+        match live_closed {
+            Ok(None) => {}
+            Ok(Some(Err(_))) => {}
+            Ok(Some(Ok(rec))) => panic!("subscription kept delivering after revoke: {rec:?}"),
+            Err(_) => panic!("live subscription was not closed after rules changed"),
+        }
+
+        let ws_closed = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if ws_read_text(&mut ws2).await.is_none() {
+                    return true;
+                }
+            }
+        })
+        .await;
+        assert_eq!(ws_closed.ok(), Some(true), "websocket was not closed");
+
+        // The updated rules deny memories-1 and allow other-1.
+        let reconnect = LivenClient::connect_with_auth_mode(&listen_addr, "agent", "auth_key")
+            .await
+            .expect("reconnect");
+        let mut reconnect = reconnect;
+        let err = reconnect
+            .query(r#"from("memories-1")"#)
+            .await
+            .expect_err("old stream must be denied after rule update");
+        assert!(
+            err.to_string()
+                .contains("permission denied for stream `memories-1`"),
+            "{err}"
+        );
+        assert!(reconnect.query(r#"from("other-1")"#).await.is_ok());
+
+        // Evicted agent session is rejected by REST.
+        let (status, _, _) = send_http(
+            ui_port,
+            "POST",
+            "/api/query",
+            vec![
+                ("cookie".into(), format!("liven_session={agent_session}")),
+                ("content-type".into(), "application/json".into()),
+            ],
+            Some(r#"{"query":"from(\"other-1\")"}"#),
+        )
+        .await;
+        assert!(
+            status == 401 || status == 403,
+            "stale session should be rejected, got {status}"
+        );
+
+        let _ = fs::remove_dir_all(dir.path());
+    }
+}

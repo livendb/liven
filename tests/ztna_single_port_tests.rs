@@ -413,6 +413,7 @@ async fn test_ztna_production_mode_mtls_success_with_filtering() {
         auth_key: "alice_hash".to_string(),
         status: "active".to_string(),
         allowed_tags: vec![5],
+        stream_rules: Vec::new(),
     };
     let json_val = serde_json::to_string(&auth_rec).unwrap();
     engine

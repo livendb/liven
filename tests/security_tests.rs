@@ -163,6 +163,7 @@ async fn test_auth_key_handshake_lifecycle() {
         auth_key: hash_hex,
         status: "active".to_string(),
         allowed_tags: Vec::new(),
+        stream_rules: Vec::new(),
     };
     let json_val = serde_json::to_string(&auth_rec).unwrap();
     engine
@@ -313,6 +314,7 @@ async fn test_rest_auth_key_challenge_login_lifecycle() {
         auth_key: hash_hex,
         status: "active".to_string(),
         allowed_tags: Vec::new(),
+        stream_rules: Vec::new(),
     };
     let json_val = serde_json::to_string(&auth_rec).unwrap();
     engine
@@ -770,6 +772,7 @@ async fn test_session_role_downgrade_takes_effect_immediately() {
         auth_key: admin_hash_hex,
         status: "active".to_string(),
         allowed_tags: Vec::new(),
+        stream_rules: Vec::new(),
     };
     engine
         .append(
@@ -789,6 +792,7 @@ async fn test_session_role_downgrade_takes_effect_immediately() {
         auth_key: bob_hash_hex,
         status: "active".to_string(),
         allowed_tags: Vec::new(),
+        stream_rules: Vec::new(),
     };
     engine
         .append(

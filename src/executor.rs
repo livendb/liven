@@ -50,6 +50,222 @@ fn validate_key_length(key: &str, max_bytes: usize) -> crate::error::Result<()> 
     Ok(())
 }
 
+fn authorize_stream_access(
+    stream: &str,
+    required: u8,
+    access: &crate::security::AccessPolicy,
+) -> crate::error::Result<()> {
+    if access.is_admin() {
+        return Ok(());
+    }
+    if access.stream_rules.is_empty() {
+        return if (access.capabilities & required) == required {
+            Ok(())
+        } else {
+            Err(LivenError::InsufficientCapabilities)
+        };
+    }
+    if (access.effective_for_stream(stream) & required) == required {
+        Ok(())
+    } else {
+        Err(LivenError::PermissionDenied {
+            stream: stream.to_string(),
+        })
+    }
+}
+
+fn push_unique_stream(out: &mut Vec<String>, name: &str) {
+    if !out.iter().any(|s| s == name) {
+        out.push(name.to_string());
+    }
+}
+
+fn collect_streams_for_stages(stages: &[PipelineStage], out: &mut Vec<String>) {
+    for stage in stages {
+        match stage {
+            PipelineStage::From { stream_name } => push_unique_stream(out, stream_name),
+            PipelineStage::Enrich { source_stream, .. }
+            | PipelineStage::Correlate { source_stream, .. } => {
+                push_unique_stream(out, source_stream)
+            }
+            PipelineStage::Chain { target_stream, .. } => push_unique_stream(out, target_stream),
+            _ => {}
+        }
+    }
+}
+
+fn collect_streams_for_query(query: &Query, out: &mut Vec<String>) {
+    match query {
+        Query::Insert { stream_name, .. }
+        | Query::InsertBatch { stream_name, .. }
+        | Query::Upsert { stream_name, .. }
+        | Query::UpsertBatch { stream_name, .. }
+        | Query::Update { stream_name, .. }
+        | Query::DeleteKey { stream_name, .. }
+        | Query::Remember { stream_name, .. }
+        | Query::Forget { stream_name, .. }
+        | Query::Empty { stream_name }
+        | Query::Drop { stream_name } => push_unique_stream(out, stream_name),
+        Query::Pipeline(stages) | Query::Listen { pipeline: stages } => {
+            collect_streams_for_stages(stages, out)
+        }
+        Query::PipelineUpdate { pipeline, .. } | Query::PipelineDelete { pipeline } => {
+            collect_streams_for_stages(pipeline, out)
+        }
+        Query::Explain { inner_query } => collect_streams_for_query(inner_query, out),
+        Query::ListStreams
+        | Query::Status
+        | Query::Backup { .. }
+        | Query::ShredTenant { .. }
+        | Query::RotateTenantKey { .. } => {}
+    }
+}
+
+fn authorize_pipeline(
+    stages: &[PipelineStage],
+    required: u8,
+    access: &crate::security::AccessPolicy,
+) -> crate::error::Result<()> {
+    if access.is_admin() {
+        return Ok(());
+    }
+    let mut streams = Vec::new();
+    collect_streams_for_stages(stages, &mut streams);
+    if streams.is_empty() {
+        if access.stream_rules.is_empty() {
+            return if (access.capabilities & required) == required {
+                Ok(())
+            } else {
+                Err(LivenError::InsufficientCapabilities)
+            };
+        }
+        return authorize_stream_access("*", required, access);
+    }
+    for stream in &streams {
+        authorize_stream_access(stream, required, access)?;
+    }
+    Ok(())
+}
+
+/// Single authorization point for every query operation, including reads,
+/// writes, deletes, memory commands, history and listen pipelines.
+///
+/// A policy with no stream rules keeps the legacy global capability behaviour.
+/// A policy with rules denies streams matched by no rule and requires the
+/// operation's capability on every stream a multi-stream pipeline touches.
+pub fn authorize_query(
+    query: &Query,
+    access: &crate::security::AccessPolicy,
+) -> crate::error::Result<()> {
+    use crate::security::{CAP_DELETE, CAP_INSERT, CAP_READ};
+    if access.is_admin() {
+        return Ok(());
+    }
+    match query {
+        Query::Insert { stream_name, .. }
+        | Query::InsertBatch { stream_name, .. }
+        | Query::Upsert { stream_name, .. }
+        | Query::UpsertBatch { stream_name, .. }
+        | Query::Update { stream_name, .. }
+        | Query::Remember { stream_name, .. } => {
+            authorize_stream_access(stream_name, CAP_INSERT, access)
+        }
+        Query::DeleteKey { stream_name, .. }
+        | Query::Empty { stream_name }
+        | Query::Forget { stream_name, .. } => {
+            authorize_stream_access(stream_name, CAP_DELETE, access)
+        }
+        Query::Drop { .. }
+        | Query::Backup { .. }
+        | Query::ShredTenant { .. }
+        | Query::RotateTenantKey { .. } => Err(LivenError::InsufficientCapabilities),
+        Query::ListStreams | Query::Status => {
+            if (access.capabilities & CAP_READ) != 0 {
+                Ok(())
+            } else {
+                Err(LivenError::InsufficientCapabilities)
+            }
+        }
+        Query::PipelineUpdate { pipeline, .. } => authorize_pipeline(pipeline, CAP_INSERT, access),
+        Query::PipelineDelete { pipeline } => authorize_pipeline(pipeline, CAP_DELETE, access),
+        Query::Pipeline(stages) => {
+            let required = if stages
+                .iter()
+                .any(|s| matches!(s, PipelineStage::Delete | PipelineStage::Trash))
+            {
+                CAP_DELETE
+            } else {
+                CAP_READ
+            };
+            authorize_pipeline(stages, required, access)
+        }
+        Query::Listen { pipeline } => {
+            let required = if pipeline
+                .iter()
+                .any(|s| matches!(s, PipelineStage::Delete | PipelineStage::Trash))
+            {
+                CAP_DELETE
+            } else {
+                CAP_READ
+            };
+            authorize_pipeline(pipeline, required, access)
+        }
+        Query::Explain { inner_query } => {
+            let mut streams = Vec::new();
+            collect_streams_for_query(inner_query, &mut streams);
+            if streams.is_empty() {
+                if (access.capabilities & CAP_READ) != 0 {
+                    Ok(())
+                } else {
+                    Err(LivenError::InsufficientCapabilities)
+                }
+            } else {
+                for stream in &streams {
+                    authorize_stream_access(stream, CAP_READ, access)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn tail_stream_name(query_str: &str) -> Option<&str> {
+    let q = query_str.trim();
+    if q.starts_with("tail(\"") && q.ends_with("\")") {
+        return Some(&q["tail(\"".len()..q.len() - "\")".len()]);
+    }
+    if q.starts_with("tail('") && q.ends_with("')") {
+        return Some(&q["tail('".len()..q.len() - "')".len()]);
+    }
+    None
+}
+
+/// Authorize a raw query string (including `tail("...")` and `.listen()`).
+pub fn authorize_query_str(
+    query_str: &str,
+    access: &crate::security::AccessPolicy,
+) -> crate::error::Result<()> {
+    if access.is_admin() {
+        return Ok(());
+    }
+    if let Some(stream) = tail_stream_name(query_str) {
+        return authorize_stream_access(stream, crate::security::CAP_READ, access);
+    }
+    match crate::parser::parse_query(query_str) {
+        Ok(query) => authorize_query(&query, access),
+        Err(_) => Err(LivenError::InsufficientCapabilities),
+    }
+}
+
+/// Authorize a single stream operation (used by the REST ingest path).
+pub fn authorize_stream(
+    stream: &str,
+    required: u8,
+    access: &crate::security::AccessPolicy,
+) -> crate::error::Result<()> {
+    authorize_stream_access(stream, required, access)
+}
+
 /// Finite state machine for ordered event pattern detection within a time window.
 /// Processes records sequentially and emits the record that completes each sequence.
 pub struct SequenceMatcher {

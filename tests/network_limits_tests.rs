@@ -140,6 +140,7 @@ mod server {
             auth_key: liven::security::hex_encode(blake3::hash(ADMIN_KEY.as_bytes()).as_bytes()),
             status: "active".to_string(),
             allowed_tags: Vec::new(),
+            stream_rules: Vec::new(),
         };
         engine
             .append(

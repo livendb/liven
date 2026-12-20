@@ -3,6 +3,7 @@ use crate::codec::{LivenCodec, LivenFrame};
 use crate::error::{LivenError, WireError};
 use crate::executor::{apply_pipeline_stages_to_vec, execute_query, execute_query_stream};
 use crate::parser::{parse_pipeline, parse_query};
+use crate::security::{AccessPolicy, StreamRule};
 use crate::storage::StorageEngine;
 use crate::types::{DataValue, ExportFormat, PipelineStage, Query, Record};
 use axum::{
@@ -41,6 +42,8 @@ pub struct AuthKeyRecord {
     pub status: String,
     #[serde(default)]
     pub allowed_tags: Vec<u32>,
+    #[serde(default)]
+    pub stream_rules: Vec<StreamRule>,
 }
 
 pub struct SessionInfo {
@@ -54,6 +57,7 @@ pub struct SessionInfo {
     /// opened with this session are registered against this hash so the
     /// revocation checker can find the underlying key.
     pub auth_key_hash: String,
+    pub stream_rules: Vec<StreamRule>,
     pub last_seen: std::time::Instant,
     /// When the session was created; it expires 8 hours later regardless of
     /// activity.
@@ -117,11 +121,13 @@ pub struct ClientIdentity {
     pub capabilities: u8,
     pub allowed_tags: Vec<u32>,
     pub auth_key_hash: String,
+    pub stream_rules: Vec<StreamRule>,
 }
 
 pub struct ActiveNativeConnection {
     pub auth_key_hash: String,
     pub role: String,
+    pub stream_rules: Vec<StreamRule>,
     /// Set for web-dashboard sessions so cleanup can target one browser tab;
     /// None for native TCP clients, which are tracked by auth key hash.
     pub session_id: Option<String>,
@@ -179,7 +185,10 @@ pub fn lookup_key_by_hash(engine: &StorageEngine, incoming_hash: &str) -> Option
     None
 }
 
-pub fn lookup_role_for_key_id(engine: &StorageEngine, key_id: &str) -> Option<String> {
+pub fn lookup_auth_record_for_key_id(
+    engine: &StorageEngine,
+    key_id: &str,
+) -> Option<AuthKeyRecord> {
     let keys = engine.list_keys("auth_keys");
     for k in keys {
         if let Ok(Some(rec)) = engine.get("auth_keys", &k)
@@ -188,12 +197,16 @@ pub fn lookup_role_for_key_id(engine: &StorageEngine, key_id: &str) -> Option<St
             && auth_rec.key_id == key_id
         {
             if auth_rec.status == "active" {
-                return Some(auth_rec.role);
+                return Some(auth_rec);
             }
             return None;
         }
     }
     None
+}
+
+pub fn lookup_role_for_key_id(engine: &StorageEngine, key_id: &str) -> Option<String> {
+    lookup_auth_record_for_key_id(engine, key_id).map(|rec| rec.role)
 }
 
 /// Resolves the auth-key hash a dashboard session was created from.
@@ -275,6 +288,7 @@ pub fn bootstrap_auth_keys_table(
         auth_key: hash_hex,
         status: "active".to_string(),
         allowed_tags: Vec::new(),
+        stream_rules: Vec::new(),
     };
 
     let json_val = serde_json::to_string(&auth_rec).map_err(|e| e.to_string())?;
@@ -431,6 +445,7 @@ pub async fn run_server(
                         capabilities,
                         allowed_tags: auth_rec.allowed_tags.clone(),
                         auth_key_hash: auth_rec.auth_key.clone(),
+                        stream_rules: auth_rec.stream_rules.clone(),
                     },
                 );
             }
@@ -445,15 +460,21 @@ pub async fn run_server(
         loop {
             tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 
-            let conns_snapshot: Vec<(String, String)> = {
+            let conns_snapshot: Vec<(String, String, Vec<StreamRule>)> = {
                 let conns = state_for_check.active_connections.lock().unwrap();
                 conns
                     .iter()
-                    .map(|c| (c.auth_key_hash.clone(), c.role.clone()))
+                    .map(|c| {
+                        (
+                            c.auth_key_hash.clone(),
+                            c.role.clone(),
+                            c.stream_rules.clone(),
+                        )
+                    })
                     .collect()
             };
 
-            for (hash, stored_role) in conns_snapshot {
+            for (hash, stored_role, stored_rules) in conns_snapshot {
                 if state_for_check.config.security.mode == "none" {
                     continue;
                 }
@@ -465,13 +486,11 @@ pub async fn run_server(
                             kill_active_connections_for_hash(&state_for_check, &hash);
                             continue;
                         }
-                        // Kill connection if role was downgraded/changed.
-                        if rec.role != stored_role {
+                        // Kill connection if role or stream rules changed.
+                        if rec.role != stored_role || rec.stream_rules != stored_rules {
                             tracing::info!(
-                                "Role changed for key {} from '{}' to '{}' — closing connections",
-                                rec.key_id,
-                                stored_role,
-                                rec.role
+                                "Role or stream rules changed for key {} — closing connections",
+                                rec.key_id
                             );
                             kill_active_connections_for_hash(&state_for_check, &hash);
                         }
@@ -685,15 +704,15 @@ pub async fn run_server(
                                     let liven_stream = LivenStream::Cleartext(stream);
                                     let is_auth_key =
                                         state_clone.config.security.mode == "auth_key";
-                                    let caps = if is_auth_key {
-                                        crate::security::CAP_NONE
+                                    let access = if is_auth_key {
+                                        AccessPolicy::from_caps(crate::security::CAP_NONE)
                                     } else {
-                                        crate::security::CAP_ROOT
+                                        AccessPolicy::from_caps(crate::security::CAP_ROOT)
                                     };
                                     handle_connection(
                                         liven_stream,
                                         state_clone,
-                                        caps,
+                                        access,
                                         Vec::new(),
                                         None,
                                         is_auth_key,
@@ -742,6 +761,10 @@ pub async fn run_server(
                                                 if let Some(identity) = identity_opt {
                                                     let (close_tx, close_rx) =
                                                         tokio::sync::oneshot::channel::<()>();
+                                                    let live_rec = lookup_auth_record_for_key_id(
+                                                        &state_clone.engine,
+                                                        &identity.client_cn,
+                                                    );
                                                     {
                                                         let mut conns = state_clone
                                                             .active_connections
@@ -751,11 +774,14 @@ pub async fn run_server(
                                                             auth_key_hash: identity
                                                                 .auth_key_hash
                                                                 .clone(),
-                                                            role: lookup_role_for_key_id(
-                                                                &state_clone.engine,
-                                                                &identity.client_cn,
-                                                            )
-                                                            .unwrap_or_default(),
+                                                            role: live_rec
+                                                                .as_ref()
+                                                                .map(|r| r.role.clone())
+                                                                .unwrap_or_default(),
+                                                            stream_rules: live_rec
+                                                                .as_ref()
+                                                                .map(|r| r.stream_rules.clone())
+                                                                .unwrap_or_default(),
                                                             close_tx: Some(close_tx),
                                                             session_id: None,
                                                         });
@@ -763,7 +789,10 @@ pub async fn run_server(
                                                     handle_connection(
                                                         liven_stream,
                                                         state_clone,
-                                                        identity.capabilities,
+                                                        AccessPolicy::new(
+                                                            identity.capabilities,
+                                                            identity.stream_rules.clone(),
+                                                        ),
                                                         identity.allowed_tags,
                                                         Some(close_rx),
                                                         false,
@@ -775,7 +804,9 @@ pub async fn run_server(
                                                     handle_connection(
                                                         liven_stream,
                                                         state_clone,
-                                                        crate::security::CAP_NONE,
+                                                        AccessPolicy::from_caps(
+                                                            crate::security::CAP_NONE,
+                                                        ),
                                                         Vec::new(),
                                                         None,
                                                         false,
@@ -818,7 +849,7 @@ pub async fn run_server(
     async fn handle_connection<S>(
         stream: S,
         state: Arc<ServerState>,
-        mut capabilities: u8,
+        mut access: AccessPolicy,
         allowed_tags: Vec<u32>,
         close_rx: Option<tokio::sync::oneshot::Receiver<()>>,
         is_auth_key_mode: bool,
@@ -901,7 +932,10 @@ pub async fn run_server(
                                         let hash_hex = crate::security::hex_encode(hash.as_bytes());
                                         if let Some(auth_rec) = lookup_key_by_hash(&state.engine, &hash_hex) {
                                             if auth_rec.status == "active" {
-                                                capabilities = crate::server::capabilities_for_role(&auth_rec.role);
+                                                access = AccessPolicy::from_role(
+                                                    &auth_rec.role,
+                                                    &auth_rec.stream_rules,
+                                                );
                                                 authenticated = true;
                                                 // Authenticated: free the pending slot.
                                                 drop(pending.take());
@@ -911,6 +945,7 @@ pub async fn run_server(
                                                     conns.push(ActiveNativeConnection {
                                                         auth_key_hash: auth_rec.auth_key.clone(),
                                                         role: auth_rec.role.clone(),
+                                                        stream_rules: auth_rec.stream_rules.clone(),
                                                         close_tx: Some(close_tx),
                                                         session_id: None,
                                                     });
@@ -946,11 +981,8 @@ pub async fn run_server(
                                     }
                                 }
                                 crate::codec::LivenFrame::Query(query_str) => {
-                                    if !check_query_capabilities(&query_str, capabilities) {
-                                        let err = WireError::new(
-                                            "insufficient_capabilities",
-                                            "Insufficient capabilities for this operation",
-                                        );
+                                    if let Err(e) = crate::executor::authorize_query_str(&query_str, &access) {
+                                        let err = WireError::from_liven(&e);
                                         let _ = writer
                                             .send(crate::codec::LivenFrame::Err(err.into_message()))
                                             .await;
@@ -1165,72 +1197,7 @@ where
 }
 
 pub fn check_query_capabilities(query_str: &str, capabilities: u8) -> bool {
-    if capabilities == crate::security::CAP_ROOT {
-        return true;
-    }
-
-    let query_trimmed = query_str.trim();
-    let is_tail = (query_trimmed.starts_with("tail(\"") && query_trimmed.ends_with("\")"))
-        || (query_trimmed.starts_with("tail('") && query_trimmed.ends_with("')"));
-
-    if is_tail {
-        return (capabilities & crate::security::CAP_READ) != 0;
-    }
-
-    match crate::parser::parse_query(query_str) {
-        Ok(query) => match query {
-            crate::types::Query::Insert { .. }
-            | crate::types::Query::InsertBatch { .. }
-            | crate::types::Query::Upsert { .. }
-            | crate::types::Query::UpsertBatch { .. }
-            | crate::types::Query::Update { .. }
-            | crate::types::Query::PipelineUpdate { .. }
-            | crate::types::Query::Remember { .. } => {
-                (capabilities & crate::security::CAP_INSERT) != 0
-            }
-            crate::types::Query::DeleteKey { .. }
-            | crate::types::Query::Empty { .. }
-            | crate::types::Query::PipelineDelete { .. }
-            | crate::types::Query::Forget { .. } => {
-                (capabilities & crate::security::CAP_DELETE) != 0
-            }
-            crate::types::Query::Drop { .. } => {
-                (capabilities & crate::security::CAP_ROOT) == crate::security::CAP_ROOT
-            }
-            crate::types::Query::ListStreams => (capabilities & crate::security::CAP_READ) != 0,
-            crate::types::Query::Status => (capabilities & crate::security::CAP_READ) != 0,
-            // Writes a full copy of the database: administrators only.
-            crate::types::Query::Backup { .. } => {
-                (capabilities & crate::security::CAP_ROOT) == crate::security::CAP_ROOT
-            }
-            // Irreversibly destroys a tenant's data: administrators only.
-            crate::types::Query::ShredTenant { .. }
-            | crate::types::Query::RotateTenantKey { .. } => {
-                (capabilities & crate::security::CAP_ROOT) == crate::security::CAP_ROOT
-            }
-            crate::types::Query::Pipeline(stages) => {
-                let mut requires_delete = false;
-                for stage in &stages {
-                    match stage {
-                        crate::types::PipelineStage::Delete
-                        | crate::types::PipelineStage::Trash => {
-                            requires_delete = true;
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                if requires_delete {
-                    (capabilities & crate::security::CAP_DELETE) != 0
-                } else {
-                    (capabilities & crate::security::CAP_READ) != 0
-                }
-            }
-            crate::types::Query::Listen { .. } => (capabilities & crate::security::CAP_READ) != 0,
-            crate::types::Query::Explain { .. } => (capabilities & crate::security::CAP_READ) != 0,
-        },
-        Err(_) => false,
-    }
+    crate::executor::authorize_query_str(query_str, &AccessPolicy::from_caps(capabilities)).is_ok()
 }
 
 /// Map a `WireError` onto a REST response.
@@ -1363,18 +1330,20 @@ async fn ws_handler(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let (session_token, session_role) = if state.config.security.mode == "auth_key" {
+    let (session_token, session_role, session_rules) = if state.config.security.mode == "auth_key" {
         // Same checks as every REST call: idle and absolute timeouts, and the
         // role re-read from auth_keys (a revoked key is refused).
-        let Ok((_, role, _)) = validate_session_and_slide(&state, &headers) else {
+        let Ok((_, role, rules, _)) = validate_session_and_slide(&state, &headers) else {
             return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
         };
-        (session_id_from_headers(&headers), role)
+        (session_id_from_headers(&headers), role, rules)
     } else {
-        (None, "admin".to_string())
+        (None, "admin".to_string(), Vec::new())
     };
 
-    ws.on_upgrade(move |socket| handle_socket(socket, state, session_token, session_role))
+    ws.on_upgrade(move |socket| {
+        handle_socket(socket, state, session_token, session_role, session_rules)
+    })
 }
 
 #[derive(Deserialize)]
@@ -1415,6 +1384,7 @@ async fn handle_socket(
     state: Arc<ServerState>,
     session_token: Option<String>,
     session_role: String,
+    session_stream_rules: Vec<StreamRule>,
 ) {
     let (sender, mut receiver) = socket.split();
     let sender = Arc::new(tokio::sync::Mutex::new(sender));
@@ -1435,6 +1405,7 @@ async fn handle_socket(
         conns.push(ActiveNativeConnection {
             auth_key_hash: hash.clone(),
             role: session_role.clone(),
+            stream_rules: session_stream_rules.clone(),
             session_id: session_token.clone(),
             close_tx: Some(close_tx),
         });
@@ -1564,9 +1535,9 @@ async fn handle_socket(
         }
     });
 
-    // Per-query capability check: verify the session role is still valid before
-    // forwarding each WsRequest::Query to the processing task.
-    let mut capabilities = capabilities_for_role(&session_role);
+    // Per-query capability check: verify the session role and stream rules are
+    // still valid before forwarding each WsRequest::Query to the processing task.
+    let mut access = AccessPolicy::from_role(&session_role, &session_stream_rules);
 
     let mut close_rx_fused = close_rx;
     loop {
@@ -1582,19 +1553,26 @@ async fn handle_socket(
                                         let sessions = state.sessions.lock().unwrap();
                                         if let Some(session) = sessions.get(token) {
                                             let current_role = session.role.clone();
-                                            if current_role != session_role {
+                                            let current_rules = session.stream_rules.clone();
+                                            if current_role != session_role
+                                                || current_rules != session_stream_rules
+                                            {
                                                 break;
                                             }
-                                            capabilities = capabilities_for_role(&current_role);
+                                            access = AccessPolicy::from_role(
+                                                &current_role,
+                                                &current_rules,
+                                            );
                                         } else {
                                             break;
                                         }
                                     }
 
-                                    if !check_query_capabilities(&query, capabilities) {
+                                    if let Err(e) = crate::executor::authorize_query_str(&query, &access) {
+                                        let wire_err = WireError::from_liven(&e);
                                         let resp = WsResponse::Error {
-                                            code: Some("insufficient_capabilities".to_string()),
-                                            message: "Insufficient capabilities for this query".to_string(),
+                                            code: Some(wire_err.code),
+                                            message: wire_err.message,
                                         };
                                         if let Ok(msg_str) = serde_json::to_string(&resp) {
                                             let mut sender_guard = sender.lock().await;
@@ -1701,9 +1679,14 @@ fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
 pub fn validate_session_and_slide(
     state: &ServerState,
     headers: &HeaderMap,
-) -> Result<(String, String, HeaderMap), StatusCode> {
+) -> Result<(String, String, Vec<StreamRule>, HeaderMap), StatusCode> {
     if state.config.security.mode == "none" {
-        return Ok(("admin".to_string(), "admin".to_string(), HeaderMap::new()));
+        return Ok((
+            "admin".to_string(),
+            "admin".to_string(),
+            Vec::new(),
+            HeaderMap::new(),
+        ));
     }
 
     let Some(session_id) = session_id_from_headers(headers) else {
@@ -1728,21 +1711,27 @@ pub fn validate_session_and_slide(
         // This ensures role downgrades/revocations take effect immediately
         // for Web UI sessions, not just native wire connections.
         if state.config.security.mode == "auth_key" {
-            let current_role = lookup_role_for_key_id(&state.engine, &session.user_id);
-            if let Some(new_role) = current_role {
-                if new_role != session.role {
-                    session.role = new_role.clone();
+            match lookup_auth_record_for_key_id(&state.engine, &session.user_id) {
+                Some(rec) => {
+                    if rec.role != session.role {
+                        session.role = rec.role;
+                    }
+                    if rec.stream_rules != session.stream_rules {
+                        session.stream_rules = rec.stream_rules;
+                    }
                 }
-            } else {
-                // Key was revoked — session is no longer valid
-                sessions.remove(&session_id);
-                return Err(StatusCode::UNAUTHORIZED);
+                None => {
+                    // Key was revoked — session is no longer valid
+                    sessions.remove(&session_id);
+                    return Err(StatusCode::UNAUTHORIZED);
+                }
             }
         }
 
         session.last_seen = std::time::Instant::now();
         let user_id = session.user_id.clone();
         let role = session.role.clone();
+        let stream_rules = session.stream_rules.clone();
 
         let mut response_headers = HeaderMap::new();
         let cookie = format!(
@@ -1752,7 +1741,7 @@ pub fn validate_session_and_slide(
         if let Ok(val) = header::HeaderValue::from_str(&cookie) {
             response_headers.insert(header::SET_COOKIE, val);
         }
-        Ok((user_id, role, response_headers))
+        Ok((user_id, role, stream_rules, response_headers))
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
@@ -1785,6 +1774,7 @@ async fn system_auth_login_handler(
             auth_key: hash_hex.clone(),
             status: "active".to_string(),
             allowed_tags: Vec::new(),
+            stream_rules: Vec::new(),
         })
     } else {
         lookup_key_by_hash(&state.engine, &hash_hex)
@@ -1821,6 +1811,7 @@ async fn system_auth_login_handler(
                         user_id: user_id.clone(),
                         role: role.clone(),
                         auth_key_hash: auth_rec.auth_key.clone(),
+                        stream_rules: auth_rec.stream_rules.clone(),
                         last_seen: std::time::Instant::now(),
                         created_at: std::time::Instant::now(),
                     },
@@ -1958,6 +1949,8 @@ async fn system_auth_logout_handler(
 struct GenerateKeyRequest {
     key_id: String,
     role: String, // 'admin', 'read-only', 'write-only'
+    #[serde(default)]
+    stream_rules: Vec<StreamRule>,
 }
 
 #[derive(Serialize)]
@@ -1967,6 +1960,7 @@ struct GenerateKeyResponse {
     auth_key_hash: String,
     status: String,
     raw_key: String, // shown exactly once!
+    stream_rules: Vec<StreamRule>,
 }
 
 #[derive(Deserialize)]
@@ -1978,13 +1972,16 @@ struct RevokeKeyRequest {
 struct UpdateRoleRequest {
     key_id: String,
     role: String,
+    #[serde(default)]
+    stream_rules: Option<Vec<StreamRule>>,
 }
 
 async fn system_auth_list_keys_handler(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let (_user_id, role, slide_headers) = match validate_session_and_slide(&state, &headers) {
+    let (_user_id, role, _rules, slide_headers) = match validate_session_and_slide(&state, &headers)
+    {
         Ok(res) => res,
         Err(status) => return status.into_response(),
     };
@@ -2012,7 +2009,8 @@ async fn system_auth_generate_key_handler(
     headers: HeaderMap,
     Json(payload): Json<GenerateKeyRequest>,
 ) -> impl IntoResponse {
-    let (_user_id, role, slide_headers) = match validate_session_and_slide(&state, &headers) {
+    let (_user_id, role, _rules, slide_headers) = match validate_session_and_slide(&state, &headers)
+    {
         Ok(res) => res,
         Err(status) => return status.into_response(),
     };
@@ -2035,6 +2033,11 @@ async fn system_auth_generate_key_handler(
         return (StatusCode::BAD_REQUEST, "Key ID cannot be empty").into_response();
     }
 
+    let stream_rules = match crate::security::normalize_stream_rules(&payload.stream_rules) {
+        Ok(rules) => rules,
+        Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+    };
+
     // Generate cryptographically secure 256-bit (32-byte) key
     let mut raw_key_bytes = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut raw_key_bytes);
@@ -2049,6 +2052,7 @@ async fn system_auth_generate_key_handler(
         auth_key: hash_hex.clone(),
         status: "active".to_string(),
         allowed_tags: Vec::new(),
+        stream_rules: stream_rules.clone(),
     };
 
     let json_val = match serde_json::to_string(&auth_rec) {
@@ -2080,6 +2084,7 @@ async fn system_auth_generate_key_handler(
                 capabilities,
                 allowed_tags: auth_rec.allowed_tags.clone(),
                 auth_key_hash: hash_hex.clone(),
+                stream_rules: auth_rec.stream_rules.clone(),
             },
         );
     }
@@ -2090,6 +2095,7 @@ async fn system_auth_generate_key_handler(
         auth_key_hash: hash_hex,
         status: "active".to_string(),
         raw_key,
+        stream_rules,
     };
 
     (StatusCode::OK, slide_headers, Json(response)).into_response()
@@ -2100,7 +2106,8 @@ async fn system_auth_revoke_key_handler(
     headers: HeaderMap,
     Json(payload): Json<RevokeKeyRequest>,
 ) -> impl IntoResponse {
-    let (_user_id, role, slide_headers) = match validate_session_and_slide(&state, &headers) {
+    let (_user_id, role, _rules, slide_headers) = match validate_session_and_slide(&state, &headers)
+    {
         Ok(res) => res,
         Err(status) => return status.into_response(),
     };
@@ -2173,7 +2180,8 @@ async fn system_auth_update_role_handler(
     headers: HeaderMap,
     Json(payload): Json<UpdateRoleRequest>,
 ) -> impl IntoResponse {
-    let (_user_id, role, slide_headers) = match validate_session_and_slide(&state, &headers) {
+    let (_user_id, role, _rules, slide_headers) = match validate_session_and_slide(&state, &headers)
+    {
         Ok(res) => res,
         Err(status) => return status.into_response(),
     };
@@ -2190,6 +2198,14 @@ async fn system_auth_update_role_handler(
     if trimmed_id.is_empty() {
         return (StatusCode::BAD_REQUEST, "Key ID cannot be empty").into_response();
     }
+
+    let new_stream_rules = match payload.stream_rules {
+        Some(ref rules) => match crate::security::normalize_stream_rules(rules) {
+            Ok(rules) => Some(rules),
+            Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+        },
+        None => None,
+    };
 
     // Fetch existing record — same lookup pattern as revoke handler
     let opt_record = match state.engine.get("auth_keys", trimmed_id) {
@@ -2208,7 +2224,11 @@ async fn system_auth_update_role_handler(
         None => return (StatusCode::NOT_FOUND, "Key not found").into_response(),
     };
 
-    if auth_rec.role == new_role {
+    let role_changed = auth_rec.role != new_role;
+    let rules_changed = new_stream_rules
+        .as_ref()
+        .is_some_and(|rules| *rules != auth_rec.stream_rules);
+    if !role_changed && !rules_changed {
         return (
             StatusCode::OK,
             slide_headers,
@@ -2222,6 +2242,9 @@ async fn system_auth_update_role_handler(
 
     let old_hash = auth_rec.auth_key.clone();
     auth_rec.role = new_role.clone();
+    if let Some(rules) = new_stream_rules {
+        auth_rec.stream_rules = rules;
+    }
 
     let json_val = match serde_json::to_string(&auth_rec) {
         Ok(s) => s,
@@ -2239,11 +2262,12 @@ async fn system_auth_update_role_handler(
             .into_response();
     }
 
-    // Update identity_cache in place with new capabilities
+    // Update identity_cache in place with new capabilities and rules
     {
         let mut cache = state.identity_cache.write().unwrap();
         if let Some(identity) = cache.get_mut(trimmed_id) {
             identity.capabilities = crate::security::capabilities_for_role(&new_role);
+            identity.stream_rules = auth_rec.stream_rules.clone();
         }
     }
 
@@ -2262,7 +2286,8 @@ async fn system_auth_update_role_handler(
         Json(serde_json::json!({
             "status": "success",
             "key_id": trimmed_id,
-            "new_role": new_role
+            "new_role": new_role,
+            "new_stream_rules": auth_rec.stream_rules
         })),
     )
         .into_response()
@@ -2273,13 +2298,14 @@ async fn ingest_handler(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    let (_user_id, role, slide_headers) = match validate_session_and_slide(&state, &headers) {
+    let (_user_id, role, rules, slide_headers) = match validate_session_and_slide(&state, &headers)
+    {
         Ok(res) => res,
         Err(status) => return status.into_response(),
     };
 
-    let capabilities = crate::server::capabilities_for_role(&role);
-    if capabilities & crate::security::CAP_INSERT == 0 {
+    let access = AccessPolicy::from_role(&role, &rules);
+    if access.stream_rules.is_empty() && (access.capabilities & crate::security::CAP_INSERT) == 0 {
         return wire_error_response(
             StatusCode::FORBIDDEN,
             WireError::new(
@@ -2311,6 +2337,27 @@ async fn ingest_handler(
         );
     }
 
+    let mut streams = Vec::new();
+    for (stream, _, _) in &items {
+        if !streams.contains(stream) {
+            streams.push(stream.clone());
+        }
+    }
+    for stream in &streams {
+        if let Err(e) =
+            crate::executor::authorize_stream(stream, crate::security::CAP_INSERT, &access)
+        {
+            let wire = match e {
+                LivenError::InsufficientCapabilities => WireError::new(
+                    "insufficient_capabilities",
+                    "Insufficient capabilities: write access required",
+                ),
+                other => WireError::from_liven(&other),
+            };
+            return wire_error_response(StatusCode::FORBIDDEN, wire, slide_headers);
+        }
+    }
+
     match state.engine.append_batch(items) {
         Ok(recs) => (StatusCode::OK, slide_headers, Json(recs)).into_response(),
         Err(e) => wire_error_response(
@@ -2337,21 +2384,22 @@ async fn query_handler(
     headers: HeaderMap,
     Json(payload): Json<QueryRequest>,
 ) -> impl IntoResponse {
-    let (_user_id, role, slide_headers) = match validate_session_and_slide(&state, &headers) {
+    let (_user_id, role, rules, slide_headers) = match validate_session_and_slide(&state, &headers)
+    {
         Ok(res) => res,
         Err(status) => return status.into_response(),
     };
 
-    let capabilities = crate::server::capabilities_for_role(&role);
-    if !check_query_capabilities(&payload.query, capabilities) {
-        return wire_error_response(
-            StatusCode::FORBIDDEN,
-            WireError::new(
+    let access = AccessPolicy::from_role(&role, &rules);
+    if let Err(e) = crate::executor::authorize_query_str(&payload.query, &access) {
+        let wire = match e {
+            LivenError::InsufficientCapabilities => WireError::new(
                 "insufficient_capabilities",
                 "Insufficient capabilities for this query",
             ),
-            slide_headers,
-        );
+            other => WireError::from_liven(&other),
+        };
+        return wire_error_response(StatusCode::FORBIDDEN, wire, slide_headers);
     }
 
     // Server only supports JSON format (accept header ignored)
@@ -2418,7 +2466,8 @@ async fn list_streams_handler(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let (_user_id, role, slide_headers) = match validate_session_and_slide(&state, &headers) {
+    let (_user_id, role, _rules, slide_headers) = match validate_session_and_slide(&state, &headers)
+    {
         Ok(res) => res,
         Err(status) => return status.into_response(),
     };
@@ -2520,7 +2569,7 @@ async fn heartbeat_handler(
 ) -> impl IntoResponse {
     // Validate the session and slide the timeout
     match validate_session_and_slide(&state, &headers) {
-        Ok((_user_id, _role, slide_headers)) => {
+        Ok((_user_id, _role, _rules, slide_headers)) => {
             (
                 StatusCode::OK,
                 slide_headers,
@@ -2599,6 +2648,7 @@ mod tests {
             auth_key: key_hash.clone(),
             status: "active".to_string(),
             allowed_tags: Vec::new(),
+            stream_rules: Vec::new(),
         };
         engine
             .append(
@@ -2629,6 +2679,7 @@ mod tests {
                 user_id: "default-admin".to_string(),
                 role: "admin".to_string(),
                 auth_key_hash: key_hash.clone(),
+                stream_rules: Vec::new(),
                 last_seen: std::time::Instant::now(),
                 created_at: std::time::Instant::now(),
             },

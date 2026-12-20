@@ -937,6 +937,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     auth_key: hash_hex,
                     status: "active".to_string(),
                     allowed_tags: Vec::new(),
+                    stream_rules: Vec::new(),
                 };
 
                 let json_val = serde_json::to_string(&auth_rec)?;
