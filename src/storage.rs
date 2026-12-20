@@ -6528,10 +6528,6 @@ fn run_flusher_loop(
     active_footer: Arc<Mutex<FooterState>>,
     snapshot_requested: Arc<AtomicBool>,
 ) {
-    // Solo-caller fast path: if the channel is empty after a short check,
-    // flush immediately instead of waiting out the full drain window.
-    // This collapses single-call latency from 5ms to pure I/O cost.
-    let solo_check_us = std::cmp::min(drain_window_us / 10, 500);
     let mut batch = Vec::with_capacity(max_batch);
     while is_running.load(Ordering::Relaxed) {
         // Wait for the first entry with a short timeout to prevent blocking indefinitely on shutdown
@@ -6547,31 +6543,20 @@ fn run_flusher_loop(
         }
         batch.push(first_entry);
 
-        // Pull as many entries as possible without blocking
+        // Drain everything immediately available without blocking. Flush as
+        // soon as the queue is empty; `drain_window_us` is only an upper cap
+        // on how long one batch may keep collecting under continuous load.
         let start_time = std::time::Instant::now();
         while batch.len() < max_batch {
             match rx.try_recv() {
                 Ok(entry) => {
                     batch.push(entry);
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    let elapsed = start_time.elapsed();
-                    let elapsed_us = elapsed.as_micros() as u64;
-                    // Solo-caller fast path: if only one entry and channel is empty
-                    // after a short check, flush immediately
-                    let limit = if batch.len() == 1 {
-                        solo_check_us
-                    } else {
-                        drain_window_us
-                    };
-                    if elapsed_us >= limit {
+                    if start_time.elapsed().as_micros() as u64 >= drain_window_us {
                         break;
                     }
-                    std::thread::yield_now();
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    break;
-                }
+                Err(std::sync::mpsc::TryRecvError::Empty)
+                | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
             }
         }
 
