@@ -1,6 +1,6 @@
 //! Retention, high-water mark, and timestamp-index accounting tests.
 
-use liven::storage::StorageEngine;
+use liven::storage::{HISTORY_FRAME_BYTES, StorageEngine};
 use liven::types::DataValue;
 use std::path::Path;
 use std::time::Duration;
@@ -21,12 +21,13 @@ fn timestamp_index_is_included_in_the_index_charge() {
         .append("s", "k0", DataValue::String("v0".to_string()), false)
         .unwrap();
     // IndexKey = 1 (ns count) + 2 (stream len) + 1 ("s") + 2 ("k0") = 6
-    // bytes; primary node = 64; timestamp node = 64.
+    // bytes; primary node = 64; timestamp node = 64; plus one historical frame
+    // in the per-segment history metadata.
     assert_eq!(
         engine
             .index_ram_bytes
             .load(std::sync::atomic::Ordering::SeqCst),
-        134
+        134 + HISTORY_FRAME_BYTES
     );
 }
 
@@ -34,7 +35,9 @@ fn timestamp_index_is_included_in_the_index_charge() {
 fn high_water_mark_flips_before_the_hard_limit() {
     let dir = tempfile::tempdir().unwrap();
     let mut engine = StorageEngine::new(dir.path(), 1024 * 1024).unwrap();
-    engine.set_max_index_ram_bytes(1000);
+    // Each append charges 134 live-index bytes + 288 history-frame bytes = 422.
+    // Four appends = 1688, above 50% of 3000 (1500) and below the limit.
+    engine.set_max_index_ram_bytes(3000);
     engine.set_index_high_water_percent(50);
 
     for i in 0..4 {
@@ -102,18 +105,19 @@ fn retention_deletes_fully_expired_inactive_segments() {
         // The active segment is never deleted, so the newest keys remain.
         assert!(engine.get("s", "k0").unwrap().is_none());
         assert!(engine.get("s", "k5").unwrap().is_some());
-        // The charge must match the live keys that remain: each IndexKey is
-        // 1 (ns count) + 2 (stream len) + 1 ("s") + 2 ("k0") = 6 bytes, plus
-        // 64 for the primary node and 64 for the timestamp node.
+        // The charge covers the live keys that remain plus the history metadata
+        // for frames in surviving segments. Refreshing history scans the removed
+        // segment out of the cache.
         let remaining = (0..6)
             .filter(|i| engine.get("s", &format!("k{i}")).unwrap().is_some())
             .count();
         assert!(remaining > 0);
+        let remaining_history = engine.scan_history_stream("s", usize::MAX).unwrap().len() as u64;
         assert_eq!(
             engine
                 .index_ram_bytes
                 .load(std::sync::atomic::Ordering::SeqCst),
-            remaining as u64 * 134
+            remaining as u64 * 134 + remaining_history * HISTORY_FRAME_BYTES
         );
     }
 

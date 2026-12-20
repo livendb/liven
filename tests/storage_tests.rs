@@ -218,11 +218,14 @@ fn test_index_ram_limits() {
     ));
     let _ = fs::remove_dir_all(&path);
 
-    let mut engine = StorageEngine::new(&path, 1024 * 1024).unwrap();
-    // Each entry charges the compound key + primary node + timestamp node:
-    // "s1:k1" is 5 chars, so 5 + 64 + 64 = 133 bytes per key.
-    // Two keys are 266 bytes; three are 399 (exceeds the 300-byte limit).
-    engine.set_max_index_ram_bytes(300);
+    // Each new key charges live-index bytes (key + 64 + 64 = 133 for "s1:k1")
+    // plus one history frame (288): 421 bytes. Two keys are 842 bytes; three
+    // are 1263 (exceeds the 1000-byte limit).
+    let engine = liven::storage::StorageOptions::new(&path)
+        .segment_size(1024 * 1024)
+        .max_index_ram_bytes(1000)
+        .open()
+        .unwrap();
 
     // 1st key -> succeeds
     engine.append("s1", "k1", DataValue::Int(1), false).unwrap();
@@ -234,11 +237,16 @@ fn test_index_ram_limits() {
     let err_msg = err.unwrap_err().to_string();
     assert!(err_msg.starts_with("Index RAM limit"), "got: {}", err_msg);
 
-    // Tombstone of an existing key should succeed
+    // Tombstone of an existing key should succeed (it adds only a history frame).
     engine.append("s1", "k1", DataValue::Null, true).unwrap();
 
-    // Since s1:k1 was removed, 133 bytes are released. s1:k3 now fits.
-    engine.append("s1", "k3", DataValue::Int(1), false).unwrap();
+    // Overwrites of existing keys remain allowed over budget, while a new key
+    // is still rejected because history metadata keeps the budget full.
+    engine.append("s1", "k2", DataValue::Int(2), false).unwrap();
+    let err = engine
+        .append("s1", "k3", DataValue::Int(1), false)
+        .expect_err("history metadata keeps the budget full");
+    assert!(err.to_string().starts_with("Index RAM limit"));
 
     // Clean up
     let _ = fs::remove_dir_all(&path);

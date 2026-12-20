@@ -645,6 +645,7 @@ struct StreamHistoryMeta {
     by_key: HashMap<IndexKey, Vec<LogPointer>>,
     min_timestamp: i64,
     max_timestamp: i64,
+    charged_bytes: u64,
 }
 
 impl StreamHistoryMeta {
@@ -654,6 +655,7 @@ impl StreamHistoryMeta {
             by_key: HashMap::new(),
             min_timestamp: i64::MAX,
             max_timestamp: i64::MIN,
+            charged_bytes: 0,
         }
     }
 
@@ -663,6 +665,7 @@ impl StreamHistoryMeta {
         self.by_key.entry(key.clone()).or_default().push(pointer);
         self.min_timestamp = self.min_timestamp.min(pointer.timestamp);
         self.max_timestamp = self.max_timestamp.max(pointer.timestamp);
+        self.charged_bytes += HISTORY_FRAME_BYTES;
     }
 }
 
@@ -696,8 +699,21 @@ impl SegmentHistoryMeta {
     }
 }
 
+fn add_history_meta_charges(meta: &SegmentHistoryMeta, charges: &mut HashMap<Vec<String>, u64>) {
+    for (prefix, stream) in &meta.streams {
+        if stream.charged_bytes == 0 {
+            continue;
+        }
+        if let Some((namespace, _)) = prefix.decode_stream() {
+            *charges.entry(namespace).or_insert(0) += stream.charged_bytes;
+        }
+    }
+}
+
 fn record_history_frame(
     history_segments: &Arc<RwLock<HashMap<u64, SegmentHistoryMeta>>>,
+    index_ram_bytes: &Arc<AtomicU64>,
+    ns_ram: &Arc<AtomicU64>,
     segment_id: u64,
     index_key: &IndexKey,
     pointer: LogPointer,
@@ -711,6 +727,8 @@ fn record_history_frame(
         .entry(stream_prefix)
         .or_insert_with(StreamHistoryMeta::new)
         .add(index_key, pointer);
+    index_ram_bytes.fetch_add(HISTORY_FRAME_BYTES, Ordering::SeqCst);
+    ns_ram.fetch_add(HISTORY_FRAME_BYTES, Ordering::SeqCst);
 }
 
 thread_local! {
@@ -732,6 +750,12 @@ const PRIMARY_INDEX_NODE_BYTES: u64 = 64;
 /// Charged bytes for one timestamp-index entry
 /// (`(i64, u64)` key + `LogPointer` + skiplist tower/allocator).
 const TIMESTAMP_INDEX_NODE_BYTES: u64 = 64;
+
+/// Charged bytes for one historical frame in the per-segment history metadata.
+/// Covers its timestamp-index entry, its pointer in `by_key`, and the amortized
+/// per-key map/Vec overhead. Calibrated against measured heap usage with 10%
+/// updates/tombstones (~261-278 bytes/frame) and rounded up.
+pub const HISTORY_FRAME_BYTES: u64 = 288;
 
 /// Decode the fixed 26-byte on-disk frame header.
 ///
@@ -4979,18 +5003,60 @@ impl StorageEngine {
         self.scan_segment_frames(max_records, Some(stream_name), false, true)
     }
 
+    fn add_history_charges(&self, charges: &HashMap<Vec<String>, u64>) {
+        let mut total = 0u64;
+        for (namespace, bytes) in charges {
+            total += *bytes;
+            let counter = self.namespace_counter(namespace);
+            let _ = counter.try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+                Some(value.saturating_add(*bytes))
+            });
+        }
+        if total > 0 {
+            self.index_ram_bytes.fetch_add(total, Ordering::SeqCst);
+        }
+    }
+
+    fn subtract_history_charges(&self, charges: &HashMap<Vec<String>, u64>) {
+        let mut total = 0u64;
+        for (namespace, bytes) in charges {
+            total += *bytes;
+            let counter = self.namespace_counter(namespace);
+            let _ = counter.try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+                Some(value.saturating_sub(*bytes))
+            });
+        }
+        if total > 0 {
+            let _ = self
+                .index_ram_bytes
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+                    Some(value.saturating_sub(total))
+                });
+        }
+    }
+
     /// Rebuild the in-memory history metadata for every segment on disk.
     fn rebuild_history_metadata(&self) -> crate::error::Result<()> {
-        let mut map = self.history_segments.write().unwrap();
-        map.clear();
-        drop(map);
-        self.ensure_history_metadata()
+        let mut old_charges: HashMap<Vec<String>, u64> = HashMap::new();
+        {
+            let mut map = self.history_segments.write().unwrap();
+            for meta in map.values() {
+                add_history_meta_charges(meta, &mut old_charges);
+            }
+            map.clear();
+        }
+        self.subtract_history_charges(&old_charges);
+        self.ensure_history_metadata_inner(true)
     }
 
     /// Refresh per-segment history metadata: drop entries for removed segments
     /// and rebuild entries whose file is new or changed. Only files whose
     /// fingerprint differs are scanned.
     fn ensure_history_metadata(&self) -> crate::error::Result<()> {
+        self.ensure_history_metadata_inner(false)
+    }
+
+    fn ensure_history_metadata_inner(&self, from_open: bool) -> crate::error::Result<()> {
         let mut files = Vec::new();
         for entry in fs::read_dir(&self.data_dir).map_err(LivenError::Io)? {
             let entry = entry.map_err(LivenError::Io)?;
@@ -5030,10 +5096,48 @@ impl StorageEngine {
                 let meta = self.read_segment_history_meta(segment_id, &path, file_len)?;
                 built.push((segment_id, meta));
             }
+            let built_ids: HashSet<u64> = built.iter().map(|(id, _)| *id).collect();
             let mut map = self.history_segments.write().unwrap();
+            let mut old_charges: HashMap<Vec<String>, u64> = HashMap::new();
+            for (id, meta) in map.iter() {
+                if !present.contains(id) || built_ids.contains(id) {
+                    add_history_meta_charges(meta, &mut old_charges);
+                }
+            }
+            let mut new_charges: HashMap<Vec<String>, u64> = HashMap::new();
+            for (_, meta) in &built {
+                add_history_meta_charges(meta, &mut new_charges);
+            }
+            let old_total: u64 = old_charges.values().sum();
+            let new_total: u64 = new_charges.values().sum();
+            let projected = self
+                .index_ram_bytes
+                .load(Ordering::SeqCst)
+                .saturating_sub(old_total)
+                .saturating_add(new_total);
+            if from_open
+                && self.recovery_mode == RecoveryMode::Strict
+                && projected > self.max_index_ram_bytes
+            {
+                return Err(create_index_ram_limit_error(
+                    self.max_index_ram_bytes,
+                    projected,
+                ));
+            }
+            self.subtract_history_charges(&old_charges);
+            self.add_history_charges(&new_charges);
             map.retain(|id, _| present.contains(id));
             for (id, meta) in built {
                 map.insert(id, meta);
+            }
+            drop(map);
+            if projected > self.max_index_ram_bytes {
+                let needed_mb = projected.div_ceil(1024 * 1024).max(1);
+                warn!(
+                    "index RAM limit exceeded including history metadata: {} bytes used of {} allowed. Loaded anyway; new keys will be rejected until usage drops or the limit is raised. Set limits.max_index_ram_mb to at least {} to clear this.",
+                    projected, self.max_index_ram_bytes, needed_mb
+                );
+                self.index_high_water_reached.store(true, Ordering::SeqCst);
             }
         }
         Ok(())
@@ -7341,6 +7445,7 @@ fn execute_batch_append(
     // path; this runs on the single flusher thread, so concurrent writers cannot
     // overshoot by racing a stale `index_ram_bytes` read.
     let mut projected_new_bytes = 0u64;
+    let mut projected_history_bytes = 0u64;
     let mut batch_new_keys: HashSet<IndexKey> = HashSet::new();
     let mut high_water_logged = false;
     // Per-namespace projected new bytes within this batch, keyed by counter ptr.
@@ -7359,14 +7464,18 @@ fn execute_batch_append(
                     is_tombstone,
                     response_tx,
                 } => {
+                    let history_size = HISTORY_FRAME_BYTES;
                     if !*is_tombstone {
                         let index_key = IndexKey::new(namespace, stream_name, key.as_bytes())?;
                         let is_new = !skipmap.contains_key(&index_key)
                             && !batch_new_keys.contains(&index_key);
                         if is_new {
                             let size = primary_charge(&index_key) + TIMESTAMP_INDEX_NODE_BYTES;
-                            let projected =
-                                index_ram_bytes.load(Ordering::SeqCst) + projected_new_bytes + size;
+                            let projected = index_ram_bytes.load(Ordering::SeqCst)
+                                + projected_new_bytes
+                                + projected_history_bytes
+                                + size
+                                + history_size;
                             if projected > max_index_ram_bytes {
                                 let _ = response_tx.send(Err(ring_buffer::AckError::IndexRam {
                                     max_bytes: max_index_ram_bytes,
@@ -7381,7 +7490,7 @@ fn execute_batch_append(
                                 ns_ram,
                                 namespace,
                                 &mut projected_ns_bytes,
-                                size,
+                                size + history_size,
                             ) {
                                 let _ = response_tx.send(Err(ring_buffer::AckError::IndexRam {
                                     max_bytes,
@@ -7391,20 +7500,29 @@ fn execute_batch_append(
                                 }));
                                 continue;
                             }
-                            if projected >= high_water_bytes
-                                && !high_water_reached.swap(true, Ordering::SeqCst)
-                            {
-                                if !high_water_logged {
-                                    warn!(
-                                        "index RAM high-water mark reached: {} of {} bytes",
-                                        projected, max_index_ram_bytes
-                                    );
-                                    high_water_logged = true;
-                                }
-                            }
                             projected_new_bytes += size;
                             batch_new_keys.insert(index_key);
+                        } else {
+                            let ns_key = Arc::as_ptr(ns_ram) as usize;
+                            *projected_ns_bytes.entry(ns_key).or_insert(0) += history_size;
                         }
+                    } else {
+                        let ns_key = Arc::as_ptr(ns_ram) as usize;
+                        *projected_ns_bytes.entry(ns_key).or_insert(0) += history_size;
+                    }
+                    projected_history_bytes += history_size;
+                    let projected_total = index_ram_bytes.load(Ordering::SeqCst)
+                        + projected_new_bytes
+                        + projected_history_bytes;
+                    if projected_total >= high_water_bytes
+                        && !high_water_reached.swap(true, Ordering::SeqCst)
+                        && !high_water_logged
+                    {
+                        warn!(
+                            "index RAM high-water mark reached: {} of {} bytes",
+                            projected_total, max_index_ram_bytes
+                        );
+                        high_water_logged = true;
                     }
 
                     let seq_id = current_seq;
@@ -7482,13 +7600,17 @@ fn execute_batch_append(
                     value,
                     response_tx,
                 } => {
+                    let history_size = HISTORY_FRAME_BYTES;
                     let index_key = IndexKey::new(namespace, stream_name, key.as_bytes())?;
                     let is_new =
                         !skipmap.contains_key(&index_key) && !batch_new_keys.contains(&index_key);
                     if is_new {
                         let size = primary_charge(&index_key) + TIMESTAMP_INDEX_NODE_BYTES;
-                        let projected =
-                            index_ram_bytes.load(Ordering::SeqCst) + projected_new_bytes + size;
+                        let projected = index_ram_bytes.load(Ordering::SeqCst)
+                            + projected_new_bytes
+                            + projected_history_bytes
+                            + size
+                            + history_size;
                         if projected > max_index_ram_bytes {
                             let _ = response_tx.send(Err(ring_buffer::AckError::IndexRam {
                                 max_bytes: max_index_ram_bytes,
@@ -7503,7 +7625,7 @@ fn execute_batch_append(
                             ns_ram,
                             namespace,
                             &mut projected_ns_bytes,
-                            size,
+                            size + history_size,
                         ) {
                             let _ = response_tx.send(Err(ring_buffer::AckError::IndexRam {
                                 max_bytes,
@@ -7513,19 +7635,25 @@ fn execute_batch_append(
                             }));
                             continue;
                         }
-                        if projected >= high_water_bytes
-                            && !high_water_reached.swap(true, Ordering::SeqCst)
-                        {
-                            if !high_water_logged {
-                                warn!(
-                                    "index RAM high-water mark reached: {} of {} bytes",
-                                    projected, max_index_ram_bytes
-                                );
-                                high_water_logged = true;
-                            }
-                        }
                         projected_new_bytes += size;
                         batch_new_keys.insert(index_key);
+                    } else {
+                        let ns_key = Arc::as_ptr(ns_ram) as usize;
+                        *projected_ns_bytes.entry(ns_key).or_insert(0) += history_size;
+                    }
+                    projected_history_bytes += history_size;
+                    let projected_total = index_ram_bytes.load(Ordering::SeqCst)
+                        + projected_new_bytes
+                        + projected_history_bytes;
+                    if projected_total >= high_water_bytes
+                        && !high_water_reached.swap(true, Ordering::SeqCst)
+                        && !high_water_logged
+                    {
+                        warn!(
+                            "index RAM high-water mark reached: {} of {} bytes",
+                            projected_total, max_index_ram_bytes
+                        );
+                        high_water_logged = true;
                     }
 
                     let seq_id = current_seq;
@@ -7588,6 +7716,23 @@ fn execute_batch_append(
                     keys,
                     response_tx,
                 } => {
+                    let history_size = keys.len() as u64 * HISTORY_FRAME_BYTES;
+                    let ns_key = Arc::as_ptr(ns_ram) as usize;
+                    *projected_ns_bytes.entry(ns_key).or_insert(0) += history_size;
+                    projected_history_bytes += history_size;
+                    let projected_total = index_ram_bytes.load(Ordering::SeqCst)
+                        + projected_new_bytes
+                        + projected_history_bytes;
+                    if projected_total >= high_water_bytes
+                        && !high_water_reached.swap(true, Ordering::SeqCst)
+                        && !high_water_logged
+                    {
+                        warn!(
+                            "index RAM high-water mark reached: {} of {} bytes",
+                            projected_total, max_index_ram_bytes
+                        );
+                        high_water_logged = true;
+                    }
                     let mut count = 0;
                     for key in keys {
                         let seq_id = current_seq;
@@ -7712,13 +7857,18 @@ fn execute_batch_append(
                 } => {
                     // Validate the whole batch before writing any frame. If one
                     // new key does not fit, reject all of it atomically.
-                    let mut projected =
-                        index_ram_bytes.load(Ordering::SeqCst) + projected_new_bytes;
+                    let history_size = records.len() as u64 * HISTORY_FRAME_BYTES;
+                    let mut projected = index_ram_bytes.load(Ordering::SeqCst)
+                        + projected_new_bytes
+                        + projected_history_bytes
+                        + history_size;
                     let ns_key = Arc::as_ptr(ns_ram) as usize;
                     let mut ns_projected = ns_ram.load(Ordering::SeqCst)
-                        + projected_ns_bytes.get(&ns_key).copied().unwrap_or(0);
+                        + projected_ns_bytes.get(&ns_key).copied().unwrap_or(0)
+                        + history_size;
                     let ns_quota_val = ns_quota.load(Ordering::SeqCst);
                     let mut local_new: HashSet<IndexKey> = HashSet::new();
+                    let mut added_live_bytes = 0u64;
                     let mut offending: Option<(String, u64, bool)> = None;
                     for (stream_name, key, _) in records.iter() {
                         let index_key = IndexKey::new(namespace, stream_name, key.as_bytes())?;
@@ -7739,6 +7889,7 @@ fn execute_batch_append(
                         }
                         projected += size;
                         ns_projected += size;
+                        added_live_bytes += size;
                         local_new.insert(index_key);
                     }
                     if let Some((key, current_bytes, ns_over)) = offending {
@@ -7754,10 +7905,23 @@ fn execute_batch_append(
                         }));
                         continue 'entries;
                     }
-                    projected_new_bytes =
-                        projected.saturating_sub(index_ram_bytes.load(Ordering::SeqCst));
+                    projected_new_bytes += added_live_bytes;
+                    projected_history_bytes += history_size;
                     projected_ns_bytes.insert(ns_key, ns_projected);
                     batch_new_keys.extend(local_new);
+                    let projected_total = index_ram_bytes.load(Ordering::SeqCst)
+                        + projected_new_bytes
+                        + projected_history_bytes;
+                    if projected_total >= high_water_bytes
+                        && !high_water_reached.swap(true, Ordering::SeqCst)
+                        && !high_water_logged
+                    {
+                        warn!(
+                            "index RAM high-water mark reached: {} of {} bytes",
+                            projected_total, max_index_ram_bytes
+                        );
+                        high_water_logged = true;
+                    }
 
                     let mut count = 0;
                     for (stream_name, key, value) in records {
@@ -8065,7 +8229,14 @@ fn execute_batch_append(
                         if let Some(prev) = previous {
                             derived.on_tombstone(&index_key, &stream_prefix, prev);
                         }
-                        record_history_frame(history_segments, segment_id, &index_key, pointer);
+                        record_history_frame(
+                            history_segments,
+                            index_ram_bytes,
+                            &ns_ram,
+                            segment_id,
+                            &index_key,
+                            pointer,
+                        );
                     } else {
                         skipmap.insert(index_key.clone(), pointer);
                         if previous.is_none() {
@@ -8073,7 +8244,14 @@ fn execute_batch_append(
                             ns_ram.fetch_add(node_overhead, Ordering::SeqCst);
                         }
                         derived.on_append(&index_key, &stream_prefix, previous, pointer);
-                        record_history_frame(history_segments, segment_id, &index_key, pointer);
+                        record_history_frame(
+                            history_segments,
+                            index_ram_bytes,
+                            &ns_ram,
+                            segment_id,
+                            &index_key,
+                            pointer,
+                        );
                     }
 
                     let _ = broadcast_tx.send(record.clone());
@@ -8110,7 +8288,14 @@ fn execute_batch_append(
                         ns_ram.fetch_add(node_overhead, Ordering::SeqCst);
                     }
                     derived.on_append(&index_key, &stream_prefix, previous, pointer);
-                    record_history_frame(history_segments, segment_id, &index_key, pointer);
+                    record_history_frame(
+                        history_segments,
+                        index_ram_bytes,
+                        &ns_ram,
+                        segment_id,
+                        &index_key,
+                        pointer,
+                    );
 
                     let _ = broadcast_tx.send(record.clone());
                     let _ = response_tx.send(Ok(record));
@@ -8150,7 +8335,14 @@ fn execute_batch_append(
                             if let Some(prev) = previous {
                                 derived.on_tombstone(&index_key, &stream_prefix, prev);
                             }
-                            record_history_frame(history_segments, segment_id, &index_key, pointer);
+                            record_history_frame(
+                                history_segments,
+                                index_ram_bytes,
+                                &ns_ram,
+                                segment_id,
+                                &index_key,
+                                pointer,
+                            );
                         } else {
                             skipmap.insert(index_key.clone(), pointer);
                             if previous.is_none() {
@@ -8158,7 +8350,14 @@ fn execute_batch_append(
                                 ns_ram.fetch_add(node_overhead, Ordering::SeqCst);
                             }
                             derived.on_append(&index_key, &stream_prefix, previous, pointer);
-                            record_history_frame(history_segments, segment_id, &index_key, pointer);
+                            record_history_frame(
+                                history_segments,
+                                index_ram_bytes,
+                                &ns_ram,
+                                segment_id,
+                                &index_key,
+                                pointer,
+                            );
                         }
 
                         let _ = broadcast_tx.send(record.clone());

@@ -12,7 +12,7 @@
 use liven::Liven;
 use liven::executor::execute_query;
 use liven::parser::parse_query;
-use liven::storage::StorageEngine;
+
 use liven::types::{DataValue, Query, Record};
 use std::sync::atomic::Ordering;
 use tempfile::TempDir;
@@ -169,7 +169,12 @@ fn live_scan_reads_only_target_stream_frames() {
         .prefix("liven_liveview_frames_")
         .tempdir()
         .expect("tempdir");
-    let engine = StorageEngine::new(dir.path(), 64 * 1024 * 1024).unwrap();
+    // Live keys plus per-frame history metadata need more than the 16 MiB default.
+    let engine = liven::storage::StorageOptions::new(dir.path())
+        .segment_size(64 * 1024 * 1024)
+        .max_index_ram_bytes(64 * 1024 * 1024)
+        .open()
+        .unwrap();
 
     // 500 records in the target stream.
     let target: Vec<(String, String, DataValue)> = (0..500)
