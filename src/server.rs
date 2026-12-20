@@ -1092,7 +1092,7 @@ pub async fn run_server(
                                         }
                                     } else {
                                         let records = match parse_query(&query_str) {
-                                            Ok(query) => match execute_query(&engine_client, &query) {
+                                            Ok(query) => match crate::executor::execute_query_for_access(&engine_client, &query, &access) {
                                                 Ok(records) => {
                                                     records.into_iter().filter(|rec| {
                                                         allowed_tags.is_empty() || allowed_tags.contains(&(rec.type_tag as u32))
@@ -1446,11 +1446,11 @@ async fn handle_socket(
         }
     });
 
-    let (query_tx, mut query_rx) = tokio::sync::mpsc::channel::<String>(5);
+    let (query_tx, mut query_rx) = tokio::sync::mpsc::channel::<(String, AccessPolicy)>(5);
     let engine_query = state.engine.clone();
 
     tokio::spawn(async move {
-        while let Some(query_str) = query_rx.recv().await {
+        while let Some((query_str, query_access)) = query_rx.recv().await {
             let query_trimmed = query_str.trim();
             let is_tail = (query_trimmed.starts_with("tail(\"") && query_trimmed.ends_with("\")"))
                 || (query_trimmed.starts_with("tail('") && query_trimmed.ends_with("')"));
@@ -1495,6 +1495,34 @@ async fn handle_socket(
                             }
                         }
                     }
+                    Ok(Query::ListStreams) => match crate::executor::execute_query_for_access(
+                        &engine_query,
+                        &Query::ListStreams,
+                        &query_access,
+                    ) {
+                        Ok(records) => {
+                            for record in records {
+                                let resp = WsResponse::QueryResult { data: record };
+                                if let Ok(msg_str) = serde_json::to_string(&resp) {
+                                    let mut sender_guard = sender_for_query.lock().await;
+                                    if sender_guard.send(Message::Text(msg_str)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let wire_err = WireError::from_liven(&e);
+                            let resp = WsResponse::Error {
+                                code: Some(wire_err.code),
+                                message: wire_err.message,
+                            };
+                            if let Ok(msg_str) = serde_json::to_string(&resp) {
+                                let mut sender_guard = sender_for_query.lock().await;
+                                let _ = sender_guard.send(Message::Text(msg_str)).await;
+                            }
+                        }
+                    },
                     Ok(_) => match parse_pipeline(&query_str) {
                         Ok(stages) => {
                             let stream = execute_query_stream(engine_query.clone(), stages);
@@ -1579,7 +1607,7 @@ async fn handle_socket(
                                             let _ = sender_guard.send(Message::Text(msg_str)).await;
                                         }
                                     } else {
-                                        let _ = query_tx.send(query).await;
+                                        let _ = query_tx.send((query, access.clone())).await;
                                     }
                                 }
                                 WsRequest::Ping => {
@@ -2417,55 +2445,57 @@ async fn query_handler(
     // Server only supports JSON format (accept header ignored)
 
     match parse_query(&payload.query) {
-        Ok(query) => match execute_query(&state.engine, &query) {
-            Ok(results) => {
-                let mut export_format = None;
-                if let Query::Pipeline(ref stages) = query {
-                    for stage in stages {
-                        if let PipelineStage::Export { format } = stage {
-                            export_format = Some(*format);
-                            break;
+        Ok(query) => {
+            match crate::executor::execute_query_for_access(&state.engine, &query, &access) {
+                Ok(results) => {
+                    let mut export_format = None;
+                    if let Query::Pipeline(ref stages) = query {
+                        for stage in stages {
+                            if let PipelineStage::Export { format } = stage {
+                                export_format = Some(*format);
+                                break;
+                            }
                         }
                     }
-                }
 
-                if let Some(fmt) = export_format {
-                    // Server only supports JSONL format for exports
-                    if fmt != ExportFormat::Jsonl {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            slide_headers.clone(),
-                            format!(
-                                "Server only supports JSONL export format, but got: {:?}",
-                                fmt
-                            ),
-                        )
-                            .into_response();
-                    }
-
-                    let mut out = String::new();
-                    for r in results {
-                        if let Ok(s) = serde_json::to_string(&r) {
-                            out.push_str(&s);
-                            out.push('\n');
+                    if let Some(fmt) = export_format {
+                        // Server only supports JSONL format for exports
+                        if fmt != ExportFormat::Jsonl {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                slide_headers.clone(),
+                                format!(
+                                    "Server only supports JSONL export format, but got: {:?}",
+                                    fmt
+                                ),
+                            )
+                                .into_response();
                         }
-                    }
-                    let mut res_headers = slide_headers.clone();
-                    res_headers.insert(
-                        header::CONTENT_TYPE,
-                        header::HeaderValue::from_static("text/plain"),
-                    );
-                    return (StatusCode::OK, res_headers, out).into_response();
-                }
 
-                (StatusCode::OK, slide_headers, Json(results)).into_response()
+                        let mut out = String::new();
+                        for r in results {
+                            if let Ok(s) = serde_json::to_string(&r) {
+                                out.push_str(&s);
+                                out.push('\n');
+                            }
+                        }
+                        let mut res_headers = slide_headers.clone();
+                        res_headers.insert(
+                            header::CONTENT_TYPE,
+                            header::HeaderValue::from_static("text/plain"),
+                        );
+                        return (StatusCode::OK, res_headers, out).into_response();
+                    }
+
+                    (StatusCode::OK, slide_headers, Json(results)).into_response()
+                }
+                Err(e) => wire_error_response(
+                    StatusCode::BAD_REQUEST,
+                    WireError::from_liven(&e),
+                    slide_headers,
+                ),
             }
-            Err(e) => wire_error_response(
-                StatusCode::BAD_REQUEST,
-                WireError::from_liven(&e),
-                slide_headers,
-            ),
-        },
+        }
         Err(e) => wire_error_response(
             StatusCode::BAD_REQUEST,
             WireError::new("parse_error", format!("Parser error: {}", e)),
@@ -2478,12 +2508,13 @@ async fn list_streams_handler(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let (_user_id, role, _rules, slide_headers) = match validate_session_and_slide(&state, &headers)
+    let (_user_id, role, rules, slide_headers) = match validate_session_and_slide(&state, &headers)
     {
         Ok(res) => res,
         Err(status) => return status.into_response(),
     };
 
+    let access = AccessPolicy::from_role(&role, &rules);
     let capabilities = crate::server::capabilities_for_role(&role);
     if capabilities & crate::security::CAP_READ == 0 {
         return wire_error_response(
@@ -2496,7 +2527,12 @@ async fn list_streams_handler(
         );
     }
 
-    let streams = state.engine.list_streams();
+    let streams: Vec<String> = state
+        .engine
+        .list_streams()
+        .into_iter()
+        .filter(|stream| access.allows_stream(stream, crate::security::CAP_READ))
+        .collect();
     (StatusCode::OK, slide_headers, Json(streams)).into_response()
 }
 

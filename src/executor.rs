@@ -266,6 +266,27 @@ pub fn authorize_stream(
     authorize_stream_access(stream, required, access)
 }
 
+/// Authorize and execute a query, filtering `streams()` output to streams the
+/// caller can read.
+pub fn execute_query_for_access(
+    engine: &StorageEngine,
+    query: &Query,
+    access: &crate::security::AccessPolicy,
+) -> crate::error::Result<Vec<Record>> {
+    authorize_query(query, access)?;
+    let mut records = execute_query(engine, query)?;
+    if matches!(query, Query::ListStreams) {
+        records.retain(|record| {
+            let stream = match &record.value {
+                DataValue::String(s) => s.as_str(),
+                _ => record.key.as_str(),
+            };
+            access.allows_stream(stream, crate::security::CAP_READ)
+        });
+    }
+    Ok(records)
+}
+
 /// Finite state machine for ordered event pattern detection within a time window.
 /// Processes records sequentially and emits the record that completes each sequence.
 pub struct SequenceMatcher {

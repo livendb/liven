@@ -2,7 +2,7 @@
 //! streams, memory commands, admin bypass and transport-level error parity.
 
 use liven::error::LivenError;
-use liven::executor::{authorize_query, authorize_query_str};
+use liven::executor::{authorize_query, authorize_query_str, execute_query_for_access};
 use liven::security::{
     AccessPolicy, CAP_DELETE, CAP_INSERT, CAP_NONE, CAP_READ, CAP_ROOT, StreamRule,
     normalize_stream_rules, normalize_stream_rules_for_role,
@@ -122,6 +122,65 @@ fn rules_never_widen_role_capabilities() {
             .is_err()
     );
     assert!(normalize_stream_rules_for_role("admin", &ro_rules).is_ok());
+}
+
+#[test]
+fn stream_list_is_filtered_by_read_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = liven::storage::StorageOptions::new(dir.path())
+        .max_index_ram_bytes(64 * 1024 * 1024)
+        .open()
+        .unwrap();
+    for stream in ["memories-1", "memories-2", "orders", "secret"] {
+        engine
+            .append(
+                stream,
+                "k",
+                liven::types::DataValue::String("v".into()),
+                false,
+            )
+            .unwrap();
+    }
+
+    let names = |records: Vec<liven::types::Record>| {
+        let mut names: Vec<String> = records
+            .into_iter()
+            .map(|r| match r.value {
+                liven::types::DataValue::String(s) => s,
+                _ => r.key.to_string(),
+            })
+            .collect();
+        names.sort();
+        names
+    };
+
+    // memories-* is readable; orders only has insert; secret has no rule.
+    let restricted = AccessPolicy::from_role(
+        "write-delete",
+        &normalized(&[
+            rule("memories-*", &["read", "insert"]),
+            rule("orders", &["insert"]),
+        ]),
+    );
+    let restricted_list =
+        execute_query_for_access(&engine, &Query::ListStreams, &restricted).unwrap();
+    assert_eq!(names(restricted_list), vec!["memories-1", "memories-2"]);
+
+    // No rules: read-only role sees everything as before.
+    let no_rules = AccessPolicy::from_role("read-only", &[]);
+    let all = execute_query_for_access(&engine, &Query::ListStreams, &no_rules).unwrap();
+    assert_eq!(
+        names(all),
+        vec!["memories-1", "memories-2", "orders", "secret"]
+    );
+
+    // Admin sees everything even with restrictive rules.
+    let admin = AccessPolicy::from_role("admin", &normalized(&[rule("memories-*", &["read"])]));
+    let all_admin = execute_query_for_access(&engine, &Query::ListStreams, &admin).unwrap();
+    assert_eq!(
+        names(all_admin),
+        vec!["memories-1", "memories-2", "orders", "secret"]
+    );
 }
 
 #[test]
@@ -392,6 +451,7 @@ mod server_tests {
 
     const ADMIN_KEY: &str = "admin-key-for-access-control-tests-0123456789abcdef";
     const AGENT_KEY: &str = "agent-key-for-access-control-tests-fedcba9876543210";
+    const UNRESTRICTED_KEY: &str = "unrestricted-key-access-control-tests-1234567890";
 
     fn free_port() -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -921,6 +981,170 @@ mod server_tests {
             status == 401 || status == 403,
             "stale session should be rejected, got {status}"
         );
+
+        let _ = fs::remove_dir_all(dir.path());
+    }
+
+    fn record_keys(records: &[serde_json::Value]) -> Vec<String> {
+        let mut keys: Vec<String> = records
+            .iter()
+            .map(|r| r["key"].as_str().unwrap_or_default().to_string())
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    async fn ws_list_streams(ui_port: u16, session: &str) -> Vec<String> {
+        let mut ws = ws_connect(ui_port, session).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        ws_send_text(&mut ws, r#"{"type":"query","query":"streams()"}"#).await;
+        // A follow-up query that fails in the task marks the end of the list.
+        ws_send_text(&mut ws, r#"{"type":"query","query":"status()"}"#).await;
+        let mut keys = Vec::new();
+        let result = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let Some(text) = ws_read_text(&mut ws).await else {
+                    break;
+                };
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                match val["type"].as_str() {
+                    Some("query_result") => {
+                        if let Some(key) = val["data"]["key"].as_str() {
+                            keys.push(key.to_string());
+                        }
+                    }
+                    Some("error") => break,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        result.expect("websocket list timeout");
+        keys.sort();
+        keys
+    }
+
+    #[tokio::test]
+    async fn stream_lists_are_filtered_on_rest_native_and_websocket() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_port = free_port();
+        let ui_port = loop {
+            let p = free_port();
+            if p != db_port {
+                break p;
+            }
+        };
+        let config = config_for(dir.path(), db_port, ui_port);
+        let engine = Arc::new(StorageEngine::new(dir.path(), 1024 * 1024).unwrap());
+        let admin_rec = key_record("admin", "admin", ADMIN_KEY, Vec::new());
+        let agent_rec = key_record(
+            "agent",
+            "write-delete",
+            AGENT_KEY,
+            normalized(&[rule("memories-*", &["read", "insert", "delete"])]),
+        );
+        let unrestricted_rec =
+            key_record("unrestricted", "write-delete", UNRESTRICTED_KEY, Vec::new());
+        for rec in [&admin_rec, &agent_rec, &unrestricted_rec] {
+            engine
+                .append(
+                    "auth_keys",
+                    &rec.key_id,
+                    DataValue::String(serde_json::to_string(rec).unwrap()),
+                    false,
+                )
+                .unwrap();
+        }
+        for stream in ["memories-1", "memories-2", "other-1", "secret"] {
+            engine
+                .append(stream, "seed", DataValue::String("v".into()), false)
+                .unwrap();
+        }
+
+        let engine_clone = engine.clone();
+        let config_clone = config.clone();
+        tokio::spawn(async move {
+            let _ = run_server(engine_clone, config_clone, true).await;
+        });
+        for port in [db_port, ui_port] {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        let admin_session = login(ui_port, ADMIN_KEY).await;
+        let agent_session = login(ui_port, AGENT_KEY).await;
+        let unrestricted_session = login(ui_port, UNRESTRICTED_KEY).await;
+        let all_streams = vec!["auth_keys", "memories-1", "memories-2", "other-1", "secret"];
+        let restricted_streams = vec!["memories-1", "memories-2"];
+
+        for (session, expected) in [
+            (&agent_session, &restricted_streams[..]),
+            (&unrestricted_session, &all_streams[..]),
+            (&admin_session, &all_streams[..]),
+        ] {
+            // REST /api/streams
+            let (status, _, body) = send_http(
+                ui_port,
+                "GET",
+                "/api/streams",
+                vec![("cookie".into(), format!("liven_session={session}"))],
+                None,
+            )
+            .await;
+            assert_eq!(status, 200, "GET /api/streams failed: {body}");
+            let mut rest_streams: Vec<String> = serde_json::from_str(&body).unwrap();
+            rest_streams.sort();
+            assert_eq!(rest_streams, expected);
+
+            // REST /api/query streams()
+            let (status, _, body) = send_http(
+                ui_port,
+                "POST",
+                "/api/query",
+                vec![
+                    ("cookie".into(), format!("liven_session={session}")),
+                    ("content-type".into(), "application/json".into()),
+                ],
+                Some(r#"{"query":"streams()"}"#),
+            )
+            .await;
+            assert_eq!(status, 200, "REST streams() failed: {body}");
+            let records: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+            assert_eq!(record_keys(&records), expected);
+
+            // WebSocket streams()
+            let ws_streams = ws_list_streams(ui_port, session).await;
+            assert_eq!(ws_streams, expected);
+        }
+
+        // Native TCP streams()
+        for (raw_key, expected) in [
+            (AGENT_KEY, &restricted_streams[..]),
+            (UNRESTRICTED_KEY, &all_streams[..]),
+            (ADMIN_KEY, &all_streams[..]),
+        ] {
+            let addr = format!("127.0.0.1:{db_port}?auth_key={raw_key}");
+            let mut client = LivenClient::connect_with_auth_mode(&addr, "list-test", "auth_key")
+                .await
+                .expect("native connect");
+            let records = client.query("streams()").await.expect("native streams()");
+            let mut names: Vec<String> = records
+                .into_iter()
+                .map(|r| match r.value {
+                    DataValue::String(s) => s,
+                    _ => r.key.to_string(),
+                })
+                .collect();
+            names.sort();
+            assert_eq!(names, expected);
+        }
 
         let _ = fs::remove_dir_all(dir.path());
     }
