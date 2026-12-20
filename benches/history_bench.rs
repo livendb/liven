@@ -48,7 +48,7 @@ fn parse_args() -> Result<Args, String> {
                 args.runs = iter
                     .next()
                     .ok_or("--runs needs a value")?
-                    .parse()
+                    .parse::<usize>()
                     .map_err(|e: std::num::ParseIntError| e.to_string())?
                     .max(1)
             }
@@ -113,7 +113,8 @@ fn build_engine(records: usize, streams: usize) -> (StorageEngine, tempfile::Tem
     {
         options = options.sync_mode("never");
     }
-    let engine = options.open().expect("open engine");
+    let mut engine = options.open().expect("open engine");
+    engine.set_max_scan_results(usize::MAX);
 
     let hot_versions = 50usize.min((records / streams).max(1));
     let split_at = records - (records / 10).max(1);
