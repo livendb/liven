@@ -5,7 +5,7 @@ use liven::error::LivenError;
 use liven::executor::{authorize_query, authorize_query_str};
 use liven::security::{
     AccessPolicy, CAP_DELETE, CAP_INSERT, CAP_NONE, CAP_READ, CAP_ROOT, StreamRule,
-    normalize_stream_rules,
+    normalize_stream_rules, normalize_stream_rules_for_role,
 };
 use liven::types::{PipelineStage, Query};
 
@@ -86,6 +86,42 @@ fn exact_and_prefix_rules_union_capabilities_and_deny_others() {
         assert_eq!(denial(&err), "permission_denied");
         assert_eq!(err.to_string(), "permission denied for stream `secret`");
     }
+}
+
+#[test]
+fn rules_never_widen_role_capabilities() {
+    // read-only role with a rule asking for insert/delete: effective is read only.
+    let ro_rules = normalized(&[rule("memories-*", &["read", "insert", "delete"])]);
+    let ro = AccessPolicy::from_role("read-only", &ro_rules);
+    assert!(authorize_query(&read_query("memories-1"), &ro).is_ok());
+    let err = authorize_query(&insert_query("memories-1"), &ro).unwrap_err();
+    assert_eq!(denial(&err), "permission_denied");
+    let err = authorize_query(&delete_query("memories-1"), &ro).unwrap_err();
+    assert_eq!(denial(&err), "permission_denied");
+    let err = normalize_stream_rules_for_role("read-only", &ro_rules).unwrap_err();
+    assert!(err.contains("does not have"), "{err}");
+
+    // write role (read+insert) with a read-only rule on orders: read only orders.
+    let write_rules = normalized(&[rule("orders", &["read"])]);
+    let write = AccessPolicy::from_role("write", &write_rules);
+    assert!(authorize_query(&read_query("orders"), &write).is_ok());
+    let err = authorize_query(&insert_query("orders"), &write).unwrap_err();
+    assert_eq!(denial(&err), "permission_denied");
+    assert!(authorize_query(&read_query("other"), &write).is_err());
+
+    // A rule may only list capabilities the role has.
+    assert!(
+        normalize_stream_rules_for_role(
+            "write",
+            &normalized(&[rule("orders", &["read", "insert"])])
+        )
+        .is_ok()
+    );
+    assert!(
+        normalize_stream_rules_for_role("write", &normalized(&[rule("orders", &["delete"])]))
+            .is_err()
+    );
+    assert!(normalize_stream_rules_for_role("admin", &ro_rules).is_ok());
 }
 
 #[test]
@@ -745,6 +781,46 @@ mod server_tests {
         let created: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(created["stream_rules"][0]["stream"], "memories-*");
         let created_raw = created["raw_key"].as_str().unwrap();
+
+        // A rule cannot grant a capability the role lacks.
+        let bad_create = serde_json::json!({
+            "key_id": "bad-rule-key",
+            "role": "read-only",
+            "stream_rules": [{"stream": "memories-*", "capabilities": ["read", "insert"]}]
+        })
+        .to_string();
+        let (status, _, body) = send_http(
+            ui_port,
+            "POST",
+            "/api/system/auth/keys",
+            vec![
+                ("cookie".into(), format!("liven_session={admin_session}")),
+                ("content-type".into(), "application/json".into()),
+            ],
+            Some(&bad_create),
+        )
+        .await;
+        assert_eq!(status, 400, "widening rule must be rejected: {body}");
+        assert!(body.contains("does not have"), "unexpected body: {body}");
+
+        // Downgrading a role so an existing rule exceeds the new role is rejected too.
+        let downgrade_body = serde_json::json!({
+            "key_id": "created-agent",
+            "role": "read-only"
+        })
+        .to_string();
+        let (status, _, body) = send_http(
+            ui_port,
+            "POST",
+            "/api/system/auth/keys/role",
+            vec![
+                ("cookie".into(), format!("liven_session={admin_session}")),
+                ("content-type".into(), "application/json".into()),
+            ],
+            Some(&downgrade_body),
+        )
+        .await;
+        assert_eq!(status, 400, "downgrade exceeding rules must fail: {body}");
 
         let created_addr = format!("127.0.0.1:{db_port}?auth_key={created_raw}");
         let mut created_client =

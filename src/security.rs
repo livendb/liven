@@ -221,12 +221,41 @@ pub fn normalize_stream_rules(rules: &[StreamRule]) -> Result<Vec<StreamRule>, S
     Ok(out)
 }
 
+/// Validate and normalize stream rules for a key with `role`, rejecting any
+/// rule that claims a capability the role does not have.
+pub fn normalize_stream_rules_for_role(
+    role: &str,
+    rules: &[StreamRule],
+) -> Result<Vec<StreamRule>, String> {
+    let normalized = normalize_stream_rules(rules)?;
+    let role_caps = capabilities_for_role(role);
+    for rule in &normalized {
+        let missing = rule.capability_mask() & !role_caps;
+        if missing != 0 {
+            let mut names = Vec::new();
+            for name in ["read", "insert", "delete"] {
+                if capability_bit(name).is_some_and(|bit| missing & bit != 0) {
+                    names.push(name);
+                }
+            }
+            return Err(format!(
+                "stream rule for '{}' grants capabilities the role '{}' does not have: {}",
+                rule.stream,
+                role,
+                names.join(", ")
+            ));
+        }
+    }
+    Ok(normalized)
+}
+
 /// Capabilities and optional per-stream rules for one authenticated identity.
 ///
 /// With no stream rules the policy keeps the legacy global behaviour. Once a
 /// key has any rule, only streams matched by its rules are accessible and the
-/// effective capability for a stream is the union of matching rules. Admin
-/// (`CAP_ROOT`) keys keep full access to every stream.
+/// effective capability for a stream is the role's capabilities intersected
+/// with the union of matching rules. Admin (`CAP_ROOT`) keys keep full access
+/// to every stream.
 #[derive(Debug, Clone, Default)]
 pub struct AccessPolicy {
     pub capabilities: u8,
@@ -272,7 +301,7 @@ impl AccessPolicy {
                 mask |= rule.capability_mask();
             }
         }
-        mask
+        mask & self.capabilities
     }
 
     pub fn allows_stream(&self, stream: &str, required: u8) -> bool {

@@ -2033,7 +2033,10 @@ async fn system_auth_generate_key_handler(
         return (StatusCode::BAD_REQUEST, "Key ID cannot be empty").into_response();
     }
 
-    let stream_rules = match crate::security::normalize_stream_rules(&payload.stream_rules) {
+    let stream_rules = match crate::security::normalize_stream_rules_for_role(
+        &payload_role,
+        &payload.stream_rules,
+    ) {
         Ok(rules) => rules,
         Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
     };
@@ -2200,10 +2203,12 @@ async fn system_auth_update_role_handler(
     }
 
     let new_stream_rules = match payload.stream_rules {
-        Some(ref rules) => match crate::security::normalize_stream_rules(rules) {
-            Ok(rules) => Some(rules),
-            Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
-        },
+        Some(ref rules) => {
+            match crate::security::normalize_stream_rules_for_role(&new_role, rules) {
+                Ok(rules) => Some(rules),
+                Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+            }
+        }
         None => None,
     };
 
@@ -2223,6 +2228,13 @@ async fn system_auth_update_role_handler(
         Some(rec) => rec,
         None => return (StatusCode::NOT_FOUND, "Key not found").into_response(),
     };
+
+    if new_stream_rules.is_none()
+        && let Err(e) =
+            crate::security::normalize_stream_rules_for_role(&new_role, &auth_rec.stream_rules)
+    {
+        return (StatusCode::BAD_REQUEST, e).into_response();
+    }
 
     let role_changed = auth_rec.role != new_role;
     let rules_changed = new_stream_rules
