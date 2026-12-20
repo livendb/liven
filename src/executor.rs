@@ -1872,9 +1872,14 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
             if !keys.is_empty() {
                 let _ = engine.append_tombstone_batch(stream_name, &keys)?;
             }
+            // Persist the stream drop so recovery does not re-register the
+            // stream from its historical frames.
+            engine.append_drop_marker_ns(&[], stream_name)?;
             // Remove the stream from the registry so it no longer appears in
-            // listings and no longer counts against the per-namespace cap.
+            // listings and no longer counts against the per-namespace cap,
+            // and clear any memory vector index for it.
             engine.remove_stream(stream_name);
+            engine.memory_indexes.forget_stream(&[], stream_name);
             let timestamp = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap_or_default()

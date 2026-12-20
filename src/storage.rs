@@ -27,6 +27,9 @@ pub const FLAG_ACTIVE: u8 = 0x01;
 pub const FLAG_TOMBSTONE: u8 = 0x02;
 /// In-memory only: `PipelineStage::Trash` marker. Never written to disk.
 pub const FLAG_TRASH_MARKER: u8 = 0x04;
+/// Stream-drop marker frame (also carries `FLAG_TOMBSTONE`). Recovery removes
+/// the stream from the stream registry without changing historical frames.
+pub const FLAG_STREAM_DROP: u8 = 0x40;
 /// Frame flag: payload is AEAD-encrypted (reserved for Phase 1; not written).
 pub const FLAG_ENCRYPTED_PAYLOAD: u8 = 0x08;
 /// Frame flag: payload uses the v2 layout (namespace after stream/key).
@@ -1965,6 +1968,10 @@ impl StorageEngine {
         // watermark an older frame replayed later (for example from a compacted
         // segment) would see `current = None` and resurrect a deleted key.
         let mut seq_watermarks: HashMap<IndexKey, u64> = HashMap::new();
+        // Highest sequence ID seen for each stream, including drop markers, so
+        // an older active frame replayed after a drop marker cannot resurrect
+        // the stream in the registry.
+        let mut stream_watermarks: HashMap<IndexKey, u64> = HashMap::new();
         let mut report = RecoveryReport::default();
         let mut plaintext_frames = 0usize;
 
@@ -2229,6 +2236,8 @@ impl StorageEngine {
                         let key = parsed.key;
                         let index_key = IndexKey::new(&namespace, stream_name, key.as_bytes())?;
                         let stream_prefix = IndexKey::stream_prefix(&namespace, stream_name)?;
+                        let stream_is_newer =
+                            seq_id > stream_watermarks.get(&stream_prefix).copied().unwrap_or(0);
                         let ns_ram = self.namespace_counter(&namespace);
                         // Rebuild the active v3 segment's footer as we replay it,
                         // so its eventual seal carries a full token list.
@@ -2283,9 +2292,17 @@ impl StorageEngine {
                             seq_watermarks.insert(index_key.clone(), seq_id);
                         }
 
-                        if flags & 0x02 != 0 {
+                        if flags & FLAG_STREAM_DROP != 0 {
+                            if stream_is_newer {
+                                stream_watermarks.insert(stream_prefix.clone(), seq_id);
+                                self.remove_stream_ns(&namespace, stream_name);
+                            }
+                        } else if flags & 0x02 != 0 {
                             // Tombstone — drop the derived entry, then remove from
                             // skipmap only; do not add stream to streams_set
+                            if stream_is_newer {
+                                stream_watermarks.insert(stream_prefix.clone(), seq_id);
+                            }
                             if is_newer && self.skipmap.remove(&index_key).is_some() {
                                 self.index_ram_bytes
                                     .fetch_sub(node_overhead, Ordering::SeqCst);
@@ -2300,7 +2317,10 @@ impl StorageEngine {
                             }
                         } else if flags & 0x01 != 0 {
                             // Active — register the stream in its namespace and check the cap
-                            self.register_stream(&namespace, stream_name)?;
+                            if stream_is_newer {
+                                stream_watermarks.insert(stream_prefix.clone(), seq_id);
+                                self.register_stream(&namespace, stream_name)?;
+                            }
                             if is_newer {
                                 // The configured charge includes the timestamp node;
                                 // `on_recover` removes the superseded entry without
@@ -4278,6 +4298,29 @@ impl StorageEngine {
         Ok(records)
     }
 
+    /// Persist a stream-drop marker so recovery does not re-register a dropped
+    /// stream from its historical frames.
+    pub(crate) fn append_drop_marker_ns(
+        &self,
+        namespace: &[String],
+        stream_name: &str,
+    ) -> crate::error::Result<()> {
+        self.ensure_writable()?;
+        let ns_ram = self.namespace_counter(namespace);
+        let (response_tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.ring_buffer
+            .tx_send(ring_buffer::LogEntry::DropStream {
+                namespace: namespace.to_vec(),
+                ns_ram,
+                stream_name: stream_name.to_string(),
+                response_tx,
+            })?;
+        rx.recv().map_err(|e| {
+            LivenError::Internal(format!("LogRingBuffer coordination error: {}", e))
+        })??;
+        Ok(())
+    }
+
     /// Cheap adapter over the timestamp index for the [`DerivedIndex`] hooks.
     /// Looks up the namespace's exact RAM counter from the stream prefix.
     fn timestamp_adapter(&self, stream: &IndexKey) -> TimestampIndexAdapter {
@@ -5080,6 +5123,13 @@ impl StorageEngine {
                 let (seq_id, timestamp, type_tag, flags, payload_len, crc32) =
                     decode_frame_header(&header_bytes);
                 self.frames_read.fetch_add(1, Ordering::Relaxed);
+
+                // Stream-drop markers are never records; they are replayed by
+                // recovery, not exposed by scans (including history).
+                if flags & FLAG_STREAM_DROP != 0 {
+                    offset += 26 + (payload_len as u64);
+                    continue;
+                }
 
                 // Tombstone frames are normally skipped; the history view keeps them.
                 if flags & 0x02 != 0 && !include_tombstones {
@@ -5925,6 +5975,7 @@ fn header_shape_plausible(header: &[u8; 26], now_ms: i64) -> Option<(u64, i64, u
     // never mistakes garbage for a frame.
     const WRITTEN_FLAGS: u8 = FLAG_ACTIVE
         | FLAG_TOMBSTONE
+        | FLAG_STREAM_DROP
         | FLAG_ENCRYPTED_PAYLOAD
         | FLAG_ENCRYPTED_METADATA
         | FLAG_PAYLOAD_V2;
@@ -6609,6 +6660,10 @@ fn run_flusher_loop(
                         let _ =
                             response_tx.send(Err(ring_buffer::AckError::Message(err_str.clone())));
                     }
+                    ring_buffer::LogEntry::DropStream { response_tx, .. } => {
+                        let _ =
+                            response_tx.send(Err(ring_buffer::AckError::Message(err_str.clone())));
+                    }
                     ring_buffer::LogEntry::Replace { response_tx, .. } => {
                         let _ =
                             response_tx.send(Err(ring_buffer::AckError::Message(err_str.clone())));
@@ -6758,6 +6813,9 @@ fn execute_batch_append(
         Batch {
             response_tx: std::sync::mpsc::SyncSender<Result<Vec<Record>, ring_buffer::AckError>>,
             count: usize,
+        },
+        DropStream {
+            response_tx: std::sync::mpsc::SyncSender<Result<(), ring_buffer::AckError>>,
         },
     }
 
@@ -7084,6 +7142,61 @@ fn execute_batch_append(
                     pending_completes.push(PendingComplete::Batch {
                         response_tx: response_tx.clone(),
                         count,
+                    });
+                }
+                ring_buffer::LogEntry::DropStream {
+                    namespace,
+                    ns_ram,
+                    stream_name,
+                    response_tx,
+                } => {
+                    let seq_id = current_seq;
+                    current_seq += 1;
+                    let timestamp = SystemTime::now()
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .map_err(|e| LivenError::Internal(e.to_string()))?
+                        .as_millis() as i64;
+                    let type_tag = DataValue::Null.type_tag();
+                    let flags = encode_payload_for_frame(
+                        &mut local_buf,
+                        namespace,
+                        stream_name,
+                        "",
+                        &DataValue::Null,
+                        payload_v2,
+                        cipher,
+                        encrypt_writes,
+                        encrypt_metadata,
+                        seq_id,
+                        timestamp,
+                        type_tag,
+                        FLAG_TOMBSTONE | FLAG_STREAM_DROP,
+                    )?;
+                    let payload_len = local_buf.len() as u32;
+                    let crc32 = crc32fast::hash(&local_buf);
+                    let start_idx = frame_buf.len() as u64;
+                    frame_buf.extend_from_slice(&seq_id.to_be_bytes());
+                    frame_buf.extend_from_slice(&timestamp.to_be_bytes());
+                    frame_buf.push(type_tag);
+                    frame_buf.push(flags);
+                    frame_buf.extend_from_slice(&payload_len.to_be_bytes());
+                    frame_buf.extend_from_slice(&crc32.to_be_bytes());
+                    frame_buf.extend_from_slice(&local_buf);
+                    let end_idx = frame_buf.len() as u64;
+                    let frame_len = end_idx - start_idx;
+                    let record = Record {
+                        sequence_id: seq_id,
+                        timestamp,
+                        type_tag,
+                        flags: flags & LOGICAL_FLAGS_MASK,
+                        namespace: namespace.clone(),
+                        stream_name: stream_name.clone(),
+                        key: crate::storage::key::StreamKey::from_str_truncated(""),
+                        value: DataValue::Null,
+                    };
+                    batch_records_to_add.push((record, frame_len, true, false, ns_ram.clone()));
+                    pending_completes.push(PendingComplete::DropStream {
+                        response_tx: response_tx.clone(),
                     });
                 }
                 ring_buffer::LogEntry::Batch {
@@ -7544,6 +7657,12 @@ fn execute_batch_append(
                     }
                 }
                 let _ = response_tx.send(Ok(added_records));
+            }
+            PendingComplete::DropStream { response_tx } => {
+                if let Some((_record, frame_len, ..)) = records_iter.next() {
+                    offset_acc += frame_len;
+                }
+                let _ = response_tx.send(Ok(()));
             }
         }
     }

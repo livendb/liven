@@ -45,6 +45,15 @@ pub(crate) enum LogEntry {
         keys: Vec<StreamKey>,
         response_tx: SyncSender<Result<Vec<Record>, AckError>>,
     },
+    /// Persistent stream-drop marker. Recovery removes the stream from the
+    /// stream registry when it sees this frame, while historical frames stay
+    /// readable through `history()`.
+    DropStream {
+        namespace: Vec<String>,
+        ns_ram: Arc<AtomicU64>,
+        stream_name: String,
+        response_tx: SyncSender<Result<(), AckError>>,
+    },
     /// All-or-nothing active-record batch. The flusher validates every new key
     /// against the index budget before writing any frame, so a single
     /// over-budget key rejects the whole batch and nothing is applied.

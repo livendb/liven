@@ -77,6 +77,13 @@ impl IndexRegistry {
         });
     }
 
+    /// Remove one stream's entry from the registry (used by stream drop).
+    pub(crate) fn forget_stream(&self, namespace: &[String], stream: &str) {
+        if let Ok(key) = IndexKey::stream_prefix(namespace, stream) {
+            self.indexes.lock().unwrap().remove(&key);
+        }
+    }
+
     /// Snapshot of the registered memory store keys.
     pub(crate) fn keys(&self) -> Vec<IndexKey> {
         self.indexes.lock().unwrap().keys().cloned().collect()
