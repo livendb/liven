@@ -536,7 +536,7 @@ fn attach_score(mut record: Record, score: f64) -> Record {
         .map(serde_json::Value::Number)
         .unwrap_or(serde_json::Value::Null);
     obj.insert("_score".to_string(), score_json);
-    record.value = DataValue::String(serde_json::Value::Object(obj).to_string());
+    record.value = crate::types::json_to_datavalue(serde_json::Value::Object(obj));
     record
 }
 
@@ -560,7 +560,7 @@ fn command_record(stream_name: &str, key: &str, value: serde_json::Value) -> Rec
         namespace: Vec::new(),
         stream_name: stream_name.to_string(),
         key: crate::storage::key::StreamKey::from_str_truncated(key),
-        value: DataValue::String(value.to_string()),
+        value: crate::types::json_to_datavalue(value),
     }
 }
 

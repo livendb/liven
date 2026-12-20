@@ -19,11 +19,7 @@ fn open_db(tag: &str) -> (Liven, TempDir) {
 }
 
 fn score_of(rec: &Record) -> f64 {
-    let s = match &rec.value {
-        DataValue::String(s) => s,
-        other => panic!("expected String value with _score, got {other:?}"),
-    };
-    let j: serde_json::Value = serde_json::from_str(s).unwrap();
+    let j = liven::executor::datavalue_to_json(&rec.value);
     j.get("_score")
         .and_then(|v| v.as_f64())
         .expect("_score present and numeric")
@@ -179,10 +175,12 @@ fn composes_after_filter() {
     assert_eq!(hits[0].key.to_string(), "m2");
     // The object value is merged with _score.
     match &hits[0].value {
-        DataValue::String(s) => {
-            let j: serde_json::Value = serde_json::from_str(s).unwrap();
-            assert!(j.get("_score").is_some());
-            assert_eq!(j.get("user_id").and_then(|v| v.as_str()), Some("u2"));
+        DataValue::Object(obj) => {
+            assert!(obj.contains_key("_score"));
+            assert_eq!(
+                obj.get("user_id"),
+                Some(&DataValue::String("u2".to_string()))
+            );
         }
         other => panic!("expected merged object, got {other:?}"),
     }

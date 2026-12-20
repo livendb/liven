@@ -4,7 +4,6 @@ use liven::executor::execute_query;
 use liven::parser::parse_query;
 use liven::storage::StorageEngine;
 use liven::types::{DataValue, Record};
-use serde_json::json;
 
 fn open(tag: &str) -> (tempfile::TempDir, StorageEngine) {
     let dir = tempfile::Builder::new()
@@ -21,17 +20,53 @@ fn run(engine: &StorageEngine, query: &str) -> Vec<Record> {
 }
 
 fn value_json(record: &Record) -> serde_json::Value {
-    match &record.value {
-        DataValue::String(s) => serde_json::from_str(s).unwrap_or(json!(s)),
-        DataValue::Object(obj) => serde_json::to_value(obj).unwrap(),
-        other => serde_json::to_value(other).unwrap(),
-    }
+    liven::executor::datavalue_to_json(&record.value)
 }
 
 fn score(record: &Record) -> f64 {
     value_json(record)["_score"]
         .as_f64()
         .expect("_score present and numeric")
+}
+
+#[test]
+fn memory_command_and_recall_results_are_objects() {
+    let (_dir, engine) = open("objects");
+    let remembered = run(
+        &engine,
+        r#"from("memories").remember({"id": "m1", "text": "prefers email", "embedding": [0.12, -0.4, 0.33], "metadata": {"user": "u_123"}, "ttl": 60000})"#,
+    );
+    let DataValue::Object(obj) = &remembered[0].value else {
+        panic!(
+            "remember must return an object, got {:?}",
+            remembered[0].value
+        );
+    };
+    assert_eq!(obj.get("id"), Some(&DataValue::String("m1".into())));
+
+    let hits = run(
+        &engine,
+        r#"from("memories") | recall([0.12, -0.4, 0.33], 5)"#,
+    );
+    let DataValue::Object(hit) = &hits[0].value else {
+        panic!("recall must return an object, got {:?}", hits[0].value);
+    };
+    assert_eq!(
+        hit.get("text"),
+        Some(&DataValue::String("prefers email".into()))
+    );
+    assert!(matches!(hit.get("embedding"), Some(DataValue::Array(_))));
+    assert!(matches!(hit.get("remembered_ms"), Some(DataValue::Int(_))));
+    assert!(matches!(hit.get("expires_ms"), Some(DataValue::Int(_))));
+    assert!(matches!(hit.get("metadata"), Some(DataValue::Object(_))));
+    assert!(matches!(hit.get("_score"), Some(DataValue::Float(_))));
+
+    let forgotten = run(&engine, r#"from("memories").forget("m1")"#);
+    let DataValue::Object(obj) = &forgotten[0].value else {
+        panic!("forget must return an object, got {:?}", forgotten[0].value);
+    };
+    assert_eq!(obj.get("id"), Some(&DataValue::String("m1".into())));
+    assert_eq!(obj.get("forgotten"), Some(&DataValue::Bool(true)));
 }
 
 #[test]
