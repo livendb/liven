@@ -135,10 +135,87 @@ else
   exit 1
 fi
 
+# Verify an archive against the release's SHA256SUMS when that file exists.
+# Releases published before SHA256SUMS was added do not have the file and
+# continue to install without verification.
+verify_checksum() {
+  verify_archive_path="$1"
+  verify_archive_name="$2"
+  verify_checksum_url="${BASE_URL}/SHA256SUMS"
+  verify_checksum_file="/tmp/liven-SHA256SUMS-$$"
+  rm -f "$verify_checksum_file"
+
+  if command -v curl >/dev/null 2>&1; then
+    verify_http_code="$(curl -sSL -o "$verify_checksum_file" -w '%{http_code}' "$verify_checksum_url" 2>/dev/null || true)"
+    if [ "$verify_http_code" = "404" ]; then
+      rm -f "$verify_checksum_file"
+      echo "SHA256SUMS not published for this release; skipping checksum verification."
+      return 0
+    fi
+    if [ "$verify_http_code" != "200" ]; then
+      echo "Error: could not download ${verify_checksum_url} (HTTP ${verify_http_code:-unknown})." >&2
+      rm -f "$verify_checksum_file"
+      return 1
+    fi
+  elif command -v wget >/dev/null 2>&1; then
+    if ! wget -q -O "$verify_checksum_file" "$verify_checksum_url" 2>/dev/null; then
+      rm -f "$verify_checksum_file"
+      echo "SHA256SUMS not published for this release; skipping checksum verification."
+      return 0
+    fi
+  else
+    echo "Error: curl or wget is required to verify ${verify_archive_name}." >&2
+    return 1
+  fi
+
+  if [ ! -s "$verify_checksum_file" ]; then
+    rm -f "$verify_checksum_file"
+    echo "SHA256SUMS not published for this release; skipping checksum verification."
+    return 0
+  fi
+
+  verify_expected="$(awk -v file="$verify_archive_name" '$2 == file {print $1}' "$verify_checksum_file" | head -n 1)"
+  if [ -z "$verify_expected" ]; then
+    echo "Error: SHA256SUMS does not contain an entry for ${verify_archive_name}." >&2
+    rm -f "$verify_checksum_file"
+    return 1
+  fi
+
+  if command -v sha256sum >/dev/null 2>&1; then
+    verify_actual="$(sha256sum "$verify_archive_path" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    verify_actual="$(shasum -a 256 "$verify_archive_path" | awk '{print $1}')"
+  elif command -v openssl >/dev/null 2>&1; then
+    verify_actual="$(openssl dgst -sha256 "$verify_archive_path" | awk '{print $NF}')"
+  elif command -v certutil >/dev/null 2>&1; then
+    verify_actual="$(certutil -hashfile "$verify_archive_path" SHA256 | sed -n '2p' | tr -d '\r ' | tr 'A-F' 'a-f')"
+  else
+    echo "Error: no SHA-256 tool found to verify ${verify_archive_name} (need sha256sum, shasum, openssl, or certutil)." >&2
+    rm -f "$verify_checksum_file"
+    return 1
+  fi
+
+  if [ "$verify_actual" != "$verify_expected" ]; then
+    echo "Error: SHA256 checksum mismatch for ${verify_archive_name}." >&2
+    echo "  expected: ${verify_expected}" >&2
+    echo "  actual:   ${verify_actual}" >&2
+    rm -f "$verify_checksum_file"
+    return 1
+  fi
+
+  echo "SHA256 checksum verified: ${verify_archive_name}"
+  rm -f "$verify_checksum_file"
+  return 0
+}
+
 # ---- Windows: download, extract (.zip), print instructions ----
 if [ "$OS_NORMALIZED" = "Windows" ]; then
   echo "Downloading ${ARCHIVE_NAME}..."
   $DOWNLOAD_CMD "./${ARCHIVE_NAME}" "$ARCHIVE_URL"
+  if ! verify_checksum "./${ARCHIVE_NAME}" "${ARCHIVE_NAME}"; then
+    rm -f "./${ARCHIVE_NAME}"
+    exit 1
+  fi
 
   echo "Extracting ${ARCHIVE_NAME}..."
   if command -v unzip >/dev/null 2>&1; then
@@ -202,6 +279,10 @@ fi
 
 echo "Downloading ${ARCHIVE_NAME} from ${ARCHIVE_URL} ..."
 $DOWNLOAD_CMD "/tmp/${ARCHIVE_NAME}" "$ARCHIVE_URL"
+if ! verify_checksum "/tmp/${ARCHIVE_NAME}" "${ARCHIVE_NAME}"; then
+  rm -f "/tmp/${ARCHIVE_NAME}"
+  exit 1
+fi
 
 echo "Extracting ${ARCHIVE_NAME}..."
 # Files are at the archive root (liven + liven.toml), no subfolder

@@ -8,6 +8,7 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
 
 # Ensure only one workflow runs per branch at a time to optimize resources
 concurrency:
