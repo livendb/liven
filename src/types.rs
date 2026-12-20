@@ -257,6 +257,10 @@ pub enum Query {
     },
 }
 
+fn quote_dsl(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| format!("\"{}\"", value))
+}
+
 impl Query {
     /// Returns a static string describing the variant for use in tracing spans.
     pub fn variant_name(&self) -> &'static str {
@@ -293,7 +297,12 @@ impl Query {
                 value,
             } => {
                 let val = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
-                format!("from(\"{}\").insert(\"{}\", {})", stream_name, key, val)
+                format!(
+                    "from({}).insert({}, {})",
+                    quote_dsl(stream_name),
+                    quote_dsl(key),
+                    val
+                )
             }
             Query::Upsert {
                 stream_name,
@@ -301,7 +310,12 @@ impl Query {
                 value,
             } => {
                 let val = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
-                format!("from(\"{}\").upsert(\"{}\", {})", stream_name, key, val)
+                format!(
+                    "from({}).upsert({}, {})",
+                    quote_dsl(stream_name),
+                    quote_dsl(key),
+                    val
+                )
             }
             Query::Update {
                 stream_name,
@@ -309,40 +323,63 @@ impl Query {
                 value,
             } => {
                 let val = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
-                format!("from(\"{}\").update(\"{}\", {})", stream_name, key, val)
+                format!(
+                    "from({}).update({}, {})",
+                    quote_dsl(stream_name),
+                    quote_dsl(key),
+                    val
+                )
             }
             Query::InsertBatch { stream_name, batch } => {
                 let items: Vec<String> = batch
                     .iter()
                     .map(|(k, v)| {
                         let val = serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string());
-                        format!("[\"{}\", {}]", k, val)
+                        format!("[{}, {}]", quote_dsl(k), val)
                     })
                     .collect();
-                format!("from(\"{}\").insert([{}])", stream_name, items.join(", "))
+                format!(
+                    "from({}).insert([{}])",
+                    quote_dsl(stream_name),
+                    items.join(", ")
+                )
             }
             Query::UpsertBatch { stream_name, batch } => {
                 let items: Vec<String> = batch
                     .iter()
                     .map(|(k, v)| {
                         let val = serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string());
-                        format!("[\"{}\", {}]", k, val)
+                        format!("[{}, {}]", quote_dsl(k), val)
                     })
                     .collect();
-                format!("from(\"{}\").upsert([{}])", stream_name, items.join(", "))
+                format!(
+                    "from({}).upsert([{}])",
+                    quote_dsl(stream_name),
+                    items.join(", ")
+                )
             }
             Query::DeleteKey { stream_name, key } => {
-                format!("from(\"{}\").delete(\"{}\")", stream_name, key)
+                format!(
+                    "from({}).delete({})",
+                    quote_dsl(stream_name),
+                    quote_dsl(key)
+                )
             }
             Query::Remember { stream_name, value } => {
                 let val = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
-                format!("from(\"{}\").remember({})", stream_name, val)
+                format!("from({}).remember({})", quote_dsl(stream_name), val)
             }
             Query::Forget { stream_name, key } => {
-                format!("from(\"{}\").forget(\"{}\")", stream_name, key)
+                format!(
+                    "from({}).forget({})",
+                    quote_dsl(stream_name),
+                    quote_dsl(key)
+                )
             }
-            Query::Empty { stream_name } => format!("from(\"{}\").empty()", stream_name),
-            Query::Drop { stream_name } => format!("drop(\"{}\")", stream_name),
+            Query::Empty { stream_name } => {
+                format!("from({}).empty()", quote_dsl(stream_name))
+            }
+            Query::Drop { stream_name } => format!("drop({})", quote_dsl(stream_name)),
             Query::Pipeline(stages) => {
                 let mut parts: Vec<String> = Vec::new();
                 for stage in stages {
@@ -374,20 +411,10 @@ impl Query {
             }
             Query::ListStreams => "streams()".to_string(),
             Query::Status => "status()".to_string(),
-            Query::Backup { name } => {
-                format!("backup({})", serde_json::Value::String(name.clone()))
-            }
-            Query::ShredTenant { tenant } => {
-                format!(
-                    "shred_tenant({})",
-                    serde_json::Value::String(tenant.clone())
-                )
-            }
+            Query::Backup { name } => format!("backup({})", quote_dsl(name)),
+            Query::ShredTenant { tenant } => format!("shred_tenant({})", quote_dsl(tenant)),
             Query::RotateTenantKey { tenant } => {
-                format!(
-                    "rotate_tenant_key({})",
-                    serde_json::Value::String(tenant.clone())
-                )
+                format!("rotate_tenant_key({})", quote_dsl(tenant))
             }
             Query::Listen { pipeline } => {
                 let base = Query::Pipeline(pipeline.clone()).to_dsl_string();
@@ -405,7 +432,7 @@ impl PipelineStage {
     pub fn to_dsl_string(&self) -> String {
         match self {
             PipelineStage::From { stream_name } => {
-                format!("from(\"{}\")", stream_name)
+                format!("from({})", quote_dsl(stream_name))
             }
             PipelineStage::Filter { expr } => format!("filter({})", expr.to_dsl_string()),
             PipelineStage::VectorFilter {
@@ -445,7 +472,7 @@ impl PipelineStage {
                 format!("recall([{}], {})", vec_str, k)
             }
             PipelineStage::History => "history()".to_string(),
-            PipelineStage::Get { key } => format!("get(\"{}\")", key),
+            PipelineStage::Get { key } => format!("get({})", quote_dsl(key)),
             PipelineStage::Map { projections } => {
                 format!("map({})", projections.join(", "))
             }
@@ -472,7 +499,11 @@ impl PipelineStage {
             PipelineStage::Enrich {
                 source_stream,
                 join_key,
-            } => format!("enrich(\"{}\", {})", source_stream, join_key),
+            } => format!(
+                "enrich({}, {})",
+                quote_dsl(source_stream),
+                quote_dsl(join_key)
+            ),
             PipelineStage::Delete => "delete()".to_string(),
             PipelineStage::Trash => "trash()".to_string(),
             PipelineStage::Count => "count()".to_string(),
@@ -485,7 +516,7 @@ impl PipelineStage {
                 page_size,
             } => format!("page({}, {})", page_number, page_size),
             PipelineStage::PageCursor { cursor, page_size } => {
-                format!("page(cursor(\"{}\"), {})", cursor, page_size)
+                format!("page(cursor({}), {})", quote_dsl(cursor), page_size)
             }
             PipelineStage::Group {
                 field,
@@ -496,8 +527,10 @@ impl PipelineStage {
                 join_key,
                 within_ms,
             } => format!(
-                "correlate(\"{}\", \"{}\", within: {})",
-                source_stream, join_key, within_ms
+                "correlate({}, {}, within: {})",
+                quote_dsl(source_stream),
+                quote_dsl(join_key),
+                within_ms
             ),
             PipelineStage::Sequence { steps, within_ms } => {
                 let mut parts: Vec<String> = Vec::new();
@@ -513,7 +546,11 @@ impl PipelineStage {
             PipelineStage::Chain {
                 target_stream,
                 join_key,
-            } => format!("chain(\"{}\", {})", target_stream, join_key),
+            } => format!(
+                "chain({}, {})",
+                quote_dsl(target_stream),
+                quote_dsl(join_key)
+            ),
             PipelineStage::Distinct { field } => format!("distinct({})", field),
         }
     }
@@ -564,9 +601,7 @@ impl DataValue {
             DataValue::Int(i) => i.to_string(),
             DataValue::UInt(u) => u.to_string(),
             DataValue::Float(f) => f.to_string(),
-            DataValue::String(s) => {
-                serde_json::to_string(s).unwrap_or_else(|_| format!("\"{}\"", s))
-            }
+            DataValue::String(s) => quote_dsl(s),
             DataValue::Binary(b) => format!("<binary:{}>", b.len()),
             DataValue::Array(arr) => {
                 let items: Vec<String> = arr.iter().map(|v| v.to_dsl_string()).collect();
@@ -575,10 +610,7 @@ impl DataValue {
             DataValue::Object(obj) => {
                 let items: Vec<String> = obj
                     .iter()
-                    .map(|(k, v)| {
-                        let key = serde_json::to_string(k).unwrap_or_else(|_| format!("\"{}\"", k));
-                        format!("{}: {}", key, v.to_dsl_string())
-                    })
+                    .map(|(k, v)| format!("{}: {}", quote_dsl(k), v.to_dsl_string()))
                     .collect();
                 format!("{{{}}}", items.join(", "))
             }
