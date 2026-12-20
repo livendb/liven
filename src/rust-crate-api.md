@@ -603,11 +603,41 @@ memory.rebuild_index()?;                            // after writes by other mea
   means. `MemoryStore::len()`/`is_empty()` report the index size;
   `liven::memory::quantize(&[f32]) -> Vec<i8>` exposes the embedding conversion.
 
-### Wire and query language
+### Wire — `LivenClient`
 
-`LivenClient` reaches memory through the query language
-(`client.query("...").await?`); the same queries work through REST, WebSocket
-and the embedded `db.query(...)`.
+`LivenClient` has typed async memory helpers built on `NewMemory`:
+
+```rust,ignore
+use liven::memory::NewMemory;
+use serde_json::json;
+
+let remembered = client.remember(
+    "memories",
+    NewMemory::new("prefers email", vec![0.12, -0.4, 0.33])
+        .metadata(json!({"user": "u_123"}))
+        .ttl_ms(86_400_000)
+        .id("m1"),
+).await?;                                            // [{id: "m1"}]
+
+let hits = client.recall("memories", &[0.12, -0.4, 0.33], 5).await?;
+let forgotten = client.forget("memories", "m1").await?;  // [{id: "m1", forgotten: true}]
+let versions = client.history("memories").await?;
+```
+
+- `remember(&mut self, stream_name: &str, memory: NewMemory) -> io::Result<Vec<Record>>`
+- `recall(&mut self, stream_name: &str, query: &[f32], k: usize) -> io::Result<Vec<Record>>`
+- `forget(&mut self, stream_name: &str, id: &str) -> io::Result<Vec<Record>>`
+- `history(&mut self, stream_name: &str) -> io::Result<Vec<Record>>`
+- `Pipeline::recall(query: Vec<f32>, k: usize)` adds a `Recall` stage after
+  `Pipeline::from(...)`.
+
+Recall hits and command results are object values (`DataValue::Object`): recall
+hits carry the stored fields (`text`, `embedding`, `remembered_ms`, optional
+`expires_ms`, `metadata`) plus `_score`; `remember` returns `{id}` and `forget`
+returns `{id, forgotten}`.
+
+The same queries work through the query language (`client.query("...").await?`),
+REST, WebSocket and the embedded `db.query(...)`.
 
 ```text
 from("memories").remember({"id": "m1", "text": "prefers email",

@@ -335,6 +335,40 @@ let config = LivenConfig {
 let db = Liven::open_with_config("./data", config)?;
 ```
 
+### Agent Memory
+
+Memory commands are part of the query language (usually on the `memories` stream):
+
+```text
+from("memories").remember({"id": "m1", "text": "prefers email", "embedding": [0.12, -0.4, 0.33]})
+from("memories") | recall([0.12, -0.4, 0.33], 5)
+from("memories") | recall([0.12, -0.4, 0.33], 20) | filter(metadata.user == "u_123") | limit(5)
+from("memories") | history() | filter(key == "m1")
+from("memories").forget("m1")
+```
+
+In embedded Rust code, use `MemoryStore` for the same operations with an HNSW index:
+
+```rust
+use liven::memory::NewMemory;
+use serde_json::json;
+
+let db = Liven::open("./data")?;
+let memory = db.memory(&["acme", "agent-7"]);
+
+let id = memory.remember(
+    NewMemory::new("prefers email", vec![0.12, -0.4, 0.33])
+        .metadata(json!({"user": "u_123"}))
+        .id("m1"),
+)?;
+let hits = memory.recall(&[0.12, -0.4, 0.33], 5)?; // Vec<Recalled>, with score
+let versions = memory.history(&id)?;
+memory.forget(&id)?;
+```
+
+The remote client has typed helpers too: `client.remember(...)`, `client.recall(...)`,
+`client.forget(...)`, `client.history(...)` and `Pipeline::recall(query, k)`.
+
 ### Full example
 
 ```rust
