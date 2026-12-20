@@ -88,6 +88,28 @@ fn trailing_garbage_is_rejected() {
 }
 
 #[test]
+fn single_quoted_literals_are_rejected_but_explain_still_works() {
+    for query in [
+        r#"from("s").insert("k", {'a': 'b'})"#,
+        r#"from("s").insert("k", {"a": 'b'})"#,
+        r#"from('s').insert("k", {"a": "b"})"#,
+        r#"from("s").delete('k')"#,
+    ] {
+        let err = parse_query(query).expect_err(query);
+        assert!(
+            err.contains("invalid") || err.contains("Parse error") || err.contains("single-quoted"),
+            "unexpected error for {query}: {err}"
+        );
+    }
+
+    let q = parse_query(r#"explain('from("s")')"#).unwrap();
+    let liven::types::Query::Explain { inner_query } = q else {
+        panic!("expected Explain");
+    };
+    assert!(matches!(*inner_query, liven::types::Query::Pipeline(_)));
+}
+
+#[test]
 fn bare_keys_still_parse_in_key_actions() {
     let q = parse_query(r#"from("s").delete(a-b)"#).unwrap();
     let Query::DeleteKey { key, .. } = q else {
@@ -126,7 +148,6 @@ fn existing_valid_forms_still_parse() {
     // Unquoted keys and values, single quotes, batches, and pipeline actions.
     parse_query(r#"from("s").insert("k", {name: "Alice", ok: true, n: null})"#).unwrap();
     parse_query(r#"from("s").upsert("k", {name: test})"#).unwrap();
-    parse_query(r#"from('s').insert('k', {'x': 'single quoted'})"#).unwrap();
     parse_query(r#"from("s").insert([["k1", {name: "A"}], ["k2", {name: "B"}]])"#).unwrap();
     parse_query(r#"from("s") | filter(status == "old") .update({status: "new"})"#).unwrap();
     parse_query(r#"from("s") | filter(status == "old") .delete()"#).unwrap();

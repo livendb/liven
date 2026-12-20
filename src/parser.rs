@@ -34,7 +34,7 @@ fn split_pipeline_stages(input: &str) -> Vec<&str> {
             } else if c == q {
                 quote_char = None;
             }
-        } else if c == '"' || c == '\'' {
+        } else if c == '"' {
             quote_char = Some(c);
         } else {
             match c {
@@ -259,7 +259,7 @@ fn parse_tag_and(input: &str) -> IResult<&str, &str> {
 }
 
 fn parse_string_literal(input: &str) -> IResult<&str, String> {
-    let (input, quote) = alt((char('"'), char('\'')))(input)?;
+    let (input, _) = char('"')(input)?;
     let mut result = String::new();
     let mut chars = input.char_indices().peekable();
     let mut end_byte = 0;
@@ -271,7 +271,6 @@ fn parse_string_literal(input: &str) -> IResult<&str, String> {
                 if let Some((_, escaped)) = chars.next() {
                     match escaped {
                         '"' => result.push('"'),
-                        '\'' => result.push('\''),
                         '\\' => result.push('\\'),
                         'n' => result.push('\n'),
                         't' => result.push('\t'),
@@ -283,7 +282,7 @@ fn parse_string_literal(input: &str) -> IResult<&str, String> {
                     }
                 }
             }
-            c if c == quote => {
+            '"' => {
                 end_byte = i;
                 closed = true;
                 break;
@@ -926,7 +925,7 @@ fn find_outer_comma(input: &str) -> Option<usize> {
             } else if c == q {
                 quote_char = None;
             }
-        } else if c == '"' || c == '\'' {
+        } else if c == '"' {
             quote_char = Some(c);
         } else {
             match c {
@@ -1039,7 +1038,13 @@ fn parse_key_expr(input: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("empty key".to_string());
     }
-    if trimmed.starts_with('"') || trimmed.starts_with('\'') {
+    if trimmed.starts_with('\'') {
+        return Err(format!(
+            "invalid key '{}': single-quoted strings are not supported",
+            trimmed
+        ));
+    }
+    if trimmed.starts_with('"') {
         return match parse_string_literal(trimmed) {
             Ok((remaining, key)) if remaining.trim().is_empty() => Ok(key),
             _ => Err(format!("invalid key '{}'", trimmed)),
@@ -1225,7 +1230,7 @@ pub fn parse_query(input: &str) -> Result<Query, String> {
             } else if c == q {
                 quote_char = None;
             }
-        } else if c == '"' || c == '\'' {
+        } else if c == '"' {
             quote_char = Some(c);
         } else {
             match c {
