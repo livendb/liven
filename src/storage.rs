@@ -117,6 +117,7 @@ pub(crate) mod derived_index;
 pub(crate) mod footer;
 #[allow(unsafe_code)]
 pub mod key;
+mod log_reader;
 pub mod ring_buffer;
 pub(crate) mod snapshot;
 pub mod timestamp_index;
@@ -2448,6 +2449,8 @@ impl StorageEngine {
 
         #[cfg(feature = "test-hooks")]
         let mut replayed_segments = 0usize;
+        let mut stream_cache: HashMap<Vec<u8>, StreamReplayState> = HashMap::new();
+        let mut stream_prefix_buf: Vec<u8> = Vec::new();
 
         for (segment_id, path) in &segments {
             if let Some(plan) = &replay_plan
@@ -2530,359 +2533,192 @@ impl StorageEngine {
                 }
                 continue;
             }
-            let mut offset = frame_start;
-            let mut header_buf = [0u8; 26];
-            // Highest complete seq in this segment (header + payload fits).
-            // Mirrors the removed `segment_scan_summary` and feeds active-id
-            // selection; it intentionally ignores CRC/decode failures.
-            let mut seg_max_seq = 0u64;
-            let mut seg_has_frame = false;
-            // Highest successfully-decoded seq before a tear, used for resync.
-            let mut max_seq_in_prefix = 0u64;
-            // True once a tear is recorded for this segment; suppresses the
-            // trailing-byte check and prevents a second tear being recorded.
-            let mut segment_torn = false;
-
-            while offset + 26 <= scan_end {
-                file.seek(SeekFrom::Start(offset)).map_err(LivenError::Io)?;
-                if file.read_exact(&mut header_buf).is_err() {
-                    // Partial header at end of file — torn write.
-                    if offset < scan_end {
-                        deferred_tears.push(DeferredTear {
-                            segment_id: *segment_id,
-                            file_len,
-                            offset,
-                            max_seq_in_prefix,
-                            kind: TearKind::Header,
-                            declared_payload_len: 0,
-                            parse_error: None,
-                        });
-                        segment_torn = true;
-                    }
-                    break;
-                }
-
-                // A torn footer write leaves the footer magic at a frame
-                // boundary. Never parse it as a frame: truncate here and keep
-                // appending to this (active, unsealed) segment.
-                if allow_partial_footer && header_buf[..8] == footer::FOOTER_MAGIC {
-                    deferred_tears.push(DeferredTear {
-                        segment_id: *segment_id,
-                        file_len,
-                        offset,
-                        max_seq_in_prefix,
-                        kind: TearKind::Trailing,
-                        declared_payload_len: 0,
-                        parse_error: None,
-                    });
-                    segment_torn = true;
-                    break;
-                }
-
-                let seq_id = u64::from_be_bytes([
-                    header_buf[0],
-                    header_buf[1],
-                    header_buf[2],
-                    header_buf[3],
-                    header_buf[4],
-                    header_buf[5],
-                    header_buf[6],
-                    header_buf[7],
-                ]);
-                let _timestamp = i64::from_be_bytes([
-                    header_buf[8],
-                    header_buf[9],
-                    header_buf[10],
-                    header_buf[11],
-                    header_buf[12],
-                    header_buf[13],
-                    header_buf[14],
-                    header_buf[15],
-                ]);
-                let _type_tag = header_buf[16];
-                let flags = header_buf[17];
-                let payload_len = u32::from_be_bytes([
-                    header_buf[18],
-                    header_buf[19],
-                    header_buf[20],
-                    header_buf[21],
-                ]) as u64;
-                let declared_crc = u32::from_be_bytes([
-                    header_buf[22],
-                    header_buf[23],
-                    header_buf[24],
-                    header_buf[25],
-                ]);
-
-                // Incomplete payload — torn write.
-                if offset + 26 + payload_len > scan_end {
-                    deferred_tears.push(DeferredTear {
-                        segment_id: *segment_id,
-                        file_len,
-                        offset,
-                        max_seq_in_prefix,
-                        kind: TearKind::Payload,
-                        declared_payload_len: payload_len,
-                        parse_error: None,
-                    });
-                    segment_torn = true;
-                    break;
-                }
-
-                // A complete frame (header and payload both fit). Count it for
-                // active-id selection before any CRC/decode validation.
-                seg_max_seq = seg_max_seq.max(seq_id);
-                seg_has_frame = true;
-                if seq_id <= snapshot_watermark {
-                    // Required-mode reports need the plaintext-frame count even
-                    // for frames the snapshot already covers.
-                    if flags & FLAG_ENCRYPTED_PAYLOAD == 0 {
-                        plaintext_frames += 1;
-                    }
-                    max_seq_in_prefix = max_seq_in_prefix.max(seq_id);
-                    offset += 26 + payload_len;
+            let after_seq = snapshot_watermark;
+            let mut scanner = log_reader::SegmentLogScanner::new(
+                file,
+                *segment_id,
+                file_len,
+                scan_end,
+                frame_start,
+                after_seq,
+                allow_partial_footer,
+                self.cipher.clone(),
+            )?;
+            while let Some(frame) = scanner.next_frame()? {
+                let log_reader::LogFrame {
+                    file_offset: offset,
+                    seq_id,
+                    timestamp: _timestamp,
+                    flags,
+                    payload: payload_buf,
+                    parsed,
+                    shredded,
+                    ..
+                } = frame;
+                if shredded {
                     continue;
                 }
-
-                // Read payload and verify CRC
-                let mut payload_buf = vec![0u8; payload_len as usize];
-                file.read_exact(&mut payload_buf).map_err(LivenError::Io)?;
-
-                let actual_crc = crc32fast::hash(&payload_buf);
-                if actual_crc != declared_crc {
-                    deferred_tears.push(DeferredTear {
-                        segment_id: *segment_id,
-                        file_len,
-                        offset,
-                        max_seq_in_prefix,
-                        kind: TearKind::Crc,
-                        declared_payload_len: 0,
-                        parse_error: None,
-                    });
-                    segment_torn = true;
-                    break;
+                let Some(parsed) = parsed else {
+                    continue;
+                };
+                let namespace = parsed.namespace;
+                let stream_name = parsed.stream_name;
+                let key = parsed.key;
+                IndexKey::encode_stream_prefix_into(
+                    &namespace,
+                    &stream_name,
+                    &mut stream_prefix_buf,
+                )?;
+                if !stream_cache.contains_key(stream_prefix_buf.as_slice()) {
+                    let stream_prefix = IndexKey::stream_prefix(&namespace, &stream_name)?;
+                    let ns_ram = self.namespace_counter(&namespace);
+                    let timestamp = TimestampIndexAdapter::new(
+                        self.timestamp_indexes.clone(),
+                        self.index_ram_bytes.clone(),
+                        Some(ns_ram.clone()),
+                        self.derived_watermark.clone(),
+                    );
+                    stream_cache.insert(
+                        stream_prefix_buf.clone(),
+                        StreamReplayState {
+                            stream_prefix,
+                            ns_ram,
+                            timestamp,
+                        },
+                    );
                 }
-
-                // Parse the metadata prefix. With cleartext metadata this needs no
-                // key; with metadata encryption the whole payload is opened first.
-                // Frames whose key was shredded are skipped (unreadable by design;
-                // the next compaction purges them).
-                if flags & FLAG_ENCRYPTED_PAYLOAD == 0 {
-                    plaintext_frames += 1;
-                }
-                let payload_v2 = flags & FLAG_PAYLOAD_V2 != 0;
-                let decrypted: Option<Vec<u8>> = if flags & FLAG_ENCRYPTED_PAYLOAD != 0 {
-                    let Some(cipher) = self.cipher.as_deref() else {
-                        return Err(LivenError::EncryptedPayloadUnsupported {
-                            segment_id: *segment_id,
-                            offset,
+                let stream_state = stream_cache
+                    .get(stream_prefix_buf.as_slice())
+                    .expect("stream cache entry inserted above");
+                let stream_prefix = &stream_state.stream_prefix;
+                let index_key = stream_prefix.append_key(key.as_bytes());
+                let ns_ram = &stream_state.ns_ram;
+                let stream_is_newer =
+                    seq_id > stream_watermarks.get(stream_prefix).copied().unwrap_or(0);
+                // Rebuild the active v3 segment's footer as we replay it,
+                // so its eventual seal carries a full token list.
+                if format == SegmentFormat::V3
+                    && !has_footer
+                    && flags & FLAG_ENCRYPTED_METADATA != 0
+                    && let Some(cipher) = self.cipher.as_deref()
+                    && let Some(key_index) = cipher.key_index(&payload_buf)
+                    && let Some(token) = cipher.footer_token(key_index, index_key.as_bytes())
+                {
+                    footer_entries_by_segment
+                        .entry(*segment_id)
+                        .or_default()
+                        .push(footer::FooterEntry {
+                            seq_id,
+                            key_index,
+                            token,
                         });
-                    };
-                    if flags & FLAG_ENCRYPTED_METADATA != 0 {
-                        if cipher.key_shredded(&payload_buf) {
-                            offset += 26 + payload_len;
-                            continue;
+                }
+                if seq_id > highest_seq {
+                    highest_seq = seq_id;
+                }
+
+                let node_overhead = primary_charge(&index_key);
+
+                // Segments are replayed in ascending segment-id order, but a
+                // compacted segment carries an id in the reserved high range
+                // while holding *older* sequence ids. Merge by sequence id so a
+                // stale compacted frame can never overwrite a newer write, and an
+                // old tombstone can never resurrect or delete a newer record.
+                // The live pointer a newer frame would supersede. Fetched
+                // before any mutation so the derived-index hook sees it.
+                let previous = self.skipmap.get(&index_key).map(|e| *e.value());
+                let current_seq = seq_watermarks
+                    .get(&index_key)
+                    .copied()
+                    .or_else(|| previous.map(|p| p.seq_id));
+                let is_newer = current_seq.is_none_or(|cur| seq_id > cur);
+                if is_newer {
+                    seq_watermarks.insert(index_key.clone(), seq_id);
+                }
+
+                if flags & FLAG_STREAM_DROP != 0 {
+                    if stream_is_newer {
+                        stream_watermarks.insert(stream_prefix.clone(), seq_id);
+                        self.remove_stream_ns(&namespace, &stream_name);
+                    }
+                } else if flags & 0x02 != 0 {
+                    // Tombstone — drop the derived entry, then remove from
+                    // skipmap only; do not add stream to streams_set
+                    if stream_is_newer {
+                        stream_watermarks.insert(stream_prefix.clone(), seq_id);
+                    }
+                    if is_newer && self.skipmap.remove(&index_key).is_some() {
+                        self.index_ram_bytes
+                            .fetch_sub(node_overhead, Ordering::SeqCst);
+                        ns_ram.fetch_sub(node_overhead, Ordering::SeqCst);
+                        if let Some(prev) = previous {
+                            stream_state
+                                .timestamp
+                                .on_tombstone(&index_key, stream_prefix, prev);
                         }
-                        let aad = AadContext {
+                    }
+                } else if flags & 0x01 != 0 {
+                    // Active — register the stream in its namespace and check the cap
+                    if stream_is_newer {
+                        stream_watermarks.insert(stream_prefix.clone(), seq_id);
+                        self.register_stream(&namespace, &stream_name)?;
+                    }
+                    if is_newer {
+                        // The configured charge includes the timestamp node;
+                        // `on_recover` removes the superseded entry without
+                        // adding a second charge.
+                        let existed = previous.is_some();
+                        let charge = if existed {
+                            TIMESTAMP_INDEX_NODE_BYTES
+                        } else {
+                            node_overhead + TIMESTAMP_INDEX_NODE_BYTES
+                        };
+                        let current_ram =
+                            self.index_ram_bytes.fetch_add(charge, Ordering::SeqCst) + charge;
+                        ns_ram.fetch_add(charge, Ordering::SeqCst);
+                        if current_ram > self.max_index_ram_bytes {
+                            if self.recovery_mode == RecoveryMode::Strict {
+                                return Err(create_index_ram_limit_error(
+                                    self.max_index_ram_bytes,
+                                    current_ram,
+                                ));
+                            }
+                            let needed_mb = current_ram.div_ceil(1024 * 1024).max(1);
+                            warn!(
+                                "RECOVERY: index RAM limit exceeded: {} bytes used of {} allowed. Loaded anyway; new keys will be rejected until usage drops or the limit is raised. Set limits.max_index_ram_mb to at least {} to clear this.",
+                                current_ram, self.max_index_ram_bytes, needed_mb
+                            );
+                            self.index_high_water_reached.store(true, Ordering::SeqCst);
+                        }
+
+                        let pointer = LogPointer {
+                            segment_id: *segment_id,
+                            file_offset: offset,
                             seq_id,
                             timestamp: _timestamp,
-                            type_tag: _type_tag,
-                            flags,
-                            payload_len: payload_buf.len() as u32,
-                            metadata: &[],
                         };
-                        Some(cipher.decrypt(&aad, &payload_buf)?)
-                    } else {
-                        if let Ok(parsed) = parse_payload_metadata(&payload_buf, payload_v2)
-                            && cipher.key_shredded(&payload_buf[parsed.value_offset..])
-                        {
-                            offset += 26 + payload_len;
-                            continue;
-                        }
-                        None
-                    }
-                } else {
-                    None
-                };
-                let meta_bytes: &[u8] = decrypted.as_deref().unwrap_or(&payload_buf);
-                match parse_payload_metadata(meta_bytes, payload_v2) {
-                    Ok(parsed) => {
-                        let namespace = parsed.namespace;
-                        let stream_name = parsed.stream_name;
-                        let key = parsed.key;
-                        let index_key = IndexKey::new(&namespace, stream_name, key.as_bytes())?;
-                        let stream_prefix = IndexKey::stream_prefix(&namespace, stream_name)?;
-                        let stream_is_newer =
-                            seq_id > stream_watermarks.get(&stream_prefix).copied().unwrap_or(0);
-                        let ns_ram = self.namespace_counter(&namespace);
-                        // Rebuild the active v3 segment's footer as we replay it,
-                        // so its eventual seal carries a full token list.
-                        if format == SegmentFormat::V3
-                            && !has_footer
-                            && flags & FLAG_ENCRYPTED_METADATA != 0
-                            && let Some(cipher) = self.cipher.as_deref()
-                            && let Some(key_index) = cipher.key_index(&payload_buf)
-                            && let Some(token) =
-                                cipher.footer_token(key_index, index_key.as_bytes())
-                        {
-                            footer_entries_by_segment
-                                .entry(*segment_id)
-                                .or_default()
-                                .push(footer::FooterEntry {
-                                    seq_id,
-                                    key_index,
-                                    token,
-                                });
-                        }
-                        if seq_id > highest_seq {
-                            highest_seq = seq_id;
-                        }
+                        self.skipmap.insert(index_key.clone(), pointer);
 
-                        let _timestamp = i64::from_be_bytes([
-                            header_buf[8],
-                            header_buf[9],
-                            header_buf[10],
-                            header_buf[11],
-                            header_buf[12],
-                            header_buf[13],
-                            header_buf[14],
-                            header_buf[15],
-                        ]);
-
-                        let node_overhead = primary_charge(&index_key);
-
-                        // Segments are replayed in ascending segment-id order, but a
-                        // compacted segment carries an id in the reserved high range
-                        // while holding *older* sequence ids. Merge by sequence id so a
-                        // stale compacted frame can never overwrite a newer write, and an
-                        // old tombstone can never resurrect or delete a newer record.
-                        // The live pointer a newer frame would supersede. Fetched
-                        // before any mutation so the derived-index hook sees it.
-                        let previous = self.skipmap.get(&index_key).map(|e| *e.value());
-                        let current_seq = seq_watermarks
-                            .get(&index_key)
-                            .copied()
-                            .or_else(|| previous.map(|p| p.seq_id));
-                        let is_newer = current_seq.is_none_or(|cur| seq_id > cur);
-                        if is_newer {
-                            seq_watermarks.insert(index_key.clone(), seq_id);
-                        }
-
-                        if flags & FLAG_STREAM_DROP != 0 {
-                            if stream_is_newer {
-                                stream_watermarks.insert(stream_prefix.clone(), seq_id);
-                                self.remove_stream_ns(&namespace, stream_name);
-                            }
-                        } else if flags & 0x02 != 0 {
-                            // Tombstone — drop the derived entry, then remove from
-                            // skipmap only; do not add stream to streams_set
-                            if stream_is_newer {
-                                stream_watermarks.insert(stream_prefix.clone(), seq_id);
-                            }
-                            if is_newer && self.skipmap.remove(&index_key).is_some() {
-                                self.index_ram_bytes
-                                    .fetch_sub(node_overhead, Ordering::SeqCst);
-                                ns_ram.fetch_sub(node_overhead, Ordering::SeqCst);
-                                if let Some(prev) = previous {
-                                    self.timestamp_adapter(&stream_prefix).on_tombstone(
-                                        &index_key,
-                                        &stream_prefix,
-                                        prev,
-                                    );
-                                }
-                            }
-                        } else if flags & 0x01 != 0 {
-                            // Active — register the stream in its namespace and check the cap
-                            if stream_is_newer {
-                                stream_watermarks.insert(stream_prefix.clone(), seq_id);
-                                self.register_stream(&namespace, stream_name)?;
-                            }
-                            if is_newer {
-                                // The configured charge includes the timestamp node;
-                                // `on_recover` removes the superseded entry without
-                                // adding a second charge.
-                                let existed = previous.is_some();
-                                let charge = if existed {
-                                    TIMESTAMP_INDEX_NODE_BYTES
-                                } else {
-                                    node_overhead + TIMESTAMP_INDEX_NODE_BYTES
-                                };
-                                let current_ram =
-                                    self.index_ram_bytes.fetch_add(charge, Ordering::SeqCst)
-                                        + charge;
-                                ns_ram.fetch_add(charge, Ordering::SeqCst);
-                                if current_ram > self.max_index_ram_bytes {
-                                    if self.recovery_mode == RecoveryMode::Strict {
-                                        return Err(create_index_ram_limit_error(
-                                            self.max_index_ram_bytes,
-                                            current_ram,
-                                        ));
-                                    }
-                                    let needed_mb = current_ram.div_ceil(1024 * 1024).max(1);
-                                    warn!(
-                                        "RECOVERY: index RAM limit exceeded: {} bytes used of {} allowed. Loaded anyway; new keys will be rejected until usage drops or the limit is raised. Set limits.max_index_ram_mb to at least {} to clear this.",
-                                        current_ram, self.max_index_ram_bytes, needed_mb
-                                    );
-                                    self.index_high_water_reached.store(true, Ordering::SeqCst);
-                                }
-
-                                let pointer = LogPointer {
-                                    segment_id: *segment_id,
-                                    file_offset: offset,
-                                    seq_id,
-                                    timestamp: _timestamp,
-                                };
-                                self.skipmap.insert(index_key.clone(), pointer);
-
-                                // Populate the derived timestamp index through the
-                                // shared hook (removes any superseded entry).
-                                self.timestamp_adapter(&stream_prefix).on_recover(
-                                    &index_key,
-                                    &stream_prefix,
-                                    previous,
-                                    pointer,
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        deferred_tears.push(DeferredTear {
-                            segment_id: *segment_id,
-                            file_len,
-                            offset,
-                            max_seq_in_prefix,
-                            kind: TearKind::Parse,
-                            declared_payload_len: 0,
-                            parse_error: Some(e.to_string()),
-                        });
-                        segment_torn = true;
-                        break;
+                        // Populate the derived timestamp index through the
+                        // shared hook (removes any superseded entry).
+                        stream_state.timestamp.on_recover(
+                            &index_key,
+                            stream_prefix,
+                            previous,
+                            pointer,
+                        );
                     }
                 }
-
-                max_seq_in_prefix = max_seq_in_prefix.max(seq_id);
-                offset += 26 + payload_len;
             }
 
+            let (file, outcome) = scanner.finish();
             file.unlock().map_err(LivenError::Io)?;
-
-            // Detect trailing bytes after the last complete frame (a torn write
-            // that leaves a partial header between frame boundaries). Only the
-            // active segment is truncated; the decision is deferred below.
-            if !segment_torn && offset < scan_end {
-                deferred_tears.push(DeferredTear {
-                    segment_id: *segment_id,
-                    file_len,
-                    offset,
-                    max_seq_in_prefix,
-                    kind: TearKind::Trailing,
-                    declared_payload_len: 0,
-                    parse_error: None,
-                });
+            plaintext_frames += outcome.plaintext_frames;
+            if let Some(tear) = outcome.tear {
+                deferred_tears.push(tear);
             }
-
             if *segment_id < COMPACTION_ID_BASE {
-                normal_summaries.push((*segment_id, seg_max_seq, seg_has_frame));
+                normal_summaries.push((*segment_id, outcome.max_seq, outcome.has_frame));
             }
         }
 
@@ -6132,7 +5968,9 @@ impl StorageEngine {
             return Ok(());
         }
 
-        // Identify all keys in the SkipMap that point to an inactive segment
+        // Identify all keys in the SkipMap that point to an inactive segment.
+        // Write the output in sequence order so a compacted segment remains a
+        // sequentially readable log (the reader orders frames by sequence).
         let mut active_pointers_to_rewrite = Vec::new();
         for entry in self.skipmap.iter() {
             let pointer = *entry.value();
@@ -6140,6 +5978,7 @@ impl StorageEngine {
                 active_pointers_to_rewrite.push((entry.key().clone(), pointer));
             }
         }
+        active_pointers_to_rewrite.sort_by_key(|(_, pointer)| pointer.seq_id);
 
         info!(
             "Compactor will consolidate {} active records into a compacted segment.",
@@ -6761,6 +6600,7 @@ enum TearDecision {
 /// A tear recorded during the single replay pass and resolved after the active
 /// segment is known (see `process_deferred_tears`). Keeping the tear decision
 /// out of the replay loop is what lets recovery read each segment only once.
+#[derive(Debug, Clone)]
 struct DeferredTear {
     segment_id: u64,
     file_len: u64,
@@ -6769,6 +6609,14 @@ struct DeferredTear {
     kind: TearKind,
     declared_payload_len: u64,
     parse_error: Option<String>,
+}
+
+/// Per-stream replay cache: the stream prefix, namespace RAM counter and
+/// timestamp-index adapter are looked up once per stream, not per frame.
+struct StreamReplayState {
+    stream_prefix: IndexKey,
+    ns_ram: Arc<AtomicU64>,
+    timestamp: TimestampIndexAdapter,
 }
 
 /// Segments recovery must replay when a snapshot is loaded. Sealed segments

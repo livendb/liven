@@ -150,14 +150,50 @@ impl IndexKey {
         Self::encode_namespace(namespace).map(Self)
     }
 
+    /// Encode the `(namespace, stream)` prefix into a reusable buffer. Used by
+    /// replay to look up per-stream state without allocating a key per frame.
+    pub(crate) fn encode_stream_prefix_into(
+        namespace: &[String],
+        stream: &str,
+        out: &mut Vec<u8>,
+    ) -> crate::error::Result<()> {
+        if stream.len() > MAX_ENCODED_COMPONENT_BYTES {
+            return Err(crate::error::LivenError::KeyTooLong {
+                len: stream.len(),
+                key: stream.chars().take(64).collect(),
+                max: MAX_ENCODED_COMPONENT_BYTES,
+            });
+        }
+        out.clear();
+        Self::encode_namespace_into(namespace, out)?;
+        out.extend_from_slice(&(stream.len() as u16).to_be_bytes());
+        out.extend_from_slice(stream.as_bytes());
+        Ok(())
+    }
+
+    /// Append caller key bytes to this stream prefix to form a full index key.
+    pub(crate) fn append_key(&self, key: &[u8]) -> Self {
+        let mut out = Vec::with_capacity(self.0.len() + key.len());
+        out.extend_from_slice(&self.0);
+        out.extend_from_slice(key);
+        Self(out)
+    }
+
     fn encode_namespace(namespace: &[String]) -> crate::error::Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(1 + namespace.iter().map(|c| c.len() + 2).sum::<usize>());
+        Self::encode_namespace_into(namespace, &mut out)?;
+        Ok(out)
+    }
+
+    fn encode_namespace_into(namespace: &[String], out: &mut Vec<u8>) -> crate::error::Result<()> {
         if namespace.len() > MAX_NAMESPACE_DEPTH {
             return Err(crate::error::LivenError::Query(format!(
                 "namespace depth {} exceeds the maximum of {MAX_NAMESPACE_DEPTH}",
                 namespace.len()
             )));
         }
-        let mut out = Vec::with_capacity(1 + namespace.iter().map(|c| c.len() + 2).sum::<usize>());
+        out.clear();
+        out.reserve(1 + namespace.iter().map(|c| c.len() + 2).sum::<usize>());
         out.push(namespace.len() as u8);
         for component in namespace {
             if component.len() > MAX_ENCODED_COMPONENT_BYTES {
@@ -170,7 +206,7 @@ impl IndexKey {
             out.extend_from_slice(&(component.len() as u16).to_be_bytes());
             out.extend_from_slice(component.as_bytes());
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Rebuild a key from its on-disk encoded bytes. Validates the namespace
