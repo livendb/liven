@@ -2,7 +2,8 @@
 use crate::codec::{LivenCodec, LivenFrame};
 use crate::error::{LivenError, WireError};
 use crate::executor::{
-    apply_pipeline_stages_to_vec, execute_query_for_access, execute_query_stream_for_access,
+    EngineBlockingGuard, apply_pipeline_stages_to_vec, execute_query_for_access_cancellable,
+    execute_query_stream_for_access,
 };
 use crate::parser::{parse_pipeline, parse_query};
 use crate::security::{AccessPolicy, StreamRule};
@@ -24,7 +25,9 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::BufReader;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "test-hooks")]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tower_http::cors::CorsLayer;
 use tracing::info;
@@ -211,12 +214,229 @@ impl Drop for TaskGuard {
     }
 }
 
+/// Maximum number of synchronous engine operations allowed to run on the
+/// blocking pool at once for one server. Bounds queued work before submission;
+/// permits remain owned by the blocking closure until it actually returns.
+/// Read-only scans may use at most `SERVER_READ_BLOCKING_PERMITS`, leaving a
+/// reserve so expensive queries cannot starve write/durability operations.
+const SERVER_BLOCKING_PERMITS: usize = 16;
+const SERVER_READ_BLOCKING_PERMITS: usize = 12;
+
+#[cfg(feature = "test-hooks")]
+static CANCEL_GUARDS_TRIGGERED: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "test-hooks")]
+static GATE_WAITERS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "test-hooks")]
+static GATE_WAITS_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+struct GateWaitProbeGuard;
+
+impl GateWaitProbeGuard {
+    fn new() -> Self {
+        #[cfg(feature = "test-hooks")]
+        {
+            GATE_WAITERS_ACTIVE.fetch_add(1, Ordering::SeqCst);
+            GATE_WAITS_TOTAL.fetch_add(1, Ordering::SeqCst);
+        }
+        Self
+    }
+}
+
+impl Drop for GateWaitProbeGuard {
+    fn drop(&mut self) {
+        #[cfg(feature = "test-hooks")]
+        {
+            GATE_WAITERS_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Reset the test-only gate-waiter probe.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn reset_gate_wait_probe() {
+    GATE_WAITERS_ACTIVE.store(0, Ordering::SeqCst);
+    GATE_WAITS_TOTAL.store(0, Ordering::SeqCst);
+}
+
+/// `(currently waiting for a permit, total permit waits observed)` (test-hooks).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn gate_wait_probe() -> (usize, u64) {
+    (
+        GATE_WAITERS_ACTIVE.load(Ordering::SeqCst),
+        GATE_WAITS_TOTAL.load(Ordering::SeqCst),
+    )
+}
+
+/// Reset the test-only gated-blocking probe.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn reset_server_blocking_probe() {
+    crate::executor::reset_blocking_probe();
+}
+
+/// `(active blocking operations, peak active blocking operations)` (test-hooks).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn server_blocking_probe() -> (usize, usize) {
+    crate::executor::blocking_probe()
+}
+
+/// Configured maximum concurrent offloaded blocking operations (test-hooks).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn server_blocking_limit() -> usize {
+    SERVER_BLOCKING_PERMITS
+}
+
+/// Configured maximum concurrent read-only offloaded operations (test-hooks).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn server_read_blocking_limit() -> usize {
+    SERVER_READ_BLOCKING_PERMITS
+}
+
+/// Reset the test-only cancellation-guard probe.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn reset_server_cancel_probe() {
+    CANCEL_GUARDS_TRIGGERED.store(0, Ordering::SeqCst);
+}
+
+/// Number of cancellation guards dropped (test-hooks).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn server_cancel_probe() -> u64 {
+    CANCEL_GUARDS_TRIGGERED.load(Ordering::SeqCst)
+}
+
+struct CancelGuard(Arc<AtomicBool>);
+
+impl CancelGuard {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        Self(flag)
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+        #[cfg(feature = "test-hooks")]
+        {
+            CANCEL_GUARDS_TRIGGERED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Permits owned by one submitted blocking operation. Both the total gate and
+/// the optional read-query gate stay owned until the closure actually exits.
+struct GatePermits {
+    _total: tokio::sync::OwnedSemaphorePermit,
+    _read: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl GatePermits {
+    fn into_vec(self) -> Vec<tokio::sync::OwnedSemaphorePermit> {
+        let GatePermits { _total, _read } = self;
+        let mut permits = Vec::with_capacity(2);
+        permits.push(_total);
+        if let Some(permit) = _read {
+            permits.push(permit);
+        }
+        permits
+    }
+}
+
+fn spawn_gated<T: Send + 'static>(
+    permits: GatePermits,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    tokio::task::spawn_blocking(move || {
+        let _permits = permits;
+        let _probe = crate::executor::BlockingProbeGuard::new();
+        let _ctx = EngineBlockingGuard::enter();
+        f()
+    })
+}
+
+/// Acquire the shared total gate, optionally under the read-query sub-gate.
+/// Returns `waited = true` when either acquisition had to wait asynchronously.
+async fn acquire_blocking_permits(
+    total_gate: &Arc<tokio::sync::Semaphore>,
+    read_gate: Option<&Arc<tokio::sync::Semaphore>>,
+) -> Result<(GatePermits, bool), LivenError> {
+    let mut waited = false;
+    let read_permit = if let Some(gate) = read_gate {
+        let permit = match gate.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                waited = true;
+                let _wait = GateWaitProbeGuard::new();
+                gate.clone().acquire_owned().await.map_err(|_| {
+                    LivenError::Internal("server read blocking gate closed".to_string())
+                })?
+            }
+            Err(tokio::sync::TryAcquireError::Closed) => {
+                return Err(LivenError::Internal(
+                    "server read blocking gate closed".to_string(),
+                ));
+            }
+        };
+        Some(permit)
+    } else {
+        None
+    };
+    let total_permit = match total_gate.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(tokio::sync::TryAcquireError::NoPermits) => {
+            waited = true;
+            let _wait = GateWaitProbeGuard::new();
+            total_gate
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| LivenError::Internal("server blocking gate closed".to_string()))?
+        }
+        Err(tokio::sync::TryAcquireError::Closed) => {
+            return Err(LivenError::Internal(
+                "server blocking gate closed".to_string(),
+            ));
+        }
+    };
+    Ok((
+        GatePermits {
+            _total: total_permit,
+            _read: read_permit,
+        },
+        waited,
+    ))
+}
+
+async fn acquire_state_permits(
+    state: &ServerState,
+    read_only: bool,
+) -> Result<(GatePermits, bool), LivenError> {
+    acquire_blocking_permits(&state.blocking_gate, read_only.then_some(&state.query_gate)).await
+}
+
+async fn spawn_gated_wait<T: Send + 'static>(
+    permits: GatePermits,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, LivenError> {
+    spawn_gated(permits, f)
+        .await
+        .map_err(|e| LivenError::Internal(format!("Blocking task failed: {e}")))
+}
+
 pub struct ServerState {
     pub engine: Arc<StorageEngine>,
     pub config: crate::config::AppConfig,
     pub sessions: Mutex<HashMap<String, SessionInfo>>,
     pub active_connections: Mutex<Vec<ActiveNativeConnection>>,
     pub identity_cache: std::sync::RwLock<HashMap<String, ClientIdentity>>,
+    pub(crate) blocking_gate: Arc<tokio::sync::Semaphore>,
+    pub(crate) query_gate: Arc<tokio::sync::Semaphore>,
 }
 
 impl ServerState {
@@ -481,6 +701,8 @@ pub async fn run_server(
         sessions: Mutex::new(HashMap::new()),
         active_connections: Mutex::new(Vec::new()),
         identity_cache: std::sync::RwLock::new(HashMap::new()),
+        blocking_gate: Arc::new(tokio::sync::Semaphore::new(SERVER_BLOCKING_PERMITS)),
+        query_gate: Arc::new(tokio::sync::Semaphore::new(SERVER_READ_BLOCKING_PERMITS)),
     });
 
     if config.security.mode == "none" {
@@ -559,13 +781,33 @@ pub async fn run_server(
                 continue;
             }
             // One lookup per distinct key hash per pass; no persistent cache
-            // and no change to the 500 ms revocation interval.
-            let mut lookups: HashMap<String, Option<AuthKeyRecord>> = HashMap::new();
+            // and no change to the 500 ms revocation interval. Run the index /
+            // record reads on the blocking pool so disk I/O cannot stall an
+            // async worker (at most one pass is in flight at a time).
+            let mut distinct_hashes: Vec<String> = Vec::new();
             for (hash, _, _) in &conns_snapshot {
-                if !lookups.contains_key(hash) {
-                    lookups.insert(hash.clone(), lookup_key_by_hash(&engine_for_check, hash));
+                if !distinct_hashes.contains(hash) {
+                    distinct_hashes.push(hash.clone());
                 }
             }
+            let lookup_engine = engine_for_check.clone();
+            let lookups: HashMap<String, Option<AuthKeyRecord>> =
+                match tokio::task::spawn_blocking(move || {
+                    let mut lookups = HashMap::new();
+                    for hash in distinct_hashes {
+                        let rec = lookup_key_by_hash(&lookup_engine, &hash);
+                        lookups.insert(hash, rec);
+                    }
+                    lookups
+                })
+                .await
+                {
+                    Ok(lookups) => lookups,
+                    Err(e) => {
+                        tracing::error!("Background auth check lookup failed: {e}");
+                        continue;
+                    }
+                };
 
             for (hash, stored_role, stored_rules) in conns_snapshot {
                 match lookups.get(&hash) {
@@ -1097,11 +1339,8 @@ pub async fn run_server(
 
                                     if is_listen {
                                         // Strip .listen() suffix to get the pipeline query
-                                        let pipeline_str = if query_trimmed.ends_with(").listen()") {
-                                            &query_trimmed[..query_trimmed.len() - ").listen()".len()]
-                                        } else {
-                                            &query_trimmed[..query_trimmed.len() - "').listen()".len()]
-                                        };
+                                        let pipeline_str =
+                                            &query_trimmed[..query_trimmed.len() - ".listen()".len()];
                                         let engine_listen = engine_client.clone();
                                         let pipeline_stages = match parse_pipeline(pipeline_str) {
                                             Ok(stages) => stages,
@@ -1116,17 +1355,63 @@ pub async fn run_server(
                                                 break;
                                             }
                                         };
-                                        // Historical replay can be large; keep it off the
-                                        // connection future so a disconnect or revocation ends
-                                        // the connection without waiting for the scan.
+                                        // Historical replay can be large; keep it
+                                        // off the connection future and cancel the scan
+                                        // cooperatively if the client disconnects.
                                         let replay_engine = engine_client.clone();
                                         let replay_pipeline = pipeline_stages.clone();
                                         let replay_access = access.clone();
-                                        let replay_task = tokio::task::spawn_blocking(move || {
-                                            execute_query_for_access(
+                                        let query_permit = match state.query_gate.clone().try_acquire_owned() {
+                                            Ok(permit) => permit,
+                                            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                                                let _wait = GateWaitProbeGuard::new();
+                                                tokio::select! {
+                                                    biased;
+                                                    _ = &mut close_rx_fused => break,
+                                                    _ = next_frame(&mut reader, None) => break,
+                                                    permit = state.query_gate.clone().acquire_owned() => {
+                                                        match permit {
+                                                            Ok(permit) => permit,
+                                                            Err(_) => break,
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Err(_) => break,
+                                        };
+                                        let total_permit = match state.blocking_gate.clone().try_acquire_owned() {
+                                            Ok(permit) => permit,
+                                            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                                                let _wait = GateWaitProbeGuard::new();
+                                                tokio::select! {
+                                                    biased;
+                                                    _ = &mut close_rx_fused => break,
+                                                    _ = next_frame(&mut reader, None) => break,
+                                                    permit = state.blocking_gate.clone().acquire_owned() => {
+                                                        match permit {
+                                                            Ok(permit) => permit,
+                                                            Err(_) => break,
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Err(_) => break,
+                                        };
+                                        let permits = GatePermits {
+                                            _total: total_permit,
+                                            _read: Some(query_permit),
+                                        };
+                                        let cancel = Arc::new(AtomicBool::new(false));
+                                        let cancel_guard = CancelGuard::new(cancel.clone());
+                                        let replay_task = spawn_gated(permits, move || {
+                                            if cancel.load(Ordering::Relaxed) {
+                                                return Ok(Vec::new());
+                                            }
+                                            execute_query_for_access_cancellable(
                                                 &replay_engine,
                                                 &Query::Listen { pipeline: replay_pipeline },
                                                 &replay_access,
+                                                &cancel,
                                             )
                                         });
                                         let replay = tokio::select! {
@@ -1135,12 +1420,24 @@ pub async fn run_server(
                                             _ = next_frame(&mut reader, None) => break,
                                             res = replay_task => res,
                                         };
+                                        drop(cancel_guard);
                                         let records = match replay {
                                             Ok(Ok(records)) => records,
-                                            Ok(Err(_)) => Vec::new(),
+                                            Ok(Err(e)) => {
+                                                let err = WireError::from_liven(&e);
+                                                let _ = writer
+                                                    .send(crate::codec::LivenFrame::Err(err.into_message()))
+                                                    .await;
+                                                continue;
+                                            }
                                             Err(e) => {
-                                                tracing::error!("Historical listen replay failed: {e}");
-                                                Vec::new()
+                                                let err = WireError::from_liven(&LivenError::Internal(
+                                                    format!("Historical replay task failed: {e}"),
+                                                ));
+                                                let _ = writer
+                                                    .send(crate::codec::LivenFrame::Err(err.into_message()))
+                                                    .await;
+                                                continue;
                                             }
                                         };
                                         let filtered: Vec<Record> = records.into_iter().filter(|rec| {
@@ -1247,24 +1544,113 @@ pub async fn run_server(
                                         }
                                         break;
                                     } else {
-                                        let records = match parse_query(&query_str) {
-                                            Ok(query) => match crate::executor::execute_query_for_access(&engine_client, &query, &access) {
-                                                Ok(records) => {
-                                                    records.into_iter().filter(|rec| {
-                                                        allowed_tags.is_empty() || allowed_tags.contains(&(rec.type_tag as u32))
-                                                    }).collect()
-                                                }
-                                                Err(e) => {
-                                                    let err = WireError::from_liven(&e);
-                                                    let _ = writer
-                                                        .send(crate::codec::LivenFrame::Err(err.into_message()))
-                                                        .await;
-                                                    continue;
-                                                }
-                                            },
+                                        let query = match parse_query(&query_str) {
+                                            Ok(query) => query,
                                             Err(e) => {
                                                 let err =
                                                     WireError::new("parse_error", format!("Parser error: {}", e));
+                                                let _ = writer
+                                                    .send(crate::codec::LivenFrame::Err(err.into_message()))
+                                                    .await;
+                                                continue;
+                                            }
+                                        };
+                                        let result = if crate::executor::query_is_cheap(&query) {
+                                            Ok(crate::executor::execute_query_for_access(
+                                                &engine_client,
+                                                &query,
+                                                &access,
+                                            ))
+                                        } else {
+                                            let read_only = !crate::executor::query_is_mutation(&query);
+                                            let read_permit = if read_only {
+                                                match state.query_gate.clone().try_acquire_owned() {
+                                                    Ok(permit) => Some(permit),
+                                                    Err(tokio::sync::TryAcquireError::NoPermits) => {
+                                                        let _wait = GateWaitProbeGuard::new();
+                                                        Some(tokio::select! {
+                                                            biased;
+                                                            _ = &mut close_rx_fused => break,
+                                                            _ = next_frame(&mut reader, None) => break,
+                                                            permit = state.query_gate.clone().acquire_owned() => {
+                                                                match permit {
+                                                                    Ok(permit) => permit,
+                                                                    Err(_) => break,
+                                                                }
+                                                            }
+                                                        })
+                                                    }
+                                                    Err(_) => break,
+                                                }
+                                            } else {
+                                                None
+                                            };
+                                            let total_permit = match state.blocking_gate.clone().try_acquire_owned() {
+                                                Ok(permit) => permit,
+                                                Err(tokio::sync::TryAcquireError::NoPermits) => {
+                                                    let _wait = GateWaitProbeGuard::new();
+                                                    tokio::select! {
+                                                        biased;
+                                                        _ = &mut close_rx_fused => break,
+                                                        _ = next_frame(&mut reader, None) => break,
+                                                        permit = state.blocking_gate.clone().acquire_owned() => {
+                                                            match permit {
+                                                                Ok(permit) => permit,
+                                                                Err(_) => break,
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                Err(_) => break,
+                                            };
+                                            let permits = GatePermits {
+                                                _total: total_permit,
+                                                _read: read_permit,
+                                            };
+                                            let query_engine = engine_client.clone();
+                                            let query_access = access.clone();
+                                            let cancel = Arc::new(AtomicBool::new(false));
+                                            let cancel_guard = CancelGuard::new(cancel.clone());
+                                            let query_task = spawn_gated(permits, move || {
+                                                if cancel.load(Ordering::Relaxed) {
+                                                    return Ok(Vec::new());
+                                                }
+                                                execute_query_for_access_cancellable(
+                                                    &query_engine,
+                                                    &query,
+                                                    &query_access,
+                                                    &cancel,
+                                                )
+                                            });
+                                            let result = tokio::select! {
+                                                biased;
+                                                _ = &mut close_rx_fused => break,
+                                                _ = next_frame(&mut reader, None) => break,
+                                                res = query_task => res,
+                                            };
+                                            drop(cancel_guard);
+                                            result
+                                        };
+                                        let records = match result {
+                                            Ok(Ok(records)) => records
+                                                .into_iter()
+                                                .filter(|rec| {
+                                                    allowed_tags.is_empty()
+                                                        || allowed_tags
+                                                            .contains(&(rec.type_tag as u32))
+                                                })
+                                                .collect(),
+                                            Ok(Err(e)) => {
+                                                let err = WireError::from_liven(&e);
+                                                let _ = writer
+                                                    .send(crate::codec::LivenFrame::Err(err.into_message()))
+                                                    .await;
+                                                continue;
+                                            }
+                                            Err(e) => {
+                                                let err = WireError::from_liven(&LivenError::Internal(
+                                                    format!("Query task failed: {e}"),
+                                                ));
                                                 let _ = writer
                                                     .send(crate::codec::LivenFrame::Err(err.into_message()))
                                                     .await;
@@ -1612,6 +1998,8 @@ async fn handle_socket(
 
     let (query_tx, mut query_rx) = tokio::sync::mpsc::channel::<(String, AccessPolicy)>(5);
     let engine_query = state.engine.clone();
+    let blocking_gate = state.blocking_gate.clone();
+    let query_gate = state.query_gate.clone();
 
     let mut query_task = TaskGuard::new(tokio::spawn(async move {
         while let Some((query_str, query_access)) = query_rx.recv().await {
@@ -1649,12 +2037,37 @@ async fn handle_socket(
             } else {
                 match parse_query(&query_str) {
                     Ok(Query::Listen { pipeline }) => {
+                        let Ok((permits, _waited)) =
+                            acquire_blocking_permits(&blocking_gate, Some(&query_gate)).await
+                        else {
+                            continue;
+                        };
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        let cancel_guard = CancelGuard::new(cancel.clone());
                         let stream = execute_query_stream_for_access(
                             engine_query.clone(),
                             pipeline,
                             query_access.clone(),
+                            permits.into_vec(),
+                            cancel,
                         )
                         .await;
+                        drop(cancel_guard);
+                        let stream = match stream {
+                            Ok(stream) => stream,
+                            Err(e) => {
+                                let wire_err = WireError::from_liven(&e);
+                                let resp = WsResponse::Error {
+                                    code: Some(wire_err.code),
+                                    message: wire_err.message,
+                                };
+                                if let Ok(msg_str) = serde_json::to_string(&resp) {
+                                    let mut sender_guard = sender_for_query.lock().await;
+                                    let _ = sender_guard.send(Message::Text(msg_str)).await;
+                                }
+                                continue;
+                            }
+                        };
                         let mut stream = Box::pin(stream);
                         while let Some(record) = stream.next().await {
                             let resp = WsResponse::QueryResult { data: record };
@@ -1696,12 +2109,37 @@ async fn handle_socket(
                     },
                     Ok(_) => match parse_pipeline(&query_str) {
                         Ok(stages) => {
+                            let Ok((permits, _waited)) =
+                                acquire_blocking_permits(&blocking_gate, Some(&query_gate)).await
+                            else {
+                                continue;
+                            };
+                            let cancel = Arc::new(AtomicBool::new(false));
+                            let cancel_guard = CancelGuard::new(cancel.clone());
                             let stream = execute_query_stream_for_access(
                                 engine_query.clone(),
                                 stages,
                                 query_access.clone(),
+                                permits.into_vec(),
+                                cancel,
                             )
                             .await;
+                            drop(cancel_guard);
+                            let stream = match stream {
+                                Ok(stream) => stream,
+                                Err(e) => {
+                                    let wire_err = WireError::from_liven(&e);
+                                    let resp = WsResponse::Error {
+                                        code: Some(wire_err.code),
+                                        message: wire_err.message,
+                                    };
+                                    if let Ok(msg_str) = serde_json::to_string(&resp) {
+                                        let mut sender_guard = sender_for_query.lock().await;
+                                        let _ = sender_guard.send(Message::Text(msg_str)).await;
+                                    }
+                                    continue;
+                                }
+                            };
                             let mut stream = Box::pin(stream);
                             while let Some(record) = stream.next().await {
                                 let resp = WsResponse::QueryResult { data: record };
@@ -1999,6 +2437,29 @@ pub fn validate_session_and_slide(
     }
 }
 
+/// Revalidate a REST session after a request waited for a blocking permit.
+async fn revalidate_rest_session_after_wait(
+    state: &Arc<ServerState>,
+    headers: &HeaderMap,
+) -> Result<AccessPolicy, Response> {
+    match validate_session_and_slide(state, headers) {
+        Ok((_, role, rules, _)) => Ok(AccessPolicy::from_role(&role, &rules)),
+        Err(status) => Err(status.into_response()),
+    }
+}
+
+/// Revalidate administrator authorization after a request waited for a permit.
+async fn revalidate_admin_after_wait(
+    state: &Arc<ServerState>,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
+    match validate_session_and_slide(state, headers) {
+        Ok((_, role, _, _)) if role == "admin" => Ok(()),
+        Ok(_) => Err((StatusCode::FORBIDDEN, "Forbidden: Admin role required").into_response()),
+        Err(status) => Err(status.into_response()),
+    }
+}
+
 #[derive(Deserialize)]
 struct SystemLoginRequest {
     token: String,
@@ -2177,8 +2638,23 @@ async fn system_auth_logout_handler(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     if let Some(cookie_val) = extract_session_cookie(&headers) {
-        let mut sessions = state.sessions.lock().unwrap();
-        sessions.remove(&cookie_val);
+        {
+            let mut sessions = state.sessions.lock().unwrap();
+            sessions.remove(&cookie_val);
+        }
+        // Close WebSocket connections bound to this session so queued or
+        // executing subscription queries cannot continue after invalidation.
+        let mut conns = state.active_connections.lock().unwrap();
+        conns.retain_mut(|conn| {
+            if conn.session_id.as_deref() == Some(cookie_val.as_str()) {
+                if let Some(tx) = conn.close_tx.take() {
+                    let _ = tx.send(());
+                }
+                false
+            } else {
+                true
+            }
+        });
     }
 
     let cookie = "liven_session=; HttpOnly; SameSite=Lax; Max-Age=0; Path=/";
@@ -2242,18 +2718,34 @@ async fn system_auth_list_keys_handler(
         return (StatusCode::FORBIDDEN, "Forbidden: Admin role required").into_response();
     }
 
-    let keys = state.engine.list_keys("auth_keys");
-    let mut records = Vec::new();
-    for k in keys {
-        if let Ok(Some(rec)) = state.engine.get("auth_keys", &k)
-            && let DataValue::String(json_str) = rec.value
-            && let Ok(auth_rec) = serde_json::from_str::<AuthKeyRecord>(&json_str)
-        {
-            records.push(auth_rec);
+    let (permits, waited) = match acquire_state_permits(&state, true).await {
+        Ok(value) => value,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    if waited {
+        if let Err(resp) = revalidate_admin_after_wait(&state, &headers).await {
+            return resp;
         }
     }
-
-    (StatusCode::OK, slide_headers, Json(records)).into_response()
+    let engine = state.engine.clone();
+    let result = spawn_gated_wait(permits, move || {
+        let keys = engine.list_keys("auth_keys");
+        let mut records = Vec::new();
+        for k in keys {
+            if let Ok(Some(rec)) = engine.get("auth_keys", &k)
+                && let DataValue::String(json_str) = rec.value
+                && let Ok(auth_rec) = serde_json::from_str::<AuthKeyRecord>(&json_str)
+            {
+                records.push(auth_rec);
+            }
+        }
+        records
+    })
+    .await;
+    match result {
+        Ok(records) => (StatusCode::OK, slide_headers, Json(records)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }
 
 async fn system_auth_generate_key_handler(
@@ -2315,33 +2807,57 @@ async fn system_auth_generate_key_handler(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
 
-    if let Err(e) = state.engine.append(
-        "auth_keys",
-        trimmed_id,
-        DataValue::String(json_val),
-        false, // do not overwrite if exists
-    ) {
-        return (
-            StatusCode::BAD_REQUEST,
-            format!("Key ID already exists or storage error: {}", e),
-        )
-            .into_response();
+    let (permits, waited) = match acquire_state_permits(&state, false).await {
+        Ok(value) => value,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    if waited {
+        if let Err(resp) = revalidate_admin_after_wait(&state, &headers).await {
+            return resp;
+        }
     }
-
-    // Write-through to identity_cache
-    {
-        let capabilities = crate::server::capabilities_for_role(&payload_role);
-        let mut cache = state.identity_cache.write().unwrap();
+    let state_for_write = state.clone();
+    let write_id = trimmed_id.to_string();
+    let write_role = payload_role.clone();
+    let write_hash = hash_hex.clone();
+    let write_allowed_tags = auth_rec.allowed_tags.clone();
+    let write_rules = auth_rec.stream_rules.clone();
+    let write_result = spawn_gated_wait(permits, move || {
+        state_for_write.engine.append(
+            "auth_keys",
+            &write_id,
+            DataValue::String(json_val),
+            false, // do not overwrite if exists
+        )?;
+        // Write-through to identity_cache, inside the blocking closure so a
+        // cancelled HTTP future cannot skip it after the durable append.
+        let capabilities = crate::server::capabilities_for_role(&write_role);
+        let mut cache = state_for_write.identity_cache.write().unwrap();
         cache.insert(
-            trimmed_id.to_string(),
+            write_id.clone(),
             ClientIdentity {
-                client_cn: trimmed_id.to_string(),
+                client_cn: write_id.clone(),
                 capabilities,
-                allowed_tags: auth_rec.allowed_tags.clone(),
-                auth_key_hash: hash_hex.clone(),
-                stream_rules: auth_rec.stream_rules.clone(),
+                allowed_tags: write_allowed_tags,
+                auth_key_hash: write_hash,
+                stream_rules: write_rules,
             },
         );
+        Ok::<(), LivenError>(())
+    })
+    .await;
+    match write_result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("Key ID already exists or storage error: {}", e),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+        }
     }
 
     let response = GenerateKeyResponse {
@@ -2376,51 +2892,67 @@ async fn system_auth_revoke_key_handler(
         return (StatusCode::BAD_REQUEST, "Key ID cannot be empty").into_response();
     }
 
-    // Get current record
-    let opt_record = match state.engine.get("auth_keys", trimmed_id) {
-        Ok(Some(rec)) => {
-            if let DataValue::String(json_str) = rec.value {
-                serde_json::from_str::<AuthKeyRecord>(&json_str).ok()
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-
-    let mut auth_rec = match opt_record {
-        Some(rec) => rec,
-        None => return (StatusCode::NOT_FOUND, "Key not found").into_response(),
-    };
-
-    auth_rec.status = "revoked".to_string();
-
-    let json_val = match serde_json::to_string(&auth_rec) {
-        Ok(s) => s,
+    let (permits, waited) = match acquire_state_permits(&state, false).await {
+        Ok(value) => value,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
-
-    if let Err(e) = state.engine.append(
-        "auth_keys",
-        trimmed_id,
-        DataValue::String(json_val),
-        false, // update existing key (do not delete as tombstone)
-    ) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to update storage: {}", e),
-        )
-            .into_response();
+    if waited {
+        if let Err(resp) = revalidate_admin_after_wait(&state, &headers).await {
+            return resp;
+        }
     }
-
-    // Evict from identity_cache
-    {
-        let mut cache = state.identity_cache.write().unwrap();
-        cache.remove(trimmed_id);
+    let state_for_revoke = state.clone();
+    let revoke_id = trimmed_id.to_string();
+    let revoke_result = spawn_gated_wait(permits, move || {
+        // Get current record
+        let opt_record = match state_for_revoke.engine.get("auth_keys", &revoke_id) {
+            Ok(Some(rec)) => {
+                if let DataValue::String(json_str) = rec.value {
+                    serde_json::from_str::<AuthKeyRecord>(&json_str).ok()
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let mut auth_rec = match opt_record {
+            Some(rec) => rec,
+            None => {
+                return Err((StatusCode::NOT_FOUND, "Key not found".to_string()));
+            }
+        };
+        auth_rec.status = "revoked".to_string();
+        let json_val = serde_json::to_string(&auth_rec)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        state_for_revoke
+            .engine
+            .append(
+                "auth_keys",
+                &revoke_id,
+                DataValue::String(json_val),
+                false, // update existing key (do not delete as tombstone)
+            )
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to update storage: {}", e),
+                )
+            })?;
+        // Evict and sever inside the blocking closure so a cancelled HTTP future
+        // cannot skip revocation side effects after the durable append.
+        {
+            let mut cache = state_for_revoke.identity_cache.write().unwrap();
+            cache.remove(&revoke_id);
+        }
+        kill_active_connections_for_hash(&state_for_revoke, &auth_rec.auth_key);
+        Ok::<(), (StatusCode, String)>(())
+    })
+    .await;
+    match revoke_result {
+        Ok(Ok(())) => {}
+        Ok(Err((status, message))) => return (status, message).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
-
-    // Trigger real-time severing of TCP streams
-    kill_active_connections_for_hash(&state, &auth_rec.auth_key);
 
     (
         StatusCode::OK,
@@ -2464,36 +2996,92 @@ async fn system_auth_update_role_handler(
         None => None,
     };
 
-    // Fetch existing record — same lookup pattern as revoke handler
-    let opt_record = match state.engine.get("auth_keys", trimmed_id) {
-        Ok(Some(rec)) => {
-            if let DataValue::String(json_str) = rec.value {
-                serde_json::from_str::<AuthKeyRecord>(&json_str).ok()
-            } else {
-                None
+    enum RoleUpdateOutcome {
+        Unchanged,
+        Updated { stream_rules: Vec<StreamRule> },
+    }
+    let (permits, waited) = match acquire_state_permits(&state, false).await {
+        Ok(value) => value,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    if waited {
+        if let Err(resp) = revalidate_admin_after_wait(&state, &headers).await {
+            return resp;
+        }
+    }
+    let state_for_update = state.clone();
+    let update_id = trimmed_id.to_string();
+    let new_role_for_task = new_role.clone();
+    let update_result = spawn_gated_wait(permits, move || {
+        // Fetch existing record — same lookup pattern as revoke handler
+        let opt_record = match state_for_update.engine.get("auth_keys", &update_id) {
+            Ok(Some(rec)) => {
+                if let DataValue::String(json_str) = rec.value {
+                    serde_json::from_str::<AuthKeyRecord>(&json_str).ok()
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let mut auth_rec = match opt_record {
+            Some(rec) => rec,
+            None => {
+                return Err((StatusCode::NOT_FOUND, "Key not found".to_string()));
+            }
+        };
+        if new_stream_rules.is_none()
+            && let Err(e) = crate::security::normalize_stream_rules_for_role(
+                &new_role_for_task,
+                &auth_rec.stream_rules,
+            )
+        {
+            return Err((StatusCode::BAD_REQUEST, e));
+        }
+        let role_changed = auth_rec.role != new_role_for_task;
+        let rules_changed = new_stream_rules
+            .as_ref()
+            .is_some_and(|rules| *rules != auth_rec.stream_rules);
+        if !role_changed && !rules_changed {
+            return Ok(RoleUpdateOutcome::Unchanged);
+        }
+        let old_hash = auth_rec.auth_key.clone();
+        auth_rec.role = new_role_for_task.clone();
+        if let Some(rules) = new_stream_rules {
+            auth_rec.stream_rules = rules;
+        }
+        let json_val = serde_json::to_string(&auth_rec)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        state_for_update
+            .engine
+            .append("auth_keys", &update_id, DataValue::String(json_val), false)
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to update storage: {}", e),
+                )
+            })?;
+        // Apply cache/session/connection side effects in the blocking closure
+        // so cancellation cannot leave them out of sync with the durable write.
+        {
+            let mut cache = state_for_update.identity_cache.write().unwrap();
+            if let Some(identity) = cache.get_mut(&update_id) {
+                identity.capabilities = crate::security::capabilities_for_role(&new_role_for_task);
+                identity.stream_rules = auth_rec.stream_rules.clone();
             }
         }
-        _ => None,
-    };
-
-    let mut auth_rec = match opt_record {
-        Some(rec) => rec,
-        None => return (StatusCode::NOT_FOUND, "Key not found").into_response(),
-    };
-
-    if new_stream_rules.is_none()
-        && let Err(e) =
-            crate::security::normalize_stream_rules_for_role(&new_role, &auth_rec.stream_rules)
-    {
-        return (StatusCode::BAD_REQUEST, e).into_response();
-    }
-
-    let role_changed = auth_rec.role != new_role;
-    let rules_changed = new_stream_rules
-        .as_ref()
-        .is_some_and(|rules| *rules != auth_rec.stream_rules);
-    if !role_changed && !rules_changed {
-        return (
+        {
+            let mut sessions = state_for_update.sessions.lock().unwrap();
+            sessions.retain(|_, s| s.user_id != update_id);
+        }
+        kill_active_connections_for_hash(&state_for_update, &old_hash);
+        Ok(RoleUpdateOutcome::Updated {
+            stream_rules: auth_rec.stream_rules,
+        })
+    })
+    .await;
+    match update_result {
+        Ok(Ok(RoleUpdateOutcome::Unchanged)) => (
             StatusCode::OK,
             slide_headers,
             Json(serde_json::json!({
@@ -2501,60 +3089,21 @@ async fn system_auth_update_role_handler(
                 "message": "Role unchanged"
             })),
         )
-            .into_response();
-    }
-
-    let old_hash = auth_rec.auth_key.clone();
-    auth_rec.role = new_role.clone();
-    if let Some(rules) = new_stream_rules {
-        auth_rec.stream_rules = rules;
-    }
-
-    let json_val = match serde_json::to_string(&auth_rec) {
-        Ok(s) => s,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-
-    if let Err(e) = state
-        .engine
-        .append("auth_keys", trimmed_id, DataValue::String(json_val), false)
-    {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to update storage: {}", e),
+            .into_response(),
+        Ok(Ok(RoleUpdateOutcome::Updated { stream_rules })) => (
+            StatusCode::OK,
+            slide_headers,
+            Json(serde_json::json!({
+                "status": "success",
+                "key_id": trimmed_id,
+                "new_role": new_role,
+                "new_stream_rules": stream_rules
+            })),
         )
-            .into_response();
+            .into_response(),
+        Ok(Err((status, message))) => (status, message).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
-
-    // Update identity_cache in place with new capabilities and rules
-    {
-        let mut cache = state.identity_cache.write().unwrap();
-        if let Some(identity) = cache.get_mut(trimmed_id) {
-            identity.capabilities = crate::security::capabilities_for_role(&new_role);
-            identity.stream_rules = auth_rec.stream_rules.clone();
-        }
-    }
-
-    // Evict any cached REST session tied to this key_id
-    {
-        let mut sessions = state.sessions.lock().unwrap();
-        sessions.retain(|_, s| s.user_id != trimmed_id);
-    }
-
-    // Force-disconnect any live native TCP connection using the OLD capabilities
-    kill_active_connections_for_hash(&state, &old_hash);
-
-    (
-        StatusCode::OK,
-        slide_headers,
-        Json(serde_json::json!({
-            "status": "success",
-            "key_id": trimmed_id,
-            "new_role": new_role,
-            "new_stream_rules": auth_rec.stream_rules
-        })),
-    )
-        .into_response()
 }
 
 async fn ingest_handler(
@@ -2622,8 +3171,57 @@ async fn ingest_handler(
         }
     }
 
-    match state.engine.append_batch(items) {
-        Ok(recs) => (StatusCode::OK, slide_headers, Json(recs)).into_response(),
+    let (permits, waited) = match acquire_state_permits(&state, false).await {
+        Ok(value) => value,
+        Err(e) => {
+            return wire_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                WireError::from_liven(&e),
+                slide_headers,
+            );
+        }
+    };
+    if waited {
+        let access = match revalidate_rest_session_after_wait(&state, &headers).await {
+            Ok(access) => access,
+            Err(resp) => return resp,
+        };
+        if access.stream_rules.is_empty()
+            && (access.capabilities & crate::security::CAP_INSERT) == 0
+        {
+            return wire_error_response(
+                StatusCode::FORBIDDEN,
+                WireError::new(
+                    "insufficient_capabilities",
+                    "Insufficient capabilities: write access required",
+                ),
+                slide_headers,
+            );
+        }
+        for stream in &streams {
+            if let Err(e) =
+                crate::executor::authorize_stream(stream, crate::security::CAP_INSERT, &access)
+            {
+                let wire = match e {
+                    LivenError::InsufficientCapabilities => WireError::new(
+                        "insufficient_capabilities",
+                        "Insufficient capabilities: write access required",
+                    ),
+                    other => WireError::from_liven(&other),
+                };
+                return wire_error_response(StatusCode::FORBIDDEN, wire, slide_headers);
+            }
+        }
+    }
+    let engine = state.engine.clone();
+    let result = spawn_gated_wait(permits, move || engine.append_batch(items)).await;
+    match result {
+        Ok(Ok(recs)) => (StatusCode::OK, slide_headers, Json(recs)).into_response(),
+        Ok(Err(e)) => wire_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            WireError::from_liven(&e),
+            slide_headers,
+        ),
         Err(e) => wire_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             WireError::from_liven(&e),
@@ -2670,18 +3268,75 @@ async fn query_handler(
 
     match parse_query(&payload.query) {
         Ok(query) => {
-            match crate::executor::execute_query_for_access(&state.engine, &query, &access) {
-                Ok(results) => {
-                    let mut export_format = None;
-                    if let Query::Pipeline(ref stages) = query {
-                        for stage in stages {
-                            if let PipelineStage::Export { format } = stage {
-                                export_format = Some(*format);
-                                break;
-                            }
-                        }
+            let mut export_format = None;
+            if let Query::Pipeline(ref stages) = query {
+                for stage in stages {
+                    if let PipelineStage::Export { format } = stage {
+                        export_format = Some(*format);
+                        break;
                     }
-
+                }
+            }
+            let result = if crate::executor::query_is_cheap(&query) {
+                Ok(crate::executor::execute_query_for_access(
+                    &state.engine,
+                    &query,
+                    &access,
+                ))
+            } else {
+                let read_only = !crate::executor::query_is_mutation(&query);
+                let (permits, waited) = match acquire_state_permits(&state, read_only).await {
+                    Ok(value) => value,
+                    Err(e) => {
+                        return wire_error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            WireError::from_liven(&e),
+                            slide_headers,
+                        );
+                    }
+                };
+                let access_for_query = if waited {
+                    let access = match revalidate_rest_session_after_wait(&state, &headers).await {
+                        Ok(access) => access,
+                        Err(resp) => return resp,
+                    };
+                    if let Err(e) = crate::executor::authorize_query_str(&payload.query, &access) {
+                        let wire = match e {
+                            LivenError::InsufficientCapabilities => WireError::new(
+                                "insufficient_capabilities",
+                                "Insufficient capabilities for this query",
+                            ),
+                            other => WireError::from_liven(&other),
+                        };
+                        return wire_error_response(StatusCode::FORBIDDEN, wire, slide_headers);
+                    }
+                    access
+                } else {
+                    access.clone()
+                };
+                let engine = state.engine.clone();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let cancel_guard = CancelGuard::new(cancel.clone());
+                let result = {
+                    let cancel_for_query = cancel.clone();
+                    spawn_gated_wait(permits, move || {
+                        if cancel_for_query.load(Ordering::Relaxed) {
+                            return Ok(Vec::new());
+                        }
+                        execute_query_for_access_cancellable(
+                            &engine,
+                            &query,
+                            &access_for_query,
+                            &cancel_for_query,
+                        )
+                    })
+                    .await
+                };
+                drop(cancel_guard);
+                result
+            };
+            match result {
+                Ok(Ok(results)) => {
                     if let Some(fmt) = export_format {
                         // Server only supports JSONL format for exports
                         if fmt != ExportFormat::Jsonl {
@@ -2713,8 +3368,13 @@ async fn query_handler(
 
                     (StatusCode::OK, slide_headers, Json(results)).into_response()
                 }
-                Err(e) => wire_error_response(
+                Ok(Err(e)) => wire_error_response(
                     StatusCode::BAD_REQUEST,
+                    WireError::from_liven(&e),
+                    slide_headers,
+                ),
+                Err(e) => wire_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
                     WireError::from_liven(&e),
                     slide_headers,
                 ),
@@ -2944,6 +3604,8 @@ mod tests {
             sessions: Mutex::new(HashMap::new()),
             active_connections: Mutex::new(Vec::new()),
             identity_cache: std::sync::RwLock::new(HashMap::new()),
+            blocking_gate: Arc::new(tokio::sync::Semaphore::new(SERVER_BLOCKING_PERMITS)),
+            query_gate: Arc::new(tokio::sync::Semaphore::new(SERVER_READ_BLOCKING_PERMITS)),
         };
         state.sessions.lock().unwrap().insert(
             "session-id-1".to_string(),

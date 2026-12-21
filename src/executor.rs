@@ -7,7 +7,78 @@ use futures_util::stream::{self, Stream, StreamExt};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
+
+#[inline]
+fn cancel_requested(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+thread_local! {
+    /// Marks executes running on a server blocking thread so `run_blocking`
+    /// does not call `block_in_place` from inside the blocking pool.
+    static IN_BLOCKING_ENGINE_CONTEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(feature = "test-hooks")]
+static GATED_BLOCKING_ACTIVE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(feature = "test-hooks")]
+static GATED_BLOCKING_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(feature = "test-hooks")]
+pub(crate) fn reset_blocking_probe() {
+    GATED_BLOCKING_ACTIVE.store(0, Ordering::SeqCst);
+    GATED_BLOCKING_MAX.store(0, Ordering::SeqCst);
+}
+
+#[cfg(feature = "test-hooks")]
+pub(crate) fn blocking_probe() -> (usize, usize) {
+    (
+        GATED_BLOCKING_ACTIVE.load(Ordering::SeqCst),
+        GATED_BLOCKING_MAX.load(Ordering::SeqCst),
+    )
+}
+
+/// Tracks offloaded blocking engine work for deterministic test probes.
+pub(crate) struct BlockingProbeGuard;
+
+impl BlockingProbeGuard {
+    pub(crate) fn new() -> Self {
+        #[cfg(feature = "test-hooks")]
+        {
+            let active = GATED_BLOCKING_ACTIVE.fetch_add(1, Ordering::SeqCst) + 1;
+            GATED_BLOCKING_MAX.fetch_max(active, Ordering::SeqCst);
+        }
+        Self
+    }
+}
+
+impl Drop for BlockingProbeGuard {
+    fn drop(&mut self) {
+        #[cfg(feature = "test-hooks")]
+        {
+            GATED_BLOCKING_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// RAII marker for code executing inside a server offloaded blocking closure.
+pub(crate) struct EngineBlockingGuard(bool);
+
+impl EngineBlockingGuard {
+    pub(crate) fn enter() -> Self {
+        let prev = IN_BLOCKING_ENGINE_CONTEXT.with(|cell| cell.replace(true));
+        Self(prev)
+    }
+}
+
+impl Drop for EngineBlockingGuard {
+    fn drop(&mut self) {
+        IN_BLOCKING_ENGINE_CONTEXT.with(|cell| cell.set(self.0));
+    }
+}
 
 /// Map over `items` using the engine's dedicated scan pool. Never touches
 /// Rayon's global pool, so scan work cannot starve the flusher or the server.
@@ -278,8 +349,92 @@ pub fn execute_query_for_access(
     query: &Query,
     access: &crate::security::AccessPolicy,
 ) -> crate::error::Result<Vec<Record>> {
+    execute_query_for_access_inner(engine, query, access, None)
+}
+
+/// Cancellable variant used by server transports. Cancellation only aborts
+/// read-only pipeline/listen scans; mutations run to completion so durability
+/// and index consistency are preserved.
+pub(crate) fn execute_query_for_access_cancellable(
+    engine: &StorageEngine,
+    query: &Query,
+    access: &crate::security::AccessPolicy,
+    cancel: &AtomicBool,
+) -> crate::error::Result<Vec<Record>> {
+    execute_query_for_access_inner(engine, query, access, Some(cancel))
+}
+
+/// True for bounded, read-only queries that stay cheap enough to execute
+/// directly on the async transport task without blocking-pool overhead.
+/// Scans, aggregations, history reads, list/explain scans, memory recall,
+/// cross-stream correlation and all mutations return false.
+pub(crate) fn query_is_cheap(query: &Query) -> bool {
+    match query {
+        Query::Status => true,
+        Query::Pipeline(stages) => {
+            !has_history_stage(stages)
+                && !stages.iter().any(|stage| {
+                    matches!(
+                        stage,
+                        PipelineStage::Recall { .. } | PipelineStage::Correlate { .. }
+                    )
+                })
+                && stages.iter().any(|stage| match stage {
+                    PipelineStage::Get { .. } => true,
+                    PipelineStage::Filter { expr } => filter_is_unique_key_eq(expr),
+                    _ => false,
+                })
+        }
+        _ => false,
+    }
+}
+
+/// True for queries that perform durable mutations (or admin mutation work)
+/// and should use the shared blocking gate without consuming the read-query
+/// permit reservation.
+pub(crate) fn query_is_mutation(query: &Query) -> bool {
+    matches!(
+        query,
+        Query::Insert { .. }
+            | Query::InsertBatch { .. }
+            | Query::Upsert { .. }
+            | Query::UpsertBatch { .. }
+            | Query::Update { .. }
+            | Query::DeleteKey { .. }
+            | Query::Remember { .. }
+            | Query::Forget { .. }
+            | Query::Empty { .. }
+            | Query::Drop { .. }
+            | Query::PipelineUpdate { .. }
+            | Query::PipelineDelete { .. }
+            | Query::Backup { .. }
+            | Query::ShredTenant { .. }
+            | Query::RotateTenantKey { .. }
+    )
+}
+
+fn filter_is_unique_key_eq(expr: &FilterExpr) -> bool {
+    match expr {
+        FilterExpr::Simple {
+            field,
+            operator,
+            value,
+        } => field == "key" && *operator == Op::Eq && matches!(value, DataValue::String(_)),
+        FilterExpr::And { left, right } => {
+            filter_is_unique_key_eq(left) || filter_is_unique_key_eq(right)
+        }
+        _ => false,
+    }
+}
+
+fn execute_query_for_access_inner(
+    engine: &StorageEngine,
+    query: &Query,
+    access: &crate::security::AccessPolicy,
+    cancel: Option<&AtomicBool>,
+) -> crate::error::Result<Vec<Record>> {
     authorize_query(query, access)?;
-    let mut records = execute_query_visible(engine, query, Some(access))?;
+    let mut records = execute_query_visible(engine, query, Some(access), cancel)?;
     if matches!(query, Query::ListStreams) {
         records.retain(|record| {
             let stream = match &record.value {
@@ -968,7 +1123,6 @@ fn extract_key_from_filter(expr: &FilterExpr) -> Option<String> {
         FilterExpr::And { left, right } => {
             extract_key_from_filter(left).or_else(|| extract_key_from_filter(right))
         }
-        FilterExpr::Not { expr } => extract_key_from_filter(expr),
         _ => None,
     }
 }
@@ -1680,7 +1834,7 @@ fn has_history_stage(stages: &[PipelineStage]) -> bool {
 /// Executes any full parsed Query on the StorageEngine, returning results or execution errors.
 #[tracing::instrument(skip(engine, query), fields(query_type = ?query.variant_name()))]
 pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Result<Vec<Record>> {
-    execute_query_visible(engine, query, None)
+    execute_query_visible(engine, query, None, None)
 }
 
 /// Remove records of streams the caller may not see from a whole-database scan
@@ -1699,9 +1853,13 @@ fn execute_query_visible(
     engine: &StorageEngine,
     query: &Query,
     visibility: Option<&crate::security::AccessPolicy>,
+    cancel: Option<&AtomicBool>,
 ) -> crate::error::Result<Vec<Record>> {
     match query {
         Query::Pipeline(stages) => {
+            if cancel_requested(cancel) {
+                return Ok(Vec::new());
+            }
             if let Some(PipelineStage::From { stream_name }) = stages.first()
                 && !engine.list_streams().contains(stream_name)
             {
@@ -1747,8 +1905,12 @@ fn execute_query_visible(
                     }
                 }
                 let remaining: Vec<PipelineStage> = stages[2..].to_vec();
-                try_apply_pipeline_stages_to_vec(&mut records, engine, &remaining)?;
-                return Ok(records);
+                try_apply_pipeline_stages_to_vec_inner(&mut records, engine, &remaining, cancel)?;
+                return if cancel_requested(cancel) {
+                    Ok(Vec::new())
+                } else {
+                    Ok(records)
+                };
             }
 
             // Fast path: From | PageCursor reads directly from the sorted key
@@ -1769,8 +1931,12 @@ fn execute_query_visible(
                 if let Some(key) = extract_unique_key_from_pipeline(stages) {
                     let mut records =
                         engine.scan_history_stream_key(stream_name, &key, usize::MAX)?;
-                    try_apply_pipeline_stages_to_vec(&mut records, engine, stages)?;
-                    return Ok(records);
+                    try_apply_pipeline_stages_to_vec_inner(&mut records, engine, stages, cancel)?;
+                    return if cancel_requested(cancel) {
+                        Ok(Vec::new())
+                    } else {
+                        Ok(records)
+                    };
                 }
                 if let Some((start_ms, end_ms)) = has_time_range_filter(stages) {
                     let mut records = engine.scan_history_stream_time(
@@ -1779,8 +1945,12 @@ fn execute_query_visible(
                         end_ms,
                         usize::MAX,
                     )?;
-                    try_apply_pipeline_stages_to_vec(&mut records, engine, stages)?;
-                    return Ok(records);
+                    try_apply_pipeline_stages_to_vec_inner(&mut records, engine, stages, cancel)?;
+                    return if cancel_requested(cancel) {
+                        Ok(Vec::new())
+                    } else {
+                        Ok(records)
+                    };
                 }
             }
             if !history && let Some(key) = extract_unique_key_from_pipeline(stages) {
@@ -1803,12 +1973,20 @@ fn execute_query_visible(
                     .filter(|s| {
                         !matches!(s, PipelineStage::From { .. })
                             && !matches!(s, PipelineStage::Get { .. })
-                            && !matches!(s, PipelineStage::Filter { expr } if is_key_equality_filter(expr))
                     })
                     .collect();
                 let remaining_refs: Vec<PipelineStage> = remaining.into_iter().cloned().collect();
-                try_apply_pipeline_stages_to_vec(&mut records, engine, &remaining_refs)?;
-                return Ok(records);
+                try_apply_pipeline_stages_to_vec_inner(
+                    &mut records,
+                    engine,
+                    &remaining_refs,
+                    cancel,
+                )?;
+                return if cancel_requested(cancel) {
+                    Ok(Vec::new())
+                } else {
+                    Ok(records)
+                };
             }
 
             // Fast path: time-range filter on timestamp field.
@@ -1818,8 +1996,12 @@ fn execute_query_visible(
                 && let Some(PipelineStage::From { stream_name }) = stages.first()
             {
                 let mut records = engine.scan_by_time_range(stream_name, start_ms, end_ms)?;
-                try_apply_pipeline_stages_to_vec(&mut records, engine, stages)?;
-                return Ok(records);
+                try_apply_pipeline_stages_to_vec_inner(&mut records, engine, stages, cancel)?;
+                return if cancel_requested(cancel) {
+                    Ok(Vec::new())
+                } else {
+                    Ok(records)
+                };
             }
 
             // Default read path: the live key index (`scan_live_stream`) returns
@@ -1830,16 +2012,22 @@ fn execute_query_visible(
             // back into a full segment scan that returns every version.
             let mut records = match stages.first() {
                 Some(PipelineStage::From { stream_name }) if history => {
-                    engine.scan_history_stream(stream_name, usize::MAX)?
+                    engine.scan_history_stream_with_cancel(stream_name, usize::MAX, cancel)?
                 }
                 Some(PipelineStage::From { stream_name }) => {
-                    engine.scan_live_stream(stream_name, usize::MAX)?
+                    engine.scan_live_stream_with_cancel(stream_name, usize::MAX, cancel)?
                 }
-                _ if history => engine.scan_history_all(usize::MAX)?,
-                _ => engine.scan_historical()?,
+                _ if history => engine.scan_history_all_with_cancel(usize::MAX, cancel)?,
+                _ => engine.scan_historical_with_cancel(None, usize::MAX, cancel)?,
             };
             retain_visible_records(&mut records, visibility);
-            try_apply_pipeline_stages_to_vec(&mut records, engine, stages)?;
+            if cancel_requested(cancel) {
+                return Ok(Vec::new());
+            }
+            try_apply_pipeline_stages_to_vec_inner(&mut records, engine, stages, cancel)?;
+            if cancel_requested(cancel) {
+                return Ok(Vec::new());
+            }
             Ok(records)
         }
         Query::Insert {
@@ -2428,6 +2616,9 @@ fn execute_query_visible(
         }
         Query::Explain { inner_query } => Ok(execute_explain(engine, inner_query)),
         Query::Listen { pipeline } => {
+            if cancel_requested(cancel) {
+                return Ok(Vec::new());
+            }
             if let Some(PipelineStage::From { stream_name }) = pipeline.first()
                 && !engine.list_streams().contains(stream_name)
             {
@@ -2441,20 +2632,29 @@ fn execute_query_visible(
             let limit = get_limit_from_stages(pipeline);
             let history = has_history_stage(pipeline);
             let mut records = match (pipeline.first(), limit) {
-                (Some(PipelineStage::From { stream_name }), l) if history => {
-                    engine.scan_history_stream(stream_name, l.unwrap_or(usize::MAX))?
-                }
+                (Some(PipelineStage::From { stream_name }), l) if history => engine
+                    .scan_history_stream_with_cancel(
+                        stream_name,
+                        l.unwrap_or(usize::MAX),
+                        cancel,
+                    )?,
                 (Some(PipelineStage::From { stream_name }), Some(l)) => {
-                    engine.scan_live_stream(stream_name, l)?
+                    engine.scan_live_stream_with_cancel(stream_name, l, cancel)?
                 }
                 (Some(PipelineStage::From { stream_name }), None) => {
-                    engine.scan_live_stream(stream_name, usize::MAX)?
+                    engine.scan_live_stream_with_cancel(stream_name, usize::MAX, cancel)?
                 }
-                (_, Some(l)) => engine.scan_historical_limited(l)?,
-                (_, None) => engine.scan_historical()?,
+                (_, Some(l)) => engine.scan_historical_with_cancel(None, l, cancel)?,
+                (_, None) => engine.scan_historical_with_cancel(None, usize::MAX, cancel)?,
             };
             retain_visible_records(&mut records, visibility);
-            try_apply_pipeline_stages_to_vec(&mut records, engine, pipeline)?;
+            if cancel_requested(cancel) {
+                return Ok(Vec::new());
+            }
+            try_apply_pipeline_stages_to_vec_inner(&mut records, engine, pipeline, cancel)?;
+            if cancel_requested(cancel) {
+                return Ok(Vec::new());
+            }
             Ok(records)
         }
     }
@@ -2462,28 +2662,47 @@ fn execute_query_visible(
 
 /// Executes a pipeline query on static historical database records.
 pub fn execute_query_historical(engine: &StorageEngine, stages: &[PipelineStage]) -> Vec<Record> {
-    execute_query_historical_visible(engine, stages, None)
+    execute_query_historical_visible(engine, stages, None, None)
 }
 
 fn execute_query_historical_visible(
     engine: &StorageEngine,
     stages: &[PipelineStage],
     visibility: Option<&crate::security::AccessPolicy>,
+    cancel: Option<&AtomicBool>,
 ) -> Vec<Record> {
+    try_execute_query_historical_visible(engine, stages, visibility, cancel).unwrap_or_default()
+}
+
+fn try_execute_query_historical_visible(
+    engine: &StorageEngine,
+    stages: &[PipelineStage],
+    visibility: Option<&crate::security::AccessPolicy>,
+    cancel: Option<&AtomicBool>,
+) -> crate::error::Result<Vec<Record>> {
+    if cancel_requested(cancel) {
+        return Ok(Vec::new());
+    }
     let history = has_history_stage(stages);
     let mut records = match stages.first() {
-        Some(PipelineStage::From { stream_name }) if history => engine
-            .scan_history_stream(stream_name, usize::MAX)
-            .unwrap_or_default(),
-        Some(PipelineStage::From { stream_name }) => engine
-            .scan_live_stream(stream_name, usize::MAX)
-            .unwrap_or_default(),
-        _ if history => engine.scan_history_all(usize::MAX).unwrap_or_default(),
-        _ => engine.scan_historical().unwrap_or_default(),
+        Some(PipelineStage::From { stream_name }) if history => {
+            engine.scan_history_stream_with_cancel(stream_name, usize::MAX, cancel)?
+        }
+        Some(PipelineStage::From { stream_name }) => {
+            engine.scan_live_stream_with_cancel(stream_name, usize::MAX, cancel)?
+        }
+        _ if history => engine.scan_history_all_with_cancel(usize::MAX, cancel)?,
+        _ => engine.scan_historical_with_cancel(None, usize::MAX, cancel)?,
     };
     retain_visible_records(&mut records, visibility);
-    apply_pipeline_stages_to_vec(&mut records, engine, stages);
-    records
+    if cancel_requested(cancel) {
+        return Ok(Vec::new());
+    }
+    try_apply_pipeline_stages_to_vec_inner(&mut records, engine, stages, cancel)?;
+    if cancel_requested(cancel) {
+        return Ok(Vec::new());
+    }
+    Ok(records)
 }
 
 /// Helper to apply stages sequentially on a Vector.
@@ -2508,7 +2727,20 @@ pub fn try_apply_pipeline_stages_to_vec(
     engine: &StorageEngine,
     stages: &[PipelineStage],
 ) -> crate::error::Result<()> {
+    try_apply_pipeline_stages_to_vec_inner(records, engine, stages, None)
+}
+
+fn try_apply_pipeline_stages_to_vec_inner(
+    records: &mut Vec<Record>,
+    engine: &StorageEngine,
+    stages: &[PipelineStage],
+    cancel: Option<&AtomicBool>,
+) -> crate::error::Result<()> {
     for stage in stages {
+        if cancel_requested(cancel) {
+            records.clear();
+            return Ok(());
+        }
         match stage {
             PipelineStage::From { stream_name } => {
                 records.retain(|r| r.stream_name == *stream_name);
@@ -2528,7 +2760,20 @@ pub fn try_apply_pipeline_stages_to_vec(
                 records.retain(|r| r.flags & 0x04 != 0 || r.key.as_str() == "*");
             }
             PipelineStage::Filter { expr } => {
-                records.retain(|r| evaluate_filter_expr(r, expr));
+                if cancel.is_some() {
+                    let mut kept = Vec::with_capacity(records.len());
+                    for r in records.drain(..) {
+                        if cancel_requested(cancel) {
+                            return Ok(());
+                        }
+                        if evaluate_filter_expr(&r, expr) {
+                            kept.push(r);
+                        }
+                    }
+                    *records = kept;
+                } else {
+                    records.retain(|r| evaluate_filter_expr(r, expr));
+                }
             }
             PipelineStage::VectorFilter {
                 field,
@@ -3134,20 +3379,33 @@ pub(crate) async fn execute_query_stream_for_access(
     engine: Arc<StorageEngine>,
     stages: Vec<PipelineStage>,
     access: crate::security::AccessPolicy,
-) -> impl Stream<Item = Record> {
+    permits: Vec<tokio::sync::OwnedSemaphorePermit>,
+    cancel: Arc<AtomicBool>,
+) -> crate::error::Result<impl Stream<Item = Record>> {
     let history_engine = engine.clone();
     let history_stages = stages.clone();
     let history_access = access.clone();
     let historical = tokio::task::spawn_blocking(move || {
-        execute_query_historical_visible(&history_engine, &history_stages, Some(&history_access))
+        let _permits = permits;
+        let _probe = BlockingProbeGuard::new();
+        let _ctx = EngineBlockingGuard::enter();
+        try_execute_query_historical_visible(
+            &history_engine,
+            &history_stages,
+            Some(&history_access),
+            Some(cancel.as_ref()),
+        )
     })
     .await
-    .unwrap_or_else(|e| {
-        tracing::error!("Historical replay task failed: {e}");
-        Vec::new()
-    });
+    .map_err(|e| LivenError::Internal(format!("Historical replay task failed: {e}")))??;
     let rx = engine.subscribe();
-    build_query_stream(engine, stages, Some(access), historical, rx)
+    Ok(build_query_stream(
+        engine,
+        stages,
+        Some(access),
+        historical,
+        rx,
+    ))
 }
 
 fn execute_query_stream_visible(
@@ -3156,7 +3414,7 @@ fn execute_query_stream_visible(
     visibility: Option<crate::security::AccessPolicy>,
 ) -> impl Stream<Item = Record> {
     // Stream historical records first
-    let historical = execute_query_historical_visible(&engine, &stages, visibility.as_ref());
+    let historical = execute_query_historical_visible(&engine, &stages, visibility.as_ref(), None);
 
     // Setup active subscription for real-time live events
     let rx = engine.subscribe();
@@ -3213,6 +3471,9 @@ fn build_query_stream(
 /// inside a multi-threaded Tokio runtime the worker hands its other tasks off
 /// first (`block_in_place`); anywhere else the closure simply runs.
 fn run_blocking<T>(f: impl FnOnce() -> T) -> T {
+    if IN_BLOCKING_ENGINE_CONTEXT.with(|cell| cell.get()) {
+        return f();
+    }
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(f)
@@ -3256,5 +3517,176 @@ mod pending_tests {
         }));
         assert!(result.is_err());
         assert_eq!(engine.pending_insert_count(), 0);
+    }
+}
+
+#[cfg(all(test, feature = "test-hooks"))]
+mod cancel_tests {
+    use super::*;
+    use crate::parser::parse_query;
+    use crate::storage::StorageOptions;
+
+    #[test]
+    fn cheap_query_classification_covers_the_whole_pipeline() {
+        use crate::parser::parse_query;
+        use crate::types::Query;
+
+        let parse = |q: &str| parse_query(q).unwrap();
+        assert!(query_is_cheap(&parse(r#"from("s") | get("k")"#)));
+        assert!(query_is_cheap(&parse(
+            r#"from("s") | filter(key == "k") | count()"#
+        )));
+        assert!(query_is_cheap(&parse(r#"from("s") | get("k") | map(a)"#)));
+        assert!(query_is_cheap(&Query::Status));
+
+        // Listings, explain plans, scans, history and aggregation touch
+        // potentially large collections or disk and must go through the gate.
+        assert!(!query_is_cheap(&Query::ListStreams));
+        assert!(!query_is_cheap(&Query::Explain {
+            inner_query: Box::new(parse(r#"from("s") | count()"#)),
+        }));
+        assert!(!query_is_cheap(&Query::Explain {
+            inner_query: Box::new(Query::Status),
+        }));
+        assert!(!query_is_cheap(&parse(r#"from("s") | count()"#)));
+        assert!(!query_is_cheap(&parse(
+            r#"from("s") | history() | get("k")"#
+        )));
+        assert!(!query_is_cheap(&parse(
+            r#"from("s") | filter(not key == "k")"#
+        )));
+
+        // An inexpensive key lookup followed by a whole-stream correlate or
+        // memory recall is not cheap.
+        let correlate = Query::Pipeline(vec![
+            PipelineStage::From {
+                stream_name: "s".to_string(),
+            },
+            PipelineStage::Get {
+                key: "k".to_string(),
+            },
+            PipelineStage::Correlate {
+                source_stream: "many".to_string(),
+                join_key: "id".to_string(),
+                within_ms: 1000,
+            },
+        ]);
+        assert!(!query_is_cheap(&correlate));
+        let recall = Query::Pipeline(vec![
+            PipelineStage::From {
+                stream_name: "memories".to_string(),
+            },
+            PipelineStage::Recall {
+                query: vec![1.0, 2.0],
+                k: 10,
+            },
+            PipelineStage::Get {
+                key: "k".to_string(),
+            },
+        ]);
+        assert!(!query_is_cheap(&recall));
+
+        assert!(query_is_mutation(&Query::Insert {
+            stream_name: "s".to_string(),
+            key: "k".to_string(),
+            value: serde_json::json!({"a": 1}),
+        }));
+        assert!(!query_is_mutation(&parse(r#"from("s") | get("k")"#)));
+        assert!(!query_is_mutation(&Query::ListStreams));
+    }
+
+    #[test]
+    fn key_equality_fast_path_preserves_other_filter_predicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            StorageOptions::new(dir.path())
+                .max_index_ram_bytes(64 * 1024 * 1024)
+                .snapshot_interval_secs(0)
+                .open()
+                .unwrap(),
+        );
+        engine
+            .append("s", "a", DataValue::String(r#"{"n":1}"#.to_string()), false)
+            .unwrap();
+        engine
+            .append("s", "b", DataValue::String(r#"{"n":2}"#.to_string()), false)
+            .unwrap();
+
+        let negated = parse_query(r#"from("s") | filter(not key == "a")"#).unwrap();
+        let rows = execute_query(&engine, &negated).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key.as_str(), "b");
+
+        let rejected = parse_query(r#"from("s") | filter(key == "a" and n == 999)"#).unwrap();
+        assert!(execute_query(&engine, &rejected).unwrap().is_empty());
+
+        let matched = parse_query(r#"from("s") | filter(key == "b" and n == 2)"#).unwrap();
+        let rows = execute_query(&engine, &matched).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key.as_str(), "b");
+    }
+
+    #[test]
+    fn cancelled_scan_skips_reads_and_preserves_durability_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            StorageOptions::new(dir.path())
+                .max_index_ram_bytes(64 * 1024 * 1024)
+                .snapshot_interval_secs(0)
+                .open()
+                .unwrap(),
+        );
+        let mut batch = Vec::new();
+        for i in 0..500 {
+            batch.push((
+                "s".to_string(),
+                format!("k{i}"),
+                DataValue::String(format!("v{i}")),
+            ));
+        }
+        engine.append_batch(batch).unwrap();
+        let frames_before = engine.frames_read.load(Ordering::Relaxed);
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let thread_engine = engine.clone();
+        let thread_cancel = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            crate::storage::set_read_test_hook(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+            });
+            let query = parse_query("from(\"s\") | count()").unwrap();
+            let access = crate::security::AccessPolicy::from_caps(crate::security::CAP_ROOT);
+            execute_query_for_access_cancellable(&thread_engine, &query, &access, &thread_cancel)
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        cancel.store(true, Ordering::SeqCst);
+        release_tx.send(()).unwrap();
+        let result = handle.join().unwrap().unwrap();
+        assert!(result.is_empty(), "cancelled scan must return no records");
+        assert_eq!(
+            engine.frames_read.load(Ordering::Relaxed),
+            frames_before,
+            "cancelled scan must not read record frames"
+        );
+        assert_eq!(engine.list_keys("s").len(), 500);
+
+        // Concurrent/combined durability: a write after cancellation survives a
+        // clean reopen with the original index intact.
+        engine
+            .append("after", "new", DataValue::String("kept".to_string()), false)
+            .unwrap();
+        drop(engine);
+        let reopened = StorageOptions::new(dir.path())
+            .max_index_ram_bytes(64 * 1024 * 1024)
+            .snapshot_interval_secs(0)
+            .open()
+            .unwrap();
+        assert_eq!(reopened.list_keys("s").len(), 500);
+        assert!(reopened.get("after", "new").unwrap().is_some());
     }
 }

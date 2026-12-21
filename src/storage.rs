@@ -6199,12 +6199,12 @@ impl StorageEngine {
     /// [`StorageEngine::scan_live_stream`]. Kept for the opt-in history view.
     #[tracing::instrument(skip(self))]
     pub fn scan_historical(&self) -> crate::error::Result<Vec<Record>> {
-        self.scan_segment_frames(usize::MAX, None, false, true)
+        self.scan_segment_frames(usize::MAX, None, false, true, None)
     }
 
     /// Like [`StorageEngine::scan_historical`] but stops early after `max_records`.
     pub fn scan_historical_limited(&self, max_records: usize) -> crate::error::Result<Vec<Record>> {
-        self.scan_segment_frames(max_records, None, false, true)
+        self.scan_segment_frames(max_records, None, false, true, None)
     }
 
     /// Segment-scan limited to `stream_name` (latest live version per key, no tombstones).
@@ -6213,7 +6213,18 @@ impl StorageEngine {
         stream_name: &str,
         max_records: usize,
     ) -> crate::error::Result<Vec<Record>> {
-        self.scan_segment_frames(max_records, Some(stream_name), false, true)
+        self.scan_segment_frames(max_records, Some(stream_name), false, true, None)
+    }
+
+    /// Cancellable segment scan used by subscription replay. Returns an empty
+    /// result when `cancel` is set before or during the scan.
+    pub(crate) fn scan_historical_with_cancel(
+        &self,
+        stream_filter: Option<&str>,
+        max_records: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> crate::error::Result<Vec<Record>> {
+        self.scan_segment_frames(max_records, stream_filter, false, true, cancel)
     }
 
     fn adjust_summary_charge(&self, delta: i64) {
@@ -6459,11 +6470,15 @@ impl StorageEngine {
         segment_id: u64,
         path: &Path,
         active_len: Option<u64>,
+        cancel: Option<&AtomicBool>,
         mut on_frame: F,
     ) -> crate::error::Result<()>
     where
         F: FnMut(&log_reader::LogFrame, &log_reader::ParsedLogPayload) -> crate::error::Result<()>,
     {
+        if scan_cancelled(cancel) {
+            return Ok(());
+        }
         let file = File::open(path).map_err(LivenError::Io)?;
         let actual_len = file.metadata().map_err(LivenError::Io)?.len();
         let file_len = active_len.map_or(actual_len, |l| l.min(actual_len));
@@ -6493,7 +6508,10 @@ impl StorageEngine {
             allow_partial_footer,
             self.cipher.clone(),
         )?;
-        while let Some(frame) = scanner.next_frame()? {
+        while !scan_cancelled(cancel) {
+            let Some(frame) = scanner.next_frame()? else {
+                break;
+            };
             if frame.flags & FLAG_STREAM_DROP != 0 || frame.shredded {
                 continue;
             }
@@ -6583,7 +6601,15 @@ impl StorageEngine {
         namespace: Option<&[String]>,
         time_range: Option<(i64, i64)>,
         max_records: usize,
+        cancel: Option<&AtomicBool>,
     ) -> crate::error::Result<Vec<Record>> {
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
+        }
+        run_scan_test_hook(stream_name);
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
+        }
         // Direct segment-file reader: keep compaction/retention from unlinking
         // inputs until the candidate snapshot has been scanned.
         let _backup = self.backup_lock.read().unwrap();
@@ -6594,24 +6620,36 @@ impl StorageEngine {
         });
         let mut records = Vec::new();
         for (segment_id, path) in candidates {
+            if scan_cancelled(cancel) {
+                return Ok(Vec::new());
+            }
             let active_len = self.capture_active_len(segment_id);
-            self.scan_history_segment_frames(segment_id, &path, active_len, |frame, parsed| {
-                if parsed.stream_name != stream_name
-                    || namespace.is_some_and(|expected| parsed.namespace != expected)
-                {
-                    return Ok(());
-                }
-                if let Some((start, end)) = time_range
-                    && (frame.timestamp < start || frame.timestamp > end)
-                {
-                    return Ok(());
-                }
-                self.frames_read.fetch_add(1, Ordering::Relaxed);
-                if let Some(record) = self.decode_history_frame(frame)? {
-                    records.push(record);
-                }
-                Ok(())
-            })?;
+            self.scan_history_segment_frames(
+                segment_id,
+                &path,
+                active_len,
+                cancel,
+                |frame, parsed| {
+                    if parsed.stream_name != stream_name
+                        || namespace.is_some_and(|expected| parsed.namespace != expected)
+                    {
+                        return Ok(());
+                    }
+                    if let Some((start, end)) = time_range
+                        && (frame.timestamp < start || frame.timestamp > end)
+                    {
+                        return Ok(());
+                    }
+                    self.frames_read.fetch_add(1, Ordering::Relaxed);
+                    if let Some(record) = self.decode_history_frame(frame)? {
+                        records.push(record);
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
         }
         self.finish_history_records(records, max_records)
     }
@@ -6631,19 +6669,25 @@ impl StorageEngine {
         let mut records = Vec::new();
         for (segment_id, path) in candidates {
             let active_len = self.capture_active_len(segment_id);
-            self.scan_history_segment_frames(segment_id, &path, active_len, |frame, parsed| {
-                if parsed.stream_name != stream_name
-                    || parsed.key != key
-                    || namespace.is_some_and(|expected| parsed.namespace != expected)
-                {
-                    return Ok(());
-                }
-                self.frames_read.fetch_add(1, Ordering::Relaxed);
-                if let Some(record) = self.decode_history_frame(frame)? {
-                    records.push(record);
-                }
-                Ok(())
-            })?;
+            self.scan_history_segment_frames(
+                segment_id,
+                &path,
+                active_len,
+                None,
+                |frame, parsed| {
+                    if parsed.stream_name != stream_name
+                        || namespace.is_some_and(|expected| parsed.namespace != expected)
+                        || parsed.key.as_str() != key
+                    {
+                        return Ok(());
+                    }
+                    self.frames_read.fetch_add(1, Ordering::Relaxed);
+                    if let Some(record) = self.decode_history_frame(frame)? {
+                        records.push(record);
+                    }
+                    Ok(())
+                },
+            )?;
         }
         self.finish_history_records(records, max_records)
     }
@@ -6664,32 +6708,38 @@ impl StorageEngine {
         let mut latest: HashMap<IndexKey, LogPointer> = HashMap::new();
         for (segment_id, path) in candidates {
             let active_len = self.capture_active_len(segment_id);
-            self.scan_history_segment_frames(segment_id, &path, active_len, |frame, parsed| {
-                if parsed.stream_name != stream_name
-                    || parsed.namespace != namespace
-                    || frame.timestamp > at_ms
-                {
-                    return Ok(());
-                }
-                let index_key = IndexKey::new(
-                    &parsed.namespace,
-                    &parsed.stream_name,
-                    parsed.key.as_bytes(),
-                )?;
-                let pointer = LogPointer {
-                    segment_id,
-                    file_offset: frame.file_offset,
-                    seq_id: frame.seq_id,
-                    timestamp: frame.timestamp,
-                };
-                let replace = latest
-                    .get(&index_key)
-                    .is_none_or(|current| pointer.seq_id > current.seq_id);
-                if replace {
-                    latest.insert(index_key, pointer);
-                }
-                Ok(())
-            })?;
+            self.scan_history_segment_frames(
+                segment_id,
+                &path,
+                active_len,
+                None,
+                |frame, parsed| {
+                    if parsed.stream_name != stream_name
+                        || parsed.namespace != namespace
+                        || frame.timestamp > at_ms
+                    {
+                        return Ok(());
+                    }
+                    let index_key = IndexKey::new(
+                        &parsed.namespace,
+                        &parsed.stream_name,
+                        parsed.key.as_bytes(),
+                    )?;
+                    let pointer = LogPointer {
+                        segment_id,
+                        file_offset: frame.file_offset,
+                        seq_id: frame.seq_id,
+                        timestamp: frame.timestamp,
+                    };
+                    let replace = latest
+                        .get(&index_key)
+                        .is_none_or(|current| pointer.seq_id > current.seq_id);
+                    if replace {
+                        latest.insert(index_key, pointer);
+                    }
+                    Ok(())
+                },
+            )?;
         }
         let pointers: Vec<(IndexKey, LogPointer)> = latest.into_iter().collect();
         self.read_history_pointers(pointers, max_records)
@@ -6706,7 +6756,17 @@ impl StorageEngine {
         stream_name: &str,
         max_records: usize,
     ) -> crate::error::Result<Vec<Record>> {
-        self.collect_history_stream_records(stream_name, None, None, max_records)
+        self.collect_history_stream_records(stream_name, None, None, max_records, None)
+    }
+
+    /// Cancellable history scan used by subscription replay.
+    pub(crate) fn scan_history_stream_with_cancel(
+        &self,
+        stream_name: &str,
+        max_records: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> crate::error::Result<Vec<Record>> {
+        self.collect_history_stream_records(stream_name, None, None, max_records, cancel)
     }
 
     /// History for one stream restricted to frames whose timestamps fall in
@@ -6723,6 +6783,7 @@ impl StorageEngine {
             None,
             Some((start_ms, end_ms)),
             max_records,
+            None,
         )
     }
 
@@ -6762,6 +6823,30 @@ impl StorageEngine {
     /// Opt-in history view across **all** streams: every frame, including tombstones
     /// and superseded versions, in ascending `sequence_id` order.
     pub fn scan_history_all(&self, max_records: usize) -> crate::error::Result<Vec<Record>> {
+        self.scan_history_all_impl(max_records, None)
+    }
+
+    /// Cancellable whole-history scan used by subscription replay.
+    pub(crate) fn scan_history_all_with_cancel(
+        &self,
+        max_records: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> crate::error::Result<Vec<Record>> {
+        self.scan_history_all_impl(max_records, cancel)
+    }
+
+    fn scan_history_all_impl(
+        &self,
+        max_records: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> crate::error::Result<Vec<Record>> {
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
+        }
+        run_scan_test_hook("*");
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
+        }
         let _backup = self.backup_lock.read().unwrap();
         self.ensure_history_summaries()?;
         let candidates: Vec<(u64, PathBuf)> = {
@@ -6770,14 +6855,26 @@ impl StorageEngine {
         };
         let mut records = Vec::new();
         for (segment_id, path) in candidates {
+            if scan_cancelled(cancel) {
+                return Ok(Vec::new());
+            }
             let active_len = self.capture_active_len(segment_id);
-            self.scan_history_segment_frames(segment_id, &path, active_len, |frame, _parsed| {
-                self.frames_read.fetch_add(1, Ordering::Relaxed);
-                if let Some(record) = self.decode_history_frame(frame)? {
-                    records.push(record);
-                }
-                Ok(())
-            })?;
+            self.scan_history_segment_frames(
+                segment_id,
+                &path,
+                active_len,
+                cancel,
+                |frame, _parsed| {
+                    self.frames_read.fetch_add(1, Ordering::Relaxed);
+                    if let Some(record) = self.decode_history_frame(frame)? {
+                        records.push(record);
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
         }
         self.finish_history_records(records, max_records)
     }
@@ -6795,7 +6892,17 @@ impl StorageEngine {
         stream_name: &str,
         max_records: usize,
     ) -> crate::error::Result<Vec<Record>> {
-        self.scan_live_stream_ns(&[], stream_name, max_records)
+        self.scan_live_stream_ns(&[], stream_name, max_records, None)
+    }
+
+    /// Cancellable live-stream scan used by subscription replay.
+    pub(crate) fn scan_live_stream_with_cancel(
+        &self,
+        stream_name: &str,
+        max_records: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> crate::error::Result<Vec<Record>> {
+        self.scan_live_stream_ns(&[], stream_name, max_records, cancel)
     }
 
     /// Return up to `limit` live records of a stream whose keys are strictly
@@ -6890,7 +6997,11 @@ impl StorageEngine {
         namespace: &[String],
         stream_name: &str,
         max_records: usize,
+        cancel: Option<&AtomicBool>,
     ) -> crate::error::Result<Vec<Record>> {
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
+        }
         let effective_limit = std::cmp::min(max_records, self.max_scan_results);
         let Ok(prefix) = IndexKey::stream_prefix(namespace, stream_name) else {
             return Ok(Vec::new());
@@ -6902,7 +7013,7 @@ impl StorageEngine {
         let mut entries: Vec<(IndexKey, LogPointer)> =
             Vec::with_capacity(effective_limit.min(4096));
         let mut after: Option<IndexKey> = None;
-        while entries.len() < effective_limit {
+        while entries.len() < effective_limit && !scan_cancelled(cancel) {
             let limit = (effective_limit - entries.len()).min(4096);
             let chunk = self.collect_live_entries_chunk(&prefix, after.as_ref(), limit);
             let count = chunk.len();
@@ -6915,6 +7026,9 @@ impl StorageEngine {
                 break;
             }
         }
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
+        }
         if let Some((_, pointer)) = entries
             .iter()
             .find(|(_, p)| self.bad_segments.read().unwrap().contains(&p.segment_id))
@@ -6926,6 +7040,10 @@ impl StorageEngine {
         }
 
         run_read_test_hook();
+        run_scan_test_hook(stream_name);
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
+        }
 
         // Resolve each referenced segment's handle once; the per-record path
         // otherwise locks the handle cache for every read.
@@ -6940,6 +7058,9 @@ impl StorageEngine {
 
         let read_error: Mutex<Option<LivenError>> = Mutex::new(None);
         let read_one = |key: &IndexKey, pointer: &LogPointer| -> Option<Record> {
+            if scan_cancelled(cancel) {
+                return None;
+            }
             let result = (|| -> crate::error::Result<Option<Record>> {
                 self.frames_read.fetch_add(1, Ordering::Relaxed);
                 if let Some(file) = handles.get(&pointer.segment_id) {
@@ -6982,6 +7103,9 @@ impl StorageEngine {
                 .filter_map(|(key, pointer)| read_one(key, pointer))
                 .collect(),
         };
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
+        }
         if let Some(error) = read_error.into_inner().unwrap() {
             return Err(error);
         }
@@ -7012,7 +7136,15 @@ impl StorageEngine {
         stream_filter: Option<&str>,
         include_tombstones: bool,
         dedup: bool,
+        cancel: Option<&AtomicBool>,
     ) -> crate::error::Result<Vec<Record>> {
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
+        }
+        run_scan_test_hook(stream_filter.unwrap_or("*"));
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
+        }
         // Direct segment-file scan: prevent compaction/retention from unlinking
         // a segment between directory enumeration and read.
         let _backup = self.backup_lock.read().unwrap();
@@ -7052,6 +7184,9 @@ impl StorageEngine {
         let scoping = stream_filter.is_some();
 
         for (segment_id, _path) in &segments {
+            if scan_cancelled(cancel) {
+                return Ok(Vec::new());
+            }
             if records.len() >= effective_limit {
                 break;
             }
@@ -7083,7 +7218,10 @@ impl StorageEngine {
             }
             let mut offset = frame_start;
 
-            while offset + 26 <= scan_end && records.len() < effective_limit {
+            while offset + 26 <= scan_end
+                && records.len() < effective_limit
+                && !scan_cancelled(cancel)
+            {
                 // Read the fixed header. When scoping, read a payload prefix in the
                 // same positional read so the stream can be identified cheaply.
                 let (payload_prefix_avail, header_bytes): (usize, [u8; 26]) = if scoping {
@@ -7229,6 +7367,9 @@ impl StorageEngine {
             }
         }
 
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
+        }
         // Check if we hit the global scan limit
         if records.len() >= self.max_scan_results && max_records > self.max_scan_results {
             return Err(LivenError::Query(format!(
@@ -7845,6 +7986,54 @@ fn run_read_test_hook() {
             hook();
         }
     }
+}
+
+#[cfg(feature = "test-hooks")]
+static SCAN_TEST_HOOK: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>> = Mutex::new(None);
+#[cfg(feature = "test-hooks")]
+static SCAN_TEST_HOOK_SET: AtomicBool = AtomicBool::new(false);
+
+/// Test-only hook invoked once at the start of a scan with the target stream
+/// name (`"*"` for whole-database scans). Compiled only with `test-hooks`.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn set_scan_test_hook<F>(hook: F)
+where
+    F: Fn(&str) + Send + Sync + 'static,
+{
+    *SCAN_TEST_HOOK.lock().unwrap() = Some(Arc::new(hook));
+    SCAN_TEST_HOOK_SET.store(true, Ordering::Release);
+}
+
+/// Remove the test-only scan hook.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn clear_scan_test_hook() {
+    *SCAN_TEST_HOOK.lock().unwrap() = None;
+    SCAN_TEST_HOOK_SET.store(false, Ordering::Release);
+}
+
+#[inline]
+fn run_scan_test_hook(stream: &str) {
+    #[cfg(feature = "test-hooks")]
+    {
+        if !SCAN_TEST_HOOK_SET.load(Ordering::Acquire) {
+            return;
+        }
+        let hook = SCAN_TEST_HOOK.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(stream);
+        }
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        let _ = stream;
+    }
+}
+
+#[inline]
+fn scan_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
 #[inline]
@@ -10966,7 +11155,7 @@ impl NamespaceHandle<'_> {
     /// Live scan of a stream in this namespace.
     pub fn scan(&self, stream_name: &str, max_records: usize) -> crate::error::Result<Vec<Record>> {
         self.engine
-            .scan_live_stream_ns(&self.namespace, stream_name, max_records)
+            .scan_live_stream_ns(&self.namespace, stream_name, max_records, None)
     }
 
     /// Live keys of a stream in this namespace.
@@ -11338,7 +11527,7 @@ mod history_equivalence_tests {
 
     fn legacy_history_stream(engine: &StorageEngine, stream: &str) -> Vec<Record> {
         let mut records = engine
-            .scan_segment_frames(usize::MAX, Some(stream), true, false)
+            .scan_segment_frames(usize::MAX, Some(stream), true, false, None)
             .unwrap();
         records.sort_by_key(|r| r.sequence_id);
         records
@@ -11378,7 +11567,7 @@ mod history_equivalence_tests {
         }
         let legacy_all = {
             let mut records = engine
-                .scan_segment_frames(usize::MAX, None, true, false)
+                .scan_segment_frames(usize::MAX, None, true, false, None)
                 .unwrap();
             records.sort_by_key(|r| r.sequence_id);
             records

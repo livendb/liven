@@ -859,7 +859,7 @@ impl LivenNamespace {
         max_records: usize,
     ) -> crate::error::Result<Vec<Record>> {
         self.engine
-            .scan_live_stream_ns(&self.namespace, &stream_name.into(), max_records)
+            .scan_live_stream_ns(&self.namespace, &stream_name.into(), max_records, None)
     }
 
     pub fn list_keys(&self, stream_name: impl Into<String>) -> Vec<String> {
