@@ -6948,6 +6948,35 @@ fn test_should_fail_sync() -> bool {
     }
 }
 
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static RETENTION_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Test-only hook invoked before retention validates/removes an expired key.
+/// Runs on the calling thread, so setting it inside the retention thread keeps
+/// concurrent tests isolated.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn set_retention_test_hook<F>(hook: F)
+where
+    F: FnOnce() + 'static,
+{
+    RETENTION_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[inline]
+fn run_retention_test_hook() {
+    #[cfg(feature = "test-hooks")]
+    {
+        let hook = RETENTION_TEST_HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
 #[inline]
 pub(crate) fn test_crash_point(point: &str) {
     #[cfg(feature = "test-hooks")]
@@ -9596,32 +9625,46 @@ impl StorageEngine {
             }
 
             let freed_bytes = path.metadata().map(|m| m.len()).unwrap_or(0);
-            let keys: Vec<IndexKey> = self
+            let keys: Vec<(IndexKey, LogPointer)> = self
                 .skipmap
                 .iter()
                 .filter(|entry| entry.value().segment_id == segment_id)
-                .map(|entry| entry.key().clone())
+                .map(|entry| (entry.key().clone(), *entry.value()))
                 .collect();
-            for key in keys {
-                let Some(pointer) = self.skipmap.get(&key).map(|entry| *entry.value()) else {
+            for (key, expired_pointer) in keys {
+                let Some(entry) = self.skipmap.get(&key) else {
                     continue;
                 };
+                if *entry.value() != expired_pointer {
+                    continue;
+                }
+                run_retention_test_hook();
+                // The flusher holds `active_file` while replacing pointers and
+                // updating the derived timestamp index/charges. Serialize the
+                // exact-entry removal with it so the primary index, timestamp
+                // index, and memory accounting stay consistent.
+                let removed = {
+                    let _active = self.active_file.lock().unwrap();
+                    entry.remove()
+                };
+                if !removed {
+                    continue;
+                }
+                drop(entry);
                 let stream_prefix = key.stream_prefix_of();
-                if self.read_record(pointer).is_ok() {
+                if self.read_record(expired_pointer).is_ok() {
                     self.timestamp_adapter(&stream_prefix).on_retention_remove(
                         &key,
                         &stream_prefix,
-                        pointer,
+                        expired_pointer,
                     );
                 }
-                if self.skipmap.remove(&key).is_some() {
-                    let charge = primary_charge(&key);
-                    self.index_ram_bytes.fetch_sub(charge, Ordering::SeqCst);
-                    let ns = key.decode_stream().map(|(ns, _)| ns).unwrap_or_default();
-                    self.namespace_counter(&ns)
-                        .fetch_sub(charge, Ordering::SeqCst);
-                    report.deleted_keys += 1;
-                }
+                let charge = primary_charge(&key);
+                self.index_ram_bytes.fetch_sub(charge, Ordering::SeqCst);
+                let ns = key.decode_stream().map(|(ns, _)| ns).unwrap_or_default();
+                self.namespace_counter(&ns)
+                    .fetch_sub(charge, Ordering::SeqCst);
+                report.deleted_keys += 1;
             }
 
             self.file_handles.lock().unwrap().remove(&segment_id);
