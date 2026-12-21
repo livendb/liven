@@ -2433,6 +2433,100 @@ impl StorageEngine {
         Some(SnapshotReplayPlan { active_id, replay })
     }
 
+    /// Drop an uncommitted compacted output left by a crash between publication
+    /// and the integrity manifest append. Only a fully valid V3 segment whose
+    /// footer entries are all covered by manifest-sealed segments still on disk
+    /// is removed; anything else is left for fail-closed recovery.
+    fn remove_uncommitted_compacted_outputs(
+        &self,
+        segments: &mut Vec<(u64, PathBuf)>,
+        manifest_sealed: &HashSet<u64>,
+    ) -> crate::error::Result<()> {
+        let Some(integrity) = self.integrity.as_ref() else {
+            return Ok(());
+        };
+        let candidates: Vec<(u64, PathBuf)> = segments
+            .iter()
+            .filter(|(id, _)| {
+                *id >= COMPACTION_ID_BASE
+                    && !manifest_sealed.contains(id)
+                    && integrity.latest_sealed(*id).is_none()
+            })
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+
+        let mut sealed_entries: HashSet<(u64, u32, [u8; footer::TOKEN_LEN])> = HashSet::new();
+        for (id, path) in segments.iter() {
+            if !manifest_sealed.contains(id) {
+                continue;
+            }
+            let Ok(file) = File::open(path) else {
+                continue;
+            };
+            let Ok(len) = file.metadata().map(|m| m.len()) else {
+                continue;
+            };
+            if let Ok(Some((parsed, _))) = read_segment_footer(&file, len) {
+                for entry in parsed.entries {
+                    sealed_entries.insert((entry.seq_id, entry.key_index, entry.token));
+                }
+            }
+        }
+        if sealed_entries.is_empty() {
+            return Ok(());
+        }
+
+        let mut remove = Vec::new();
+        for (id, path) in candidates {
+            let file = File::open(&path).map_err(LivenError::Io)?;
+            let len = file.metadata().map_err(LivenError::Io)?.len();
+            let (format, _) = detect_segment_format(&file, id)?;
+            if format != SegmentFormat::V3 {
+                continue;
+            }
+            let Some((parsed, footer_start)) = read_segment_footer(&file, len)? else {
+                continue;
+            };
+            if parsed.segment_id != id || parsed.entries.len() as u64 > parsed.frame_count {
+                continue;
+            }
+            self.validate_footer_gap(&file, id, footer_start, &parsed)?;
+            let bytes = fs::read(&path).map_err(LivenError::Io)?;
+            let computed = *blake3::hash(&bytes[..footer_start as usize]).as_bytes();
+            if computed != parsed.frames_hash {
+                return Err(LivenError::Integrity(format!(
+                    "recovery: compacted segment {id} frames hash mismatch"
+                )));
+            }
+            if parsed.entries.len() as u64 != parsed.frame_count {
+                continue;
+            }
+            if parsed
+                .entries
+                .iter()
+                .all(|entry| sealed_entries.contains(&(entry.seq_id, entry.key_index, entry.token)))
+            {
+                remove.push(id);
+            }
+        }
+
+        for id in &remove {
+            let path = self.segment_path(*id);
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(LivenError::Io(e)),
+            }
+        }
+        if !remove.is_empty() {
+            segments.retain(|(id, _)| !remove.contains(id));
+        }
+        Ok(())
+    }
+
     /// Scans the directory and rebuilds the concurrent SkipMap index
     fn recover(&mut self) -> crate::error::Result<()> {
         let mut segments = Vec::new();
@@ -2451,6 +2545,63 @@ impl StorageEngine {
 
         segments.sort_by_key(|a| a.0);
 
+        // Segments the manifest already considers sealed (never appended to).
+        let manifest_sealed: HashSet<u64> = self
+            .integrity
+            .as_ref()
+            .map(|integrity| integrity.sealed_ranges().into_keys().collect())
+            .unwrap_or_default();
+        if self.integrity.is_some() && !manifest_sealed.is_empty() {
+            self.remove_uncommitted_compacted_outputs(&mut segments, &manifest_sealed)?;
+        }
+
+        // Segments already removed by a durable manifest event. Compaction
+        // inputs are only skipped when their replacement chain resolves to a
+        // sealed segment still on disk (or an intentional retention delete), so
+        // a lost output cannot discard the only copy of acknowledged records.
+        let mut manifest_deleted: HashSet<u64> = HashSet::new();
+        let mut skipped_deleted: HashSet<u64> = HashSet::new();
+        if let Some(integrity) = self.integrity.as_ref() {
+            let present_ids: HashSet<u64> = segments.iter().map(|(id, _)| *id).collect();
+            let mut compacted_events: Vec<(Vec<u64>, Vec<u64>)> = Vec::new();
+            for entry in integrity.events() {
+                match entry.event {
+                    crate::integrity::IntegrityEvent::Compacted {
+                        inputs, outputs, ..
+                    } => {
+                        manifest_deleted.extend(inputs.iter().copied());
+                        compacted_events.push((inputs, outputs));
+                    }
+                    crate::integrity::IntegrityEvent::RetentionDeleted { ids, .. } => {
+                        manifest_deleted.extend(ids.iter().copied());
+                        skipped_deleted.extend(ids);
+                    }
+                    _ => {}
+                }
+            }
+            let mut covered = present_ids;
+            loop {
+                let mut changed = false;
+                for (inputs, outputs) in &compacted_events {
+                    if outputs.is_empty() || !outputs.iter().all(|output| covered.contains(output))
+                    {
+                        continue;
+                    }
+                    for input in inputs {
+                        if skipped_deleted.insert(*input) {
+                            changed = true;
+                        }
+                        if covered.insert(*input) {
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+
         #[cfg(feature = "test-hooks")]
         let profile = std::env::var_os("LIVEN_PROFILE_RECOVERY").is_some();
         #[cfg(feature = "test-hooks")]
@@ -2459,7 +2610,7 @@ impl StorageEngine {
         // Strict and repair recovery must inspect every frame; a snapshot would
         // let them skip a corrupted frame that the snapshot already covers.
         let snapshot = if self.recovery_mode == RecoveryMode::Default {
-            self.load_snapshot()
+            self.load_snapshot_with_deleted(&manifest_deleted)
         } else {
             None
         };
@@ -2495,7 +2646,8 @@ impl StorageEngine {
         // below the watermark are validated against the integrity manifest (or
         // the snapshot's own segment list when integrity is off) and are not
         // opened here.
-        let replay_plan = if self.loaded_snapshot_watermark.is_some() {
+        let replay_plan = if self.loaded_snapshot_watermark.is_some() && skipped_deleted.is_empty()
+        {
             snapshot_info
                 .as_ref()
                 .and_then(|info| self.snapshot_replay_plan(&segments, info))
@@ -2531,12 +2683,6 @@ impl StorageEngine {
         self.max_normal_segment_id = max_normal_segment_id;
         self.max_segment_id = max_segment_id;
 
-        // Segments the manifest already considers sealed (never appended to).
-        let manifest_sealed: HashSet<u64> = self
-            .integrity
-            .as_ref()
-            .map(|integrity| integrity.sealed_ranges().into_keys().collect())
-            .unwrap_or_default();
         let mut closed_normals: HashSet<u64> = manifest_sealed.clone();
         // Footer-bearing segments with no manifest seal yet; the seal is
         // completed after the replay pass (`recovery_seal`).
@@ -2576,6 +2722,9 @@ impl StorageEngine {
             {
                 continue;
             }
+            if skipped_deleted.contains(segment_id) {
+                continue;
+            }
             #[cfg(feature = "test-hooks")]
             {
                 replayed_segments += 1;
@@ -2605,7 +2754,11 @@ impl StorageEngine {
                         scan_end = start;
                         has_footer = true;
                         closed_normals.insert(*segment_id);
-                        if !manifest_sealed.contains(segment_id) {
+                        let is_manifest_deleted = !manifest_sealed.contains(segment_id)
+                            && self.integrity.as_ref().is_some_and(|integrity| {
+                                integrity.latest_sealed(*segment_id).is_some()
+                            });
+                        if !manifest_sealed.contains(segment_id) && !is_manifest_deleted {
                             recovered_footers.push((*segment_id, parsed, file_len, start));
                         }
                     }
@@ -3262,7 +3415,12 @@ impl StorageEngine {
     }
 
     /// Load the newest valid snapshot. Invalid snapshots are logged and ignored.
+    #[cfg(test)]
     fn load_snapshot(&self) -> Option<snapshot::SnapshotData> {
+        self.load_snapshot_with_deleted(&HashSet::new())
+    }
+
+    fn load_snapshot_with_deleted(&self, deleted: &HashSet<u64>) -> Option<snapshot::SnapshotData> {
         let dir = self.snapshots_dir();
         let entries = fs::read_dir(&dir).ok()?;
         let mut snapshots: Vec<(u64, PathBuf)> = entries
@@ -3279,7 +3437,7 @@ impl StorageEngine {
             .collect();
         snapshots.sort_by_key(|(watermark, _)| std::cmp::Reverse(*watermark));
         for (_, path) in snapshots {
-            match self.load_snapshot_file(&path) {
+            match self.load_snapshot_file(&path, deleted) {
                 Ok(data) => return Some(data),
                 Err(e) => warn!("discarding snapshot {}: {e}", path.display()),
             }
@@ -3287,7 +3445,11 @@ impl StorageEngine {
         None
     }
 
-    fn load_snapshot_file(&self, path: &Path) -> crate::error::Result<snapshot::SnapshotData> {
+    fn load_snapshot_file(
+        &self,
+        path: &Path,
+        deleted: &HashSet<u64>,
+    ) -> crate::error::Result<snapshot::SnapshotData> {
         let bytes = fs::read(path).map_err(LivenError::Io)?;
         let header = snapshot::SnapshotHeader::decode(&bytes)?;
         let payload_end = snapshot::SNAPSHOT_HEADER_LEN + header.payload_len as usize;
@@ -3328,6 +3490,16 @@ impl StorageEngine {
         let mut data =
             snapshot::decode_payload_with_watermark(&plain, header.version, header.watermark)?;
         let mut ids = referenced_snapshot_ids(&data.primary, &data.timestamps);
+        if ids.iter().any(|id| deleted.contains(id))
+            || data
+                .sealed_segments
+                .iter()
+                .any(|segment| deleted.contains(&segment.id))
+        {
+            return Err(LivenError::Integrity(
+                "snapshot references a manifest-deleted segment".to_string(),
+            ));
+        }
         // The active segment was mutable when the snapshot was written, so it is
         // not part of the segment-set hash. If any entry points into it, it must
         // still exist (a missing file means it was compacted away and this
@@ -6344,16 +6516,21 @@ impl StorageEngine {
             )));
         }
         let compacted_path = self.segment_path(compacted_segment_id);
-
-        // create_new: a collision must fail loudly instead of truncating a live
-        // segment. The disjoint ID ranges make this unreachable in practice.
+        // Write to a non-segment temp file and publish it only after every
+        // record, the V3 footer, and the file sync are complete. A crash before
+        // publication leaves an ignored temp file instead of an incomplete
+        // finalized segment that recovery would fail to open.
+        let tmp_path = self
+            .data_dir
+            .join(format!("{:020}.liven.compaction-tmp", compacted_segment_id));
         let mut comp_file = OpenOptions::new()
-            .create_new(true)
+            .create(true)
             .write(true)
             .read(true)
-            .open(&compacted_path)
+            .truncate(true)
+            .open(&tmp_path)
             .map_err(LivenError::Io)?;
-        pl_create(&compacted_path);
+        pl_create(&tmp_path);
 
         comp_file.lock_exclusive().map_err(LivenError::Io)?;
         test_crash_point("after_create");
@@ -6371,7 +6548,7 @@ impl StorageEngine {
             }
             .encode();
             comp_file.write_all(&header).map_err(LivenError::Io)?;
-            pl_write(&compacted_path, 0, SEGMENT_HEADER_LEN);
+            pl_write(&tmp_path, 0, SEGMENT_HEADER_LEN);
             header.to_vec()
         } else {
             Vec::new()
@@ -6546,7 +6723,7 @@ impl StorageEngine {
                 });
             }
             comp_file.write_all(&frame_buf).map_err(LivenError::Io)?;
-            pl_write(&compacted_path, offset, offset + frame_len);
+            pl_write(&tmp_path, offset, offset + frame_len);
             output_hash.update_frames(&frame_buf, seq_id, seq_id, 1);
             output_first_seq = output_first_seq.min(seq_id);
             output_last_seq = output_last_seq.max(seq_id);
@@ -6555,8 +6732,8 @@ impl StorageEngine {
         }
 
         test_crash_point("after_write");
-        comp_file.sync_data().map_err(LivenError::Io)?;
-        pl_sync(&compacted_path, offset);
+        comp_file.sync_all().map_err(LivenError::Io)?;
+        pl_sync(&tmp_path, offset);
         if use_footer {
             let frames_hash = output_hash.content_hash_so_far().unwrap_or([0u8; 32]);
             let parsed = footer::Footer {
@@ -6567,22 +6744,35 @@ impl StorageEngine {
             };
             let bytes = parsed.encode();
             comp_file.write_all(&bytes).map_err(LivenError::Io)?;
-            comp_file.sync_data().map_err(LivenError::Io)?;
+            comp_file.sync_all().map_err(LivenError::Io)?;
             offset += bytes.len() as u64;
-            pl_sync(&compacted_path, offset);
+            pl_sync(&tmp_path, offset);
             output_hash.update_bytes(&bytes);
             test_crash_point("after_footer");
         }
         test_crash_point("after_sync_data");
         comp_file.unlock().map_err(LivenError::Io)?;
+        drop(comp_file);
 
         if let Some(reason) = abort_reason {
-            // Never delete sources we may have failed to copy.
+            // Never publish a partial output or delete sources we may have
+            // failed to copy.
+            let _ = fs::remove_file(&tmp_path);
             warn!("Compaction aborted: {reason}; old segments kept");
             return Err(LivenError::Internal(format!(
                 "compaction aborted: {reason}; old segments kept"
             )));
         }
+
+        // A collision must fail loudly instead of overwriting a live segment.
+        if compacted_path.exists() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(LivenError::Internal(format!(
+                "compaction output segment {compacted_segment_id} already exists"
+            )));
+        }
+        fs::rename(&tmp_path, &compacted_path).map_err(LivenError::Io)?;
+        pl_rename(&tmp_path, &compacted_path);
 
         // Make the new segment's directory entry durable *before* removing the
         // sources. A crash from here on therefore leaves either the old or the new
@@ -6593,6 +6783,7 @@ impl StorageEngine {
         if let Some(integrity) = &self.integrity {
             if let Some(sealed) = output_hash.seal() {
                 integrity.append_segment_sealed(&sealed, "compaction")?;
+                test_crash_point("after_segment_sealed");
             }
             integrity.append_compacted(&input_ids, &[compacted_segment_id], "compaction")?;
         }
@@ -6814,6 +7005,14 @@ fn pl_unlink(path: &Path) {
     crate::power_loss::record_unlink(path);
     #[cfg(not(feature = "test-hooks"))]
     let _ = path;
+}
+
+#[inline]
+fn pl_rename(from: &Path, to: &Path) {
+    #[cfg(feature = "test-hooks")]
+    crate::power_loss::record_rename(from, to);
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = (from, to);
 }
 
 #[inline]
