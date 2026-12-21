@@ -213,18 +213,16 @@ fn retention_and_deletes_clear_the_live_high_water_flag() {
     let keys: Vec<String> = (0..100_000u32).map(key).collect();
     e.append_tombstone_batch(&sname, &keys).unwrap();
 
-    // Deletes release the live-key charge, but each tombstone is still a
-    // historical frame charged to the history metadata, so the combined index
-    // remains over budget and new keys stay rejected.
+    // Deletes release the live-key charge. Summaries are bounded per segment
+    // (not charged per tombstone frame), so deleting the live keys brings usage
+    // back down and a new key fits again.
     let usage = e.index_usage();
     assert!(
-        usage.used_bytes >= usage.high_water_bytes,
-        "history frames keep usage high: {usage:?}"
+        usage.used_bytes < usage.limit_bytes,
+        "deletes must free the budget: {usage:?}"
     );
-    let err = e
-        .append(&sname, "after-delete", DataValue::String("z".into()), false)
-        .expect_err("history metadata keeps the budget full");
-    assert!(matches!(err, LivenError::IndexRamLimitExceeded { .. }));
+    e.append(&sname, "after-delete", DataValue::String("z".into()), false)
+        .expect("a new key fits after deletes free the live charge");
 }
 
 #[test]

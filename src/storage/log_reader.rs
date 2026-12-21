@@ -50,6 +50,7 @@ pub(crate) struct LogFrame {
     pub timestamp: i64,
     pub type_tag: u8,
     pub flags: u8,
+    pub crc32: u32,
     /// Raw payload bytes exactly as stored on disk (an AEAD envelope when
     /// `FLAG_ENCRYPTED_PAYLOAD` is set).
     pub payload: Vec<u8>,
@@ -64,6 +65,8 @@ pub(crate) struct LogFrame {
 /// Result of scanning one segment.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SegmentScanOutcome {
+    /// Lowest seq over complete frames.
+    pub min_seq: u64,
     /// Highest seq over complete frames (header + payload fit), ignoring
     /// CRC/decode failures. Used to pick the active segment.
     pub max_seq: u64,
@@ -118,7 +121,10 @@ impl SegmentLogScanner {
             allow_partial_footer,
             cipher,
             done: false,
-            outcome: SegmentScanOutcome::default(),
+            outcome: SegmentScanOutcome {
+                min_seq: u64::MAX,
+                ..SegmentScanOutcome::default()
+            },
         })
     }
 
@@ -193,6 +199,7 @@ impl SegmentLogScanner {
             // A complete frame (header and payload both fit). Count it for
             // active-id selection before any CRC/decode validation.
             self.outcome.max_seq = self.outcome.max_seq.max(seq_id);
+            self.outcome.min_seq = self.outcome.min_seq.min(seq_id);
             self.outcome.has_frame = true;
             let next_pos = frame_offset + frame_len;
 
@@ -293,6 +300,7 @@ impl SegmentLogScanner {
                 timestamp,
                 type_tag,
                 flags,
+                crc32: declared_crc,
                 payload,
                 parsed,
                 shredded,
@@ -514,7 +522,7 @@ impl LogReader {
     }
 }
 
-fn read_first_frame_seq(file: &File, frame_start: u64, scan_end: u64) -> Option<u64> {
+pub(crate) fn read_first_frame_seq(file: &File, frame_start: u64, scan_end: u64) -> Option<u64> {
     if frame_start + 26 > scan_end {
         return None;
     }
@@ -1118,4 +1126,21 @@ mod tests {
         }
         assert!(n > 0);
     }
+}
+
+/// First committed frame sequence in a segment file, if any.
+pub(crate) fn first_seq_in_segment_file(path: &Path, segment_id: u64) -> Option<u64> {
+    let file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let (format, frame_start) = detect_segment_format(&file, segment_id).ok()?;
+    if format == SegmentFormat::V2TornHeader {
+        return None;
+    }
+    let mut scan_end = file_len;
+    if format == SegmentFormat::V3
+        && let Ok(Some((_, start))) = read_segment_footer(&file, file_len)
+    {
+        scan_end = start;
+    }
+    read_first_frame_seq(&file, frame_start, scan_end)
 }

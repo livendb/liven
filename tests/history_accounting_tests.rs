@@ -1,12 +1,24 @@
-//! History metadata is charged to the same index RAM budget as the live index.
+//! History summaries are charged to the same index RAM budget as the live
+//! index, at their actual size (not per historical frame).
 
-use liven::error::LivenError;
-use liven::storage::{HISTORY_FRAME_BYTES, RecoveryMode, StorageOptions};
+use liven::storage::StorageOptions;
 use liven::types::DataValue;
 use tempfile::tempdir;
 
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
 #[test]
-fn every_historical_frame_is_charged_including_updates_and_tombstones() {
+fn active_summary_is_charged_without_a_per_frame_charge() {
     let dir = tempdir().unwrap();
     let engine = StorageOptions::new(dir.path())
         .segment_size(1024 * 1024)
@@ -14,105 +26,87 @@ fn every_historical_frame_is_charged_including_updates_and_tombstones() {
         .open()
         .unwrap();
 
-    // New key: live charge = 1 (ns) + 2+1 ("s") + 2+2 ("k0") = 6 + 64 + 64 = 134,
-    // plus one history frame.
+    // One live key: IndexKey = 1 (ns count) + 2 (stream len) + 1 ("s") + 2 ("k0")
+    // = 6 bytes; primary node = 64; timestamp node = 64 = 134 bytes.
     engine.append("s", "k0", DataValue::Int(1), false).unwrap();
-    assert_eq!(
-        engine
-            .index_ram_bytes
-            .load(std::sync::atomic::Ordering::SeqCst),
-        134 + HISTORY_FRAME_BYTES
+    let used_one = engine.index_usage().used_bytes;
+    let summary_charge = used_one - 134;
+    assert!(
+        summary_charge > 0,
+        "the active summary must be charged: {used_one}"
     );
 
-    // Update of the same key adds a history frame but no live-key charge.
+    // An update adds no per-frame history charge and no live charge.
     engine.append("s", "k0", DataValue::Int(2), false).unwrap();
-    assert_eq!(
-        engine
-            .index_ram_bytes
-            .load(std::sync::atomic::Ordering::SeqCst),
-        134 + 2 * HISTORY_FRAME_BYTES
-    );
+    assert_eq!(engine.index_usage().used_bytes, 134 + summary_charge);
 
-    // Tombstone releases the live-key charge and adds another history frame.
+    // A tombstone releases the live charge; the summary stays charged (same
+    // stream and key, no new bloom layer).
     engine.append("s", "k0", DataValue::Null, true).unwrap();
-    assert_eq!(
-        engine
-            .index_ram_bytes
-            .load(std::sync::atomic::Ordering::SeqCst),
-        3 * HISTORY_FRAME_BYTES
-    );
+    assert_eq!(engine.index_usage().used_bytes, summary_charge);
 
     // A history scan finds the frames and does not change the charge.
     assert_eq!(
         engine.scan_history_stream("s", usize::MAX).unwrap().len(),
         3
     );
-    assert_eq!(
-        engine
-            .index_ram_bytes
-            .load(std::sync::atomic::Ordering::SeqCst),
-        3 * HISTORY_FRAME_BYTES
-    );
+    assert_eq!(engine.index_usage().used_bytes, summary_charge);
 }
 
 #[test]
-fn history_metadata_uses_the_live_index_budget_semantics() {
-    let dir = tempdir().unwrap();
+fn sealed_summaries_load_from_snapshot_and_count_toward_the_budget() {
+    let source = tempdir().unwrap();
     {
-        let engine = StorageOptions::new(dir.path())
-            .segment_size(1024 * 1024)
+        let engine = StorageOptions::new(source.path())
+            .segment_size(256)
             .max_index_ram_bytes(64 * 1024 * 1024)
+            .snapshot_interval_secs(0)
             .open()
             .unwrap();
-        for i in 0..10 {
+        for i in 0..20 {
             engine
-                .append("s", &format!("k{i}"), DataValue::Int(i as i64), false)
+                .append(
+                    "s",
+                    &format!("k{i}"),
+                    DataValue::String("x".repeat(40)),
+                    false,
+                )
                 .unwrap();
         }
-        // 10 live keys (1340 bytes) + 10 history frames (2880 bytes) = 4220.
-        assert_eq!(
-            engine
-                .index_ram_bytes
-                .load(std::sync::atomic::Ordering::SeqCst),
-            10 * 134 + 10 * HISTORY_FRAME_BYTES
-        );
     }
 
-    // A limit between the live index and the combined total: Default recovery
-    // loads anyway and warns; Strict recovery refuses.
-    let open = |mode: RecoveryMode| {
-        StorageOptions::new(dir.path())
-            .segment_size(1024 * 1024)
-            .recovery_mode(mode)
-            .max_index_ram_bytes(3000)
+    // One copy keeps the clean-shutdown snapshot (sealed summaries loaded);
+    // the other loses it and rebuilds nothing until a history query.
+    let with_snap = tempdir().unwrap();
+    let no_snap = tempdir().unwrap();
+    copy_dir(source.path(), with_snap.path());
+    copy_dir(source.path(), no_snap.path());
+    let _ = std::fs::remove_dir_all(no_snap.path().join("snapshots"));
+
+    let open = |dir: &std::path::Path| {
+        StorageOptions::new(dir)
+            .segment_size(256)
+            .max_index_ram_bytes(64 * 1024 * 1024)
+            .snapshot_interval_secs(0)
             .open()
+            .unwrap()
     };
-    let err = match open(RecoveryMode::Strict) {
-        Ok(_) => panic!("history metadata must count toward strict recovery budget"),
-        Err(e) => e,
-    };
+    let snap_engine = open(with_snap.path());
+    assert!(snap_engine.loaded_snapshot_watermark().is_some());
+    let snap_used = snap_engine.index_usage().used_bytes;
+
+    let plain_engine = open(no_snap.path());
+    assert!(plain_engine.loaded_snapshot_watermark().is_none());
+    let plain_used = plain_engine.index_usage().used_bytes;
     assert!(
-        matches!(err, LivenError::IndexRamLimitExceeded { .. }),
-        "unexpected strict error: {err:?}"
+        snap_used > plain_used,
+        "sealed summaries loaded from the snapshot must be charged ({snap_used} vs {plain_used})"
     );
 
-    let engine = open(RecoveryMode::Default).expect("default recovery loads anyway");
-    let usage = engine.index_usage();
-    assert_eq!(usage.limit_bytes, 3000);
-    assert_eq!(usage.used_bytes, 4220);
-    assert!(usage.high_water_reached);
-
-    // Overwrites and tombstones stay allowed (live index behaviour).
-    engine.append("s", "k0", DataValue::Int(99), false).unwrap();
-    engine.append("s", "k1", DataValue::Null, true).unwrap();
-
-    // New keys are rejected until usage drops or the limit is raised.
-    let err = engine
-        .append("s", "brand-new", DataValue::Int(1), false)
-        .expect_err("new key over budget must be rejected");
-    assert!(
-        matches!(err, LivenError::IndexRamLimitExceeded { .. }),
-        "unexpected error: {err:?}"
-    );
-    assert!(engine.get("s", "brand-new").unwrap().is_none());
+    // Both serve the same history, and building the missing summaries lazily
+    // charges the plain copy.
+    let a = snap_engine.scan_history_stream("s", usize::MAX).unwrap();
+    let b = plain_engine.scan_history_stream("s", usize::MAX).unwrap();
+    assert_eq!(a.len(), 20);
+    assert_eq!(b.len(), 20);
 }

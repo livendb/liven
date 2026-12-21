@@ -218,12 +218,13 @@ fn test_index_ram_limits() {
     ));
     let _ = fs::remove_dir_all(&path);
 
-    // Each new key charges live-index bytes (key + 64 + 64 = 133 for "s1:k1")
-    // plus one history frame (288): 421 bytes. Two keys are 842 bytes; three
-    // are 1263 (exceeds the 1000-byte limit).
+    // Each new key charges live-index bytes (IndexKey 9 + 64 primary + 64
+    // timestamp = 137); the per-segment summary is charged once at its actual
+    // size (~509 bytes) instead of per historical frame. Two keys fit under
+    // 850 bytes; a third does not.
     let engine = liven::storage::StorageOptions::new(&path)
         .segment_size(1024 * 1024)
-        .max_index_ram_bytes(1000)
+        .max_index_ram_bytes(850)
         .open()
         .unwrap();
 
@@ -237,15 +238,16 @@ fn test_index_ram_limits() {
     let err_msg = err.unwrap_err().to_string();
     assert!(err_msg.starts_with("Index RAM limit"), "got: {}", err_msg);
 
-    // Tombstone of an existing key should succeed (it adds only a history frame).
+    // Tombstone of an existing key succeeds and releases its live charge.
     engine.append("s1", "k1", DataValue::Null, true).unwrap();
-
-    // Overwrites of existing keys remain allowed over budget, while a new key
-    // is still rejected because history metadata keeps the budget full.
+    // Overwrites of existing keys stay allowed.
     engine.append("s1", "k2", DataValue::Int(2), false).unwrap();
+    // The freed live charge now fits one new key...
+    engine.append("s1", "k3", DataValue::Int(1), false).unwrap();
+    // ...and the next new key is rejected again.
     let err = engine
-        .append("s1", "k3", DataValue::Int(1), false)
-        .expect_err("history metadata keeps the budget full");
+        .append("s1", "k4", DataValue::Int(1), false)
+        .expect_err("the live index budget is full again");
     assert!(err.to_string().starts_with("Index RAM limit"));
 
     // Clean up
