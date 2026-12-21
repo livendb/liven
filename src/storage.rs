@@ -3029,6 +3029,7 @@ impl StorageEngine {
             timestamps,
         };
         let plain = snapshot::encode_payload(&data);
+        let plain_len = plain.len();
         let mut flags = 0u8;
         let mut suite = 0u8;
         let mut payload = plain;
@@ -3037,12 +3038,15 @@ impl StorageEngine {
         {
             flags = snapshot::SNAPSHOT_FLAG_ENCRYPTED;
             suite = 1;
+            // `Cipher::encrypt` binds the AAD payload_len to the metadata plus
+            // the full encrypted envelope (prefix + plaintext + tag).
+            let envelope_len = ENVELOPE_PREFIX_LEN + plain_len + AEAD_TAG_LEN;
             let aad = AadContext {
                 seq_id: watermark,
                 timestamp: created_ms,
                 type_tag: 0,
                 flags,
-                payload_len: 0,
+                payload_len: (segment_set_hash.len() + envelope_len) as u32,
                 metadata: &segment_set_hash,
             };
             payload = cipher.encrypt("liven/snapshot", &aad, &payload)?;
@@ -3169,7 +3173,7 @@ impl StorageEngine {
                 timestamp: header.created_ms,
                 type_tag: 0,
                 flags: header.flags,
-                payload_len: 0,
+                payload_len: (header.segment_set_hash.len() + payload.len()) as u32,
                 metadata: &header.segment_set_hash,
             };
             cipher.decrypt(&aad, payload)?
@@ -9651,5 +9655,87 @@ mod history_equivalence_tests {
                 .len(),
             legacy_history_stream(&engine, "gamma").len()
         );
+    }
+}
+
+#[cfg(all(test, feature = "crypto"))]
+mod snapshot_encryption_plan_tests {
+    use super::*;
+    use crate::cipher::EncryptionMode;
+    use crate::crypto::{MasterKey, MasterKeyConfig, open};
+
+    #[test]
+    fn encrypted_snapshot_plan_skips_covered_sealed_segments() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let key_path = root.path().join("master.key");
+        fs::create_dir_all(&data).unwrap();
+        MasterKey::generate().save(&key_path).unwrap();
+        let make_options = || {
+            let cipher = open(
+                &data,
+                &MasterKeyConfig {
+                    path: Some(key_path.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            StorageOptions::new(&data)
+                .format_version(2)
+                .segment_size(512)
+                .max_index_ram_bytes(64 * 1024 * 1024)
+                .encryption_mode(EncryptionMode::On)
+                .encrypt_metadata(true)
+                .cipher(Arc::new(cipher))
+        };
+        {
+            let engine = make_options().open().unwrap();
+            for i in 0..24 {
+                engine
+                    .append(
+                        "events",
+                        &format!("k{i}"),
+                        DataValue::String("x".repeat(100)),
+                        false,
+                    )
+                    .unwrap();
+            }
+            engine.write_snapshot().unwrap().expect("snapshot");
+        }
+
+        let engine = make_options().open().unwrap();
+        let watermark = engine.loaded_snapshot_watermark().expect("snapshot load");
+        let mut segments = Vec::new();
+        for entry in fs::read_dir(&data).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_file()
+                && path.extension().and_then(|s| s.to_str()) == Some("liven")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && let Ok(id) = stem.parse::<u64>()
+            {
+                segments.push((id, path));
+            }
+        }
+        segments.sort_by_key(|(id, _)| *id);
+        assert!(segments.len() > 1, "need sealed and active segments");
+        let plan = engine
+            .snapshot_replay_plan(&segments, watermark)
+            .expect("replay plan");
+        assert_eq!(plan.active_id, segments.last().unwrap().0);
+        let skipped: Vec<u64> = segments
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| !plan.replay.contains(id))
+            .collect();
+        assert!(
+            !skipped.is_empty(),
+            "covered sealed segments must be skipped"
+        );
+        assert!(
+            skipped.iter().all(|id| *id != plan.active_id),
+            "replay plan must replay the active segment"
+        );
+        assert_eq!(plan.replay.len(), 1);
     }
 }
