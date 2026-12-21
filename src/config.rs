@@ -903,6 +903,12 @@ impl AppConfig {
     /// Testable security validation. `allow_insecure` is the explicit override
     /// (normally `LIVEN_ALLOW_INSECURE=1`).
     pub fn validate_security_with(&self, allow_insecure: bool) -> Result<(), String> {
+        if !matches!(self.security.mode.as_str(), "auth_key" | "none") {
+            return Err(format!(
+                "security.mode = '{}': use 'auth_key' or 'none'",
+                self.security.mode
+            ));
+        }
         let production = self.server.environment.eq_ignore_ascii_case("production");
         let tls = production && self.security.ztna.as_ref().is_some_and(|ztna| ztna.enabled);
         // Without TLS the auth key crosses the network in plain text. In

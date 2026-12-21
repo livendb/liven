@@ -85,6 +85,32 @@ fn test_unsupported_sync_mode_is_rejected() {
 }
 
 #[test]
+fn test_unknown_security_mode_is_rejected() {
+    for mode in ["auth-key", "AUTH_KEY", "disabled", ""] {
+        let mut config = AppConfig::from_embedded("./data", 32, 16, 16, 64, 4096);
+        config.security.mode = mode.to_string();
+        config.security.encryption.mode = "off".to_string();
+        let err = config.validate_security_with(true).unwrap_err();
+        assert!(
+            err.contains("security.mode"),
+            "unexpected error for {mode:?}: {err}"
+        );
+        let err = config.validate().unwrap_err();
+        assert!(
+            err.contains("security.mode"),
+            "unexpected validate error for {mode:?}: {err}"
+        );
+    }
+
+    let mut config = AppConfig::from_embedded("./data", 32, 16, 16, 64, 4096);
+    config.security.encryption.mode = "off".to_string();
+    config.security.mode = "auth_key".to_string();
+    assert!(config.validate_security_with(false).is_ok());
+    config.security.mode = "none".to_string();
+    assert!(config.validate_security_with(true).is_ok());
+}
+
+#[test]
 fn test_relative_paths_resolve_against_config_directory() {
     let temp_dir = tempdir().unwrap();
     let config_dir = temp_dir.path();
