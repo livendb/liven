@@ -9600,7 +9600,10 @@ impl StorageEngine {
         let mut expired = Vec::new();
         for (segment_id, path) in segments {
             report.checked_segments += 1;
-            if segment_is_fully_expired(&path, now, &policy).unwrap_or(false) {
+            if self
+                .segment_is_fully_expired(&path, now, &policy)
+                .unwrap_or(false)
+            {
                 expired.push((segment_id, path));
             }
         }
@@ -9694,88 +9697,129 @@ impl StorageEngine {
         }
         Ok(report)
     }
-}
 
-/// True when every live record in the segment is older than its stream's
-/// retention policy. Conservative: unreadable/torn frames, unknown streams, or
-/// streams with retention disabled keep the segment.
-fn segment_is_fully_expired(
-    path: &Path,
-    now_ms: i64,
-    policy: &RetentionPolicy,
-) -> crate::error::Result<bool> {
-    let mut file = File::open(path).map_err(LivenError::Io)?;
-    let segment_id = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
-    let (format, frame_start) = detect_segment_format(&file, segment_id)?;
-    if format == SegmentFormat::V2TornHeader {
-        // Never expire a segment we cannot parse; fail closed.
-        return Err(LivenError::CorruptSegmentHeader { segment_id });
-    }
-    let file_len = file.metadata().map_err(LivenError::Io)?.len();
-    let mut offset = frame_start;
-    let mut header = [0u8; 26];
-    let mut saw_live_frame = false;
+    /// True when every live record in the segment is older than its stream's
+    /// retention policy. Conservative: unreadable/torn frames, unknown streams,
+    /// invalid footers, or streams with retention disabled keep the segment.
+    fn segment_is_fully_expired(
+        &self,
+        path: &Path,
+        now_ms: i64,
+        policy: &RetentionPolicy,
+    ) -> crate::error::Result<bool> {
+        let file = File::open(path).map_err(LivenError::Io)?;
+        let segment_id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let (format, frame_start) = detect_segment_format(&file, segment_id)?;
+        if format == SegmentFormat::V2TornHeader {
+            // Never expire a segment we cannot parse; fail closed.
+            return Err(LivenError::CorruptSegmentHeader { segment_id });
+        }
+        let file_len = file.metadata().map_err(LivenError::Io)?.len();
+        let mut footer_check: Option<(u64, [u8; 32])> = None;
+        let scan_end = if format == SegmentFormat::V3 {
+            match read_segment_footer(&file, file_len)? {
+                Some((footer, footer_start)) => {
+                    if footer.segment_id != segment_id {
+                        return Err(LivenError::Integrity(format!(
+                            "segment {segment_id} footer names segment {}",
+                            footer.segment_id
+                        )));
+                    }
+                    if footer.entries.len() as u64 > footer.frame_count {
+                        return Err(LivenError::Integrity(format!(
+                            "segment {segment_id} footer has more tokens than frames"
+                        )));
+                    }
+                    self.validate_footer_gap(&file, segment_id, footer_start, &footer)?;
+                    footer_check = Some((footer.frame_count, footer.frames_hash));
+                    footer_start
+                }
+                // An inactive V3 segment must be sealed with a footer; keep it
+                // conservatively if it is not.
+                None => return Ok(false),
+            }
+        } else {
+            file_len
+        };
+        if frame_start > scan_end {
+            return Ok(false);
+        }
 
-    while offset + 26 <= file_len {
-        file.seek(SeekFrom::Start(offset)).map_err(LivenError::Io)?;
-        if file.read_exact(&mut header).is_err() {
-            return Ok(false);
-        }
-        let timestamp = i64::from_be_bytes([
-            header[8], header[9], header[10], header[11], header[12], header[13], header[14],
-            header[15],
-        ]);
-        let flags = header[17];
-        let payload_len =
-            u32::from_be_bytes([header[18], header[19], header[20], header[21]]) as u64;
-        if offset + 26 + payload_len > file_len {
-            return Ok(false);
-        }
-        if flags & FLAG_ENCRYPTED_METADATA != 0 {
-            // The stream name is inside the ciphertext; conservatively keep the
-            // segment rather than applying a policy we cannot evaluate.
-            return Ok(false);
-        }
-        if flags & 0x02 == 0 {
-            saw_live_frame = true;
-            if payload_len < 2 {
+        let mut scanner = log_reader::SegmentLogScanner::new(
+            file,
+            segment_id,
+            file_len,
+            scan_end,
+            frame_start,
+            0,
+            false,
+            self.cipher.clone(),
+        )?;
+        let mut saw_frame = false;
+        let mut saw_live_frame = false;
+        let mut scanned_frames = 0u64;
+        while let Some(frame) = scanner.next_frame()? {
+            saw_frame = true;
+            scanned_frames += 1;
+            if frame.shredded {
                 return Ok(false);
             }
-            let mut len_buf = [0u8; 2];
-            file.read_exact_at(&mut len_buf, offset + 26)
-                .map_err(LivenError::Io)?;
-            let stream_len = u16::from_be_bytes(len_buf) as u64;
-            if stream_len + 2 > payload_len {
+            if frame.flags & (FLAG_TOMBSTONE | FLAG_STREAM_DROP) != 0 {
+                // Keeping tombstone and stream-drop markers prevents an older
+                // live frame in another retained segment from resurfacing after
+                // a crash before the post-retention snapshot.
                 return Ok(false);
             }
-            let mut stream_buf = vec![0u8; stream_len as usize];
-            file.read_exact_at(&mut stream_buf, offset + 28)
-                .map_err(LivenError::Io)?;
-            let Ok(stream_name) = std::str::from_utf8(&stream_buf) else {
+            let Some(parsed) = frame.parsed.as_ref() else {
                 return Ok(false);
             };
+            saw_live_frame = true;
             let max_age_ms = policy
                 .streams
-                .get(stream_name)
+                .get(&parsed.stream_name)
                 .copied()
                 .unwrap_or(policy.default_max_age_ms);
             if max_age_ms == 0 {
                 return Ok(false);
             }
             let cutoff = now_ms.saturating_sub(max_age_ms as i64);
-            if timestamp >= cutoff {
+            if frame.timestamp >= cutoff {
                 return Ok(false);
             }
         }
-        offset += 26 + payload_len;
+        let (file, outcome) = scanner.finish();
+        if outcome.tear.is_some() {
+            return Ok(false);
+        }
+        if let Some((frame_count, frames_hash)) = footer_check {
+            if scanned_frames != frame_count {
+                return Err(LivenError::Integrity(format!(
+                    "segment {segment_id} footer frame count {frame_count} != scanned {scanned_frames}"
+                )));
+            }
+            let mut hasher = blake3::Hasher::new();
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut offset = 0u64;
+            while offset < scan_end {
+                let n = ((scan_end - offset) as usize).min(buf.len());
+                file.read_exact_at(&mut buf[..n], offset)
+                    .map_err(LivenError::Io)?;
+                hasher.update(&buf[..n]);
+                offset += n as u64;
+            }
+            if hasher.finalize().as_bytes() != &frames_hash {
+                return Err(LivenError::Integrity(format!(
+                    "segment {segment_id} footer frames hash mismatch"
+                )));
+            }
+        }
+        // Empty segments hold no data and can always expire.
+        Ok(!saw_frame || saw_live_frame)
     }
-
-    // Empty segments and tombstone-only segments carry no live data.
-    Ok(saw_live_frame || offset == 0)
 }
 
 /// A namespace-scoped view over a [`StorageEngine`].
