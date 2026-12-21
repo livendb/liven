@@ -1,0 +1,794 @@
+#![cfg(feature = "server")]
+//! Subscription lifecycle and cleanup: native tail/listen, WebSocket
+//! tail/listen, disconnects, query-queue backpressure, revocation and shutdown.
+
+use futures_util::{SinkExt, StreamExt};
+use liven::client::LivenClient;
+use liven::codec::{LivenCodec, LivenFrame};
+use liven::config::{
+    AppConfig, AuthKeyConfig, LimitsConfig, SecurityConfig, ServerConfig, StorageConfig,
+};
+use liven::server::{AuthKeyRecord, run_server};
+use liven::storage::StorageEngine;
+use liven::types::DataValue;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_util::codec::Framed;
+
+const ADMIN_KEY: &str = "admin-key-for-subscription-lifecycle-tests-0123456789abcdef";
+const OPERATOR_KEY: &str = "operator-key-for-subscription-lifecycle-tests-fedcba9876543210";
+
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+fn config_for(dir: &std::path::Path, db_port: u16, ui_port: u16) -> AppConfig {
+    AppConfig {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        server: ServerConfig {
+            environment: "test".to_string(),
+            host: "127.0.0.1".to_string(),
+            db_port,
+            webui_port: ui_port,
+            max_connections: 1000,
+            broadcast_capacity: 256,
+            max_frame_mb: 64,
+            auth_timeout_secs: 10,
+            idle_timeout_secs: 0,
+            max_pending_connections: 256,
+            allow_insecure_transport: false,
+            cors_allowed_origins: Vec::new(),
+        },
+        storage: StorageConfig {
+            data_directory: dir.to_string_lossy().to_string(),
+            max_segment_size_mb: 10,
+            sync_mode: "always".to_string(),
+            format_version: 2,
+            snapshot_interval_secs: 600,
+        },
+        limits: LimitsConfig {
+            max_concurrent_streams: 64,
+            max_streams_per_namespace: 0,
+            max_key_bytes: 1024,
+            max_namespace_component_bytes: 256,
+            max_namespace_index_ram_mb: None,
+            max_open_file_descriptors: 64,
+            max_index_ram_mb: 64,
+            max_segment_size_mb: 10,
+            max_scan_results: 100_000,
+            index_high_water_percent: 90,
+            scan_threads: 0,
+        },
+        security: SecurityConfig {
+            mode: "auth_key".to_string(),
+            auth_key: Some(AuthKeyConfig {
+                system_stream: "auth_keys".to_string(),
+                allow_local_auto_generation: true,
+            }),
+            master_key: Some(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+            ),
+            encryption: Default::default(),
+            ztna: None,
+        },
+        retention: Default::default(),
+        integrity: Default::default(),
+        backup: Default::default(),
+    }
+}
+
+fn key_record(key_id: &str, role: &str, raw_key: &str) -> AuthKeyRecord {
+    let hash = blake3::hash(raw_key.as_bytes());
+    AuthKeyRecord {
+        key_id: key_id.to_string(),
+        role: role.to_string(),
+        auth_key: liven::security::hex_encode(hash.as_bytes()),
+        status: "active".to_string(),
+        allowed_tags: Vec::new(),
+        stream_rules: Vec::new(),
+    }
+}
+
+struct TestServer {
+    db_port: u16,
+    ui_port: u16,
+    engine: Arc<StorageEngine>,
+    dir: tempfile::TempDir,
+}
+
+async fn start_server() -> TestServer {
+    let dir = tempfile::tempdir().unwrap();
+    let db_port = free_port();
+    let ui_port = loop {
+        let p = free_port();
+        if p != db_port {
+            break p;
+        }
+    };
+    let config = config_for(dir.path(), db_port, ui_port);
+    let engine = Arc::new(StorageEngine::new(dir.path(), 1024 * 1024).unwrap());
+    for rec in [
+        key_record("admin", "admin", ADMIN_KEY),
+        key_record("operator", "write-delete", OPERATOR_KEY),
+    ] {
+        engine
+            .append(
+                "auth_keys",
+                &rec.key_id,
+                DataValue::String(serde_json::to_string(&rec).unwrap()),
+                false,
+            )
+            .unwrap();
+    }
+    let engine_clone = engine.clone();
+    tokio::spawn(async move {
+        let _ = run_server(engine_clone, config, true).await;
+    });
+    for port in [db_port, ui_port] {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    TestServer {
+        db_port,
+        ui_port,
+        engine,
+        dir,
+    }
+}
+
+async fn wait_for<F>(timeout: Duration, mut pred: F) -> bool
+where
+    F: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if pred() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn native_connect(db_port: u16, key: &str) -> Framed<TcpStream, LivenCodec> {
+    let addr = format!("127.0.0.1:{db_port}?auth_key={key}");
+    LivenClient::connect_with_auth_mode(&addr, "test", "auth_key")
+        .await
+        .expect("native connect")
+        .into_inner()
+}
+
+async fn status_active_connections(db_port: u16, key: &str) -> usize {
+    let addr = format!("127.0.0.1:{db_port}?auth_key={key}");
+    let mut client = LivenClient::connect_with_auth_mode(&addr, "status", "auth_key")
+        .await
+        .expect("status connect");
+    let records = client.query("status()").await.expect("status query");
+    let DataValue::String(json) = &records[0].value else {
+        panic!("unexpected status value: {:?}", records[0].value);
+    };
+    let value: serde_json::Value = serde_json::from_str(json).unwrap();
+    value["active_connections"].as_u64().unwrap() as usize
+}
+
+async fn ws_connect(ui_port: u16, session: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{ui_port}"))
+        .await
+        .unwrap();
+    let req = format!(
+        "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{ui_port}\r\n\
+         Upgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Cookie: liven_session={session}\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    loop {
+        let mut byte = [0u8; 1];
+        stream.read_exact(&mut byte).await.unwrap();
+        buf.push(byte[0]);
+        if buf.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let head = String::from_utf8(buf).unwrap();
+    assert!(
+        head.starts_with("HTTP/1.1 101"),
+        "websocket handshake failed: {head}"
+    );
+    stream
+}
+
+async fn login(ui_port: u16, raw_key: &str) -> String {
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{ui_port}"))
+        .await
+        .unwrap();
+    let body = serde_json::json!({ "token": raw_key }).to_string();
+    let req = format!(
+        "POST /api/system/auth/login HTTP/1.1\r\nHost: 127.0.0.1:{ui_port}\r\n\
+         content-type: application/json\r\nConnection: close\r\n\
+         Content-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    let resp = String::from_utf8(response).unwrap();
+    let (head, _) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+    assert!(head.starts_with("HTTP/1.1 200"), "login failed: {head}");
+    head.lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("set-cookie") {
+                v.trim()
+                    .strip_prefix("liven_session=")
+                    .and_then(|s| s.split(';').next())
+                    .map(str::to_string)
+            } else {
+                None
+            }
+        })
+        .expect("session cookie")
+}
+
+async fn ws_send_text(stream: &mut TcpStream, text: &str) {
+    let payload = text.as_bytes();
+    let mask = [0x12u8, 0x34, 0x56, 0x78];
+    let mut frame = vec![0x81u8];
+    if payload.len() < 126 {
+        frame.push(0x80 | payload.len() as u8);
+    } else {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    }
+    frame.extend_from_slice(&mask);
+    for (i, b) in payload.iter().enumerate() {
+        frame.push(b ^ mask[i % 4]);
+    }
+    stream.write_all(&frame).await.unwrap();
+}
+
+async fn ws_send_close(stream: &mut TcpStream) {
+    let mask = [0x12u8, 0x34, 0x56, 0x78];
+    let frame = [0x88u8, 0x80, mask[0], mask[1], mask[2], mask[3]];
+    stream.write_all(&frame).await.unwrap();
+}
+
+async fn ws_read_text(stream: &mut TcpStream) -> Option<String> {
+    let mut head = [0u8; 2];
+    stream.read_exact(&mut head).await.ok()?;
+    let opcode = head[0] & 0x0f;
+    let masked = head[1] & 0x80 != 0;
+    let mut len = (head[1] & 0x7f) as usize;
+    if len == 126 {
+        let mut b = [0u8; 2];
+        stream.read_exact(&mut b).await.ok()?;
+        len = u16::from_be_bytes(b) as usize;
+    } else if len == 127 {
+        let mut b = [0u8; 8];
+        stream.read_exact(&mut b).await.ok()?;
+        len = u64::from_be_bytes(b) as usize;
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        stream.read_exact(&mut mask).await.ok()?;
+    }
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).await.ok()?;
+    if masked {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+    }
+    if opcode == 0x8 {
+        return None;
+    }
+    Some(String::from_utf8(payload).ok()?)
+}
+
+async fn ws_read_until(stream: &mut TcpStream, needle: &str) -> String {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let text = ws_read_text(stream).await?;
+            if text.to_lowercase().contains(needle) {
+                return Some(text);
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for websocket message")
+    .expect("websocket closed before expected message")
+}
+
+#[tokio::test]
+async fn native_idle_tail_disconnect_releases_subscription_and_connection() {
+    let server = start_server().await;
+    let baseline = server.engine.broadcast_subscriber_count();
+    let mut conn = native_connect(server.db_port, ADMIN_KEY).await;
+    conn.send(LivenFrame::Query("tail(\"events\")".to_string()))
+        .await
+        .unwrap();
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.broadcast_subscriber_count() == baseline + 1
+        })
+        .await,
+        "tail subscription was not registered"
+    );
+    drop(conn);
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.broadcast_subscriber_count() == baseline
+        })
+        .await,
+        "idle tail subscription leaked after disconnect"
+    );
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.conn_semaphore.available_permits()
+                == server.engine.max_connections
+        })
+        .await,
+        "native connection slot leaked after disconnect"
+    );
+    assert_eq!(status_active_connections(server.db_port, ADMIN_KEY).await, 1);
+    let _ = &server.dir;
+}
+
+#[tokio::test]
+async fn native_wildcard_tail_abrupt_disconnect_releases_subscription() {
+    let server = start_server().await;
+    let baseline = server.engine.broadcast_subscriber_count();
+    let mut conn = native_connect(server.db_port, OPERATOR_KEY).await;
+    conn.send(LivenFrame::Query("tail(\"*\")".to_string()))
+        .await
+        .unwrap();
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.broadcast_subscriber_count() == baseline + 1
+        })
+        .await,
+        "wildcard tail subscription was not registered"
+    );
+    // Drop without any protocol-level shutdown; the server only sees socket EOF.
+    drop(conn);
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.broadcast_subscriber_count() == baseline
+        })
+        .await,
+        "wildcard tail subscription leaked after abrupt disconnect"
+    );
+}
+
+#[tokio::test]
+async fn native_listen_disconnect_during_historical_replay_cleans_up() {
+    let server = start_server().await;
+    for i in 0..200 {
+        server
+            .engine
+            .append(
+                "events",
+                &format!("k{i}"),
+                DataValue::String("v".repeat(128)),
+                false,
+            )
+            .unwrap();
+    }
+    let baseline = server.engine.broadcast_subscriber_count();
+    let mut conn = native_connect(server.db_port, ADMIN_KEY).await;
+    conn.send(LivenFrame::Query("from(\"events\").listen()".to_string()))
+        .await
+        .unwrap();
+    // Close immediately after writing the listen query (during/just after the
+    // historical replay). The old code subscribed unconditionally and then
+    // blocked forever on an idle broadcast channel.
+    drop(conn);
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.broadcast_subscriber_count() == baseline
+        })
+        .await,
+        "listen subscription leaked after disconnect during replay"
+    );
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.conn_semaphore.available_permits()
+                == server.engine.max_connections
+        })
+        .await,
+        "connection slot leaked after disconnect during listen replay"
+    );
+}
+
+#[tokio::test]
+async fn native_one_subscriber_disconnect_keeps_other_subscribers_working() {
+    let server = start_server().await;
+    let baseline = server.engine.broadcast_subscriber_count();
+    let mut first = native_connect(server.db_port, ADMIN_KEY).await;
+    let mut second = native_connect(server.db_port, ADMIN_KEY).await;
+    first
+        .send(LivenFrame::Query("tail(\"events\")".to_string()))
+        .await
+        .unwrap();
+    second
+        .send(LivenFrame::Query("tail(\"events\")".to_string()))
+        .await
+        .unwrap();
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.broadcast_subscriber_count() == baseline + 2
+        })
+        .await,
+        "both tail subscriptions should be registered"
+    );
+    drop(first);
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.broadcast_subscriber_count() == baseline + 1
+        })
+        .await,
+        "disconnecting one subscriber should release exactly one"
+    );
+    server
+        .engine
+        .append("events", "live", DataValue::String("ok".into()), false)
+        .unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(3), second.next())
+        .await
+        .expect("remaining subscriber timed out")
+        .expect("frame")
+        .expect("decode");
+    match received {
+        LivenFrame::Records(records) => {
+            assert!(records.iter().any(|r| r.key.as_str() == "live"));
+        }
+        other => panic!("unexpected frame: {other:?}"),
+    }
+    drop(second);
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.broadcast_subscriber_count() == baseline
+        })
+        .await,
+        "remaining subscription leaked"
+    );
+}
+
+#[tokio::test]
+async fn native_disconnect_clears_active_connection_registry() {
+    let server = start_server().await;
+    let status_path = server.dir.path().join("liven.status");
+    assert!(
+        wait_for(Duration::from_secs(3), || status_path.exists()).await,
+        "status file was not created"
+    );
+    let mut conns = Vec::new();
+    for _ in 0..8 {
+        conns.push(native_connect(server.db_port, ADMIN_KEY).await);
+    }
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.conn_semaphore.available_permits()
+                == server.engine.max_connections - conns.len()
+        })
+        .await,
+        "connections were not registered with the engine"
+    );
+    drop(conns);
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.conn_semaphore.available_permits()
+                == server.engine.max_connections
+        })
+        .await,
+        "connection tasks did not exit"
+    );
+    let cleanup_done = SystemTime::now();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut cleared = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(meta) = std::fs::metadata(&status_path)
+            && meta.modified().ok().is_some_and(|m| m >= cleanup_done)
+            && let Ok(contents) = std::fs::read_to_string(&status_path)
+            && contents.contains("connections=0")
+            && contents.contains("subscribers=0")
+        {
+            cleared = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        cleared,
+        "active_connections registry retained stale entries after disconnect"
+    );
+}
+
+#[tokio::test]
+async fn websocket_idle_tail_disconnect_releases_subscription() {
+    let server = start_server().await;
+    let baseline = server.engine.broadcast_subscriber_count();
+    let session = login(server.ui_port, ADMIN_KEY).await;
+
+    for graceful_close in [false, true] {
+        let mut ws = ws_connect(server.ui_port, &session).await;
+        ws_send_text(&mut ws, r#"{"type":"query","query":"tail(\"events\")"}"#).await;
+        assert!(
+            wait_for(Duration::from_secs(3), || {
+                server.engine.broadcast_subscriber_count() == baseline + 1
+            })
+            .await,
+            "websocket tail subscription was not registered"
+        );
+        if graceful_close {
+            ws_send_close(&mut ws).await;
+            drop(ws);
+        } else {
+            drop(ws);
+        }
+        assert!(
+            wait_for(Duration::from_secs(3), || {
+                server.engine.broadcast_subscriber_count() == baseline
+            })
+            .await,
+            "websocket tail subscription leaked after disconnect"
+        );
+    }
+}
+
+#[tokio::test]
+async fn websocket_query_queue_full_disconnect_releases_subscription() {
+    let server = start_server().await;
+    let baseline = server.engine.broadcast_subscriber_count();
+    let session = login(server.ui_port, ADMIN_KEY).await;
+    let mut ws = ws_connect(server.ui_port, &session).await;
+    ws_send_text(&mut ws, r#"{"type":"query","query":"tail(\"events\")"}"#).await;
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.broadcast_subscriber_count() == baseline + 1
+        })
+        .await,
+        "websocket tail subscription was not registered"
+    );
+    // The first query is running the infinite tail loop in query_task. Five
+    // more fill the channel; the sixth blocks the socket loop waiting for
+    // capacity. Disconnecting here used to leave the socket loop stuck on
+    // channel send forever because receiver.next() was no longer polled.
+    for _ in 0..6 {
+        ws_send_text(&mut ws, r#"{"type":"query","query":"status()"}"#).await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    drop(ws);
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.broadcast_subscriber_count() == baseline
+        })
+        .await,
+        "subscription leaked while WebSocket query queue was full"
+    );
+}
+
+#[tokio::test]
+async fn websocket_live_delivery_disconnect_releases_subscription() {
+    let server = start_server().await;
+    let baseline = server.engine.broadcast_subscriber_count();
+    let session = login(server.ui_port, ADMIN_KEY).await;
+    let mut ws = ws_connect(server.ui_port, &session).await;
+    ws_send_text(&mut ws, r#"{"type":"query","query":"tail(\"events\")"}"#).await;
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.broadcast_subscriber_count() == baseline + 1
+        })
+        .await,
+        "websocket tail subscription was not registered"
+    );
+    server
+        .engine
+        .append("events", "first", DataValue::String("v".into()), false)
+        .unwrap();
+    let got = ws_read_until(&mut ws, "\"first\"").await;
+    assert!(got.contains("query_result"), "{got}");
+    drop(ws);
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.broadcast_subscriber_count() == baseline
+        })
+        .await,
+        "websocket subscription leaked after disconnect during live delivery"
+    );
+}
+
+#[tokio::test]
+async fn websocket_historical_replay_disconnect_cleans_up() {
+    let server = start_server().await;
+    for i in 0..200 {
+        server
+            .engine
+            .append(
+                "events",
+                &format!("k{i}"),
+                DataValue::String("v".repeat(128)),
+                false,
+            )
+            .unwrap();
+    }
+    let baseline = server.engine.broadcast_subscriber_count();
+    let session = login(server.ui_port, ADMIN_KEY).await;
+    let mut ws = ws_connect(server.ui_port, &session).await;
+    ws_send_text(
+        &mut ws,
+        r#"{"type":"query","query":"from(\"events\").listen()"}"#,
+    )
+    .await;
+    drop(ws);
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.broadcast_subscriber_count() == baseline
+        })
+        .await,
+        "websocket listen subscription leaked after disconnect during replay"
+    );
+}
+
+#[tokio::test]
+async fn websocket_same_session_tab_close_keeps_other_tab_registered() {
+    let server = start_server().await;
+    let baseline = server.engine.broadcast_subscriber_count();
+    let session = login(server.ui_port, ADMIN_KEY).await;
+
+    let mut tab_a = ws_connect(server.ui_port, &session).await;
+    let mut tab_b = ws_connect(server.ui_port, &session).await;
+    // Ping each tab so handle_socket is running after registration.
+    ws_send_text(&mut tab_a, r#"{"type":"ping"}"#).await;
+    ws_send_text(&mut tab_b, r#"{"type":"ping"}"#).await;
+    ws_read_until(&mut tab_a, "pong").await;
+    ws_read_until(&mut tab_b, "pong").await;
+
+    ws_send_text(&mut tab_a, r#"{"type":"query","query":"tail(\"events\")"}"#).await;
+    ws_send_text(&mut tab_b, r#"{"type":"query","query":"tail(\"events\")"}"#).await;
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.broadcast_subscriber_count() == baseline + 2
+        })
+        .await,
+        "both tab subscriptions should be registered"
+    );
+
+    // Close tab A. The old cleanup matched by session id and removed tab B's
+    // registration too, so revoking the key would not close tab B.
+    drop(tab_a);
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.broadcast_subscriber_count() == baseline + 1
+        })
+        .await,
+        "closing tab A should release exactly one subscription"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    server
+        .engine
+        .append("events", "still-visible", DataValue::String("ok".into()), false)
+        .unwrap();
+    let got = ws_read_until(&mut tab_b, "still-visible").await;
+    assert!(got.contains("query_result"), "{got}");
+
+    // Downgrade the key that backs the shared session; tab B must be evicted.
+    let mut downgraded = key_record("admin", "read-only", ADMIN_KEY);
+    downgraded.status = "active".to_string();
+    server
+        .engine
+        .append(
+            "auth_keys",
+            "admin",
+            DataValue::String(serde_json::to_string(&downgraded).unwrap()),
+            false,
+        )
+        .unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match ws_read_text(&mut tab_b).await {
+                None => return true,
+                Some(_) => continue,
+            }
+        }
+    })
+    .await;
+    assert_eq!(closed.ok(), Some(true), "tab B was not closed after downgrade");
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.broadcast_subscriber_count() == baseline
+        })
+        .await,
+        "tab B subscription leaked after revocation"
+    );
+}
+
+#[tokio::test]
+async fn embedded_dropped_subscription_receiver_releases_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = liven::Liven::open(dir.path()).unwrap();
+    assert_eq!(db.engine().broadcast_subscriber_count(), 0);
+    let rx = db.subscribe();
+    assert_eq!(db.engine().broadcast_subscriber_count(), 1);
+    drop(rx);
+    assert_eq!(db.engine().broadcast_subscriber_count(), 0);
+    let _ = db.subscribe_sync(Duration::from_millis(0));
+    assert_eq!(db.engine().broadcast_subscriber_count(), 0);
+}
+
+#[test]
+fn server_shutdown_with_active_subscription_releases_subscribers() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_port = free_port();
+    let ui_port = loop {
+        let p = free_port();
+        if p != db_port {
+            break p;
+        }
+    };
+    let config = config_for(dir.path(), db_port, ui_port);
+    let engine = Arc::new(StorageEngine::new(dir.path(), 1024 * 1024).unwrap());
+    let admin = key_record("admin", "admin", ADMIN_KEY);
+    engine
+        .append(
+            "auth_keys",
+            "admin",
+            DataValue::String(serde_json::to_string(&admin).unwrap()),
+            false,
+        )
+        .unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let engine_for_test = engine.clone();
+    let _client_stream = rt.block_on(async move {
+        let engine_clone = engine_for_test.clone();
+        tokio::spawn(async move {
+            let _ = run_server(engine_clone, config, true).await;
+        });
+        for port in [db_port, ui_port] {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        let addr = format!("127.0.0.1:{db_port}?auth_key={ADMIN_KEY}");
+        let client = LivenClient::connect_with_auth_mode(&addr, "test", "auth_key")
+            .await
+            .unwrap();
+        let stream = client.listen("events").await.unwrap();
+        assert!(
+            wait_for(Duration::from_secs(3), || {
+                engine_for_test.broadcast_subscriber_count() == 1
+            })
+            .await,
+            "subscription was not active before shutdown"
+        );
+        stream
+    });
+    assert_eq!(engine.broadcast_subscriber_count(), 1);
+    drop(rt);
+    assert_eq!(
+        engine.broadcast_subscriber_count(),
+        0,
+        "subscription task survived server runtime shutdown"
+    );
+    let _ = dir;
+}

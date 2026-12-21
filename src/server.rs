@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::BufReader;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tower_http::cors::CorsLayer;
 use tracing::info;
@@ -127,6 +128,9 @@ pub struct ClientIdentity {
 }
 
 pub struct ActiveNativeConnection {
+    /// Unique per-connection registration id. Cleanup removes exactly the
+    /// entry this connection registered, never another subscriber's entry.
+    pub id: u64,
     pub auth_key_hash: String,
     pub role: String,
     pub stream_rules: Vec<StreamRule>,
@@ -134,6 +138,77 @@ pub struct ActiveNativeConnection {
     /// None for native TCP clients, which are tracked by auth key hash.
     pub session_id: Option<String>,
     pub close_tx: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_connection_id() -> u64 {
+    NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn remove_active_connection(state: &ServerState, id: u64) {
+    let mut conns = state.active_connections.lock().unwrap();
+    conns.retain(|c| c.id != id);
+}
+
+/// Removes this connection's `active_connections` entry on every exit path,
+/// including cancellation while suspended at an await point.
+struct ActiveConnectionGuard {
+    state: Arc<ServerState>,
+    id: Option<u64>,
+}
+
+impl ActiveConnectionGuard {
+    fn new(state: Arc<ServerState>) -> Self {
+        Self { state, id: None }
+    }
+
+    fn track(&mut self, id: u64) {
+        self.clear();
+        self.id = Some(id);
+    }
+
+    fn clear(&mut self) {
+        if let Some(id) = self.id.take() {
+            remove_active_connection(&self.state, id);
+        }
+    }
+}
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// Aborts an owned background task when this guard is dropped. Dropping a
+/// Tokio `JoinHandle` alone detaches the task; this covers exceptional exits
+/// such as cancellation or unwinding of the parent connection future.
+struct TaskGuard {
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl TaskGuard {
+    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    async fn abort_and_join(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
 }
 
 pub struct ServerState {
@@ -717,6 +792,7 @@ pub async fn run_server(
                                         access,
                                         Vec::new(),
                                         None,
+                                        None,
                                         is_auth_key,
                                         permit,
                                         Some(pending),
@@ -767,12 +843,14 @@ pub async fn run_server(
                                                         &state_clone.engine,
                                                         &identity.client_cn,
                                                     );
+                                                    let connection_id = next_connection_id();
                                                     {
                                                         let mut conns = state_clone
                                                             .active_connections
                                                             .lock()
                                                             .unwrap();
                                                         conns.push(ActiveNativeConnection {
+                                                            id: connection_id,
                                                             auth_key_hash: identity
                                                                 .auth_key_hash
                                                                 .clone(),
@@ -797,6 +875,7 @@ pub async fn run_server(
                                                         ),
                                                         identity.allowed_tags,
                                                         Some(close_rx),
+                                                        Some(connection_id),
                                                         false,
                                                         permit,
                                                         None,
@@ -810,6 +889,7 @@ pub async fn run_server(
                                                             crate::security::CAP_NONE,
                                                         ),
                                                         Vec::new(),
+                                                        None,
                                                         None,
                                                         false,
                                                         permit,
@@ -854,6 +934,7 @@ pub async fn run_server(
         mut access: AccessPolicy,
         allowed_tags: Vec<u32>,
         close_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+        active_connection_id: Option<u64>,
         is_auth_key_mode: bool,
         _permit: tokio::sync::OwnedSemaphorePermit,
         pending: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -861,6 +942,10 @@ pub async fn run_server(
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         let engine_client = state.engine.clone();
+        let mut active_guard = ActiveConnectionGuard::new(state.clone());
+        if let Some(id) = active_connection_id {
+            active_guard.track(id);
+        }
         let mut _keep_alive_tx = None;
         let mut close_rx_fused = match close_rx {
             Some(rx) => rx,
@@ -942,9 +1027,11 @@ pub async fn run_server(
                                                 // Authenticated: free the pending slot.
                                                 drop(pending.take());
                                                     let (close_tx, new_close_rx) = tokio::sync::oneshot::channel::<()>();
+                                                let connection_id = next_connection_id();
                                                 {
                                                     let mut conns = state.active_connections.lock().unwrap();
                                                     conns.push(ActiveNativeConnection {
+                                                        id: connection_id,
                                                         auth_key_hash: auth_rec.auth_key.clone(),
                                                         role: auth_rec.role.clone(),
                                                         stream_rules: auth_rec.stream_rules.clone(),
@@ -952,6 +1039,7 @@ pub async fn run_server(
                                                         session_id: None,
                                                     });
                                                 }
+                                                active_guard.track(connection_id);
                                                 close_rx_fused = new_close_rx;
                                                 _keep_alive_tx = None;
 
@@ -1016,19 +1104,58 @@ pub async fn run_server(
                                                 break;
                                             }
                                         };
-                                        // Send historical snapshot first (scoped to access)
-                                        if let Ok(records) = execute_query_for_access(&engine_client, &Query::Listen { pipeline: pipeline_stages.clone() }, &access) {
-                                            let filtered: Vec<Record> = records.into_iter().filter(|rec| {
-                                                allowed_tags.is_empty() || allowed_tags.contains(&(rec.type_tag as u32))
-                                            }).collect();
-                                            if !filtered.is_empty() {
-                                                let _ = writer.send(crate::codec::LivenFrame::Records(filtered)).await;
+                                        // Historical replay can be large; keep it off the
+                                        // connection future so a disconnect or revocation ends
+                                        // the connection without waiting for the scan.
+                                        let replay_engine = engine_client.clone();
+                                        let replay_pipeline = pipeline_stages.clone();
+                                        let replay_access = access.clone();
+                                        let replay_task = tokio::task::spawn_blocking(move || {
+                                            execute_query_for_access(
+                                                &replay_engine,
+                                                &Query::Listen { pipeline: replay_pipeline },
+                                                &replay_access,
+                                            )
+                                        });
+                                        let replay = tokio::select! {
+                                            biased;
+                                            _ = &mut close_rx_fused => break,
+                                            _ = next_frame(&mut reader, None) => break,
+                                            res = replay_task => res,
+                                        };
+                                        let records = match replay {
+                                            Ok(Ok(records)) => records,
+                                            Ok(Err(_)) => Vec::new(),
+                                            Err(e) => {
+                                                tracing::error!("Historical listen replay failed: {e}");
+                                                Vec::new()
+                                            }
+                                        };
+                                        let filtered: Vec<Record> = records.into_iter().filter(|rec| {
+                                            allowed_tags.is_empty() || allowed_tags.contains(&(rec.type_tag as u32))
+                                        }).collect();
+                                        if !filtered.is_empty() {
+                                            let sent = tokio::select! {
+                                                biased;
+                                                _ = &mut close_rx_fused => false,
+                                                res = writer.send(crate::codec::LivenFrame::Records(filtered)) => res.is_ok(),
+                                            };
+                                            if !sent {
+                                                break;
                                             }
                                         }
                                         // Subscribe to live records matching the pipeline
                                         let mut rx = engine_client.subscribe();
-                                        loop {
+                                        'listen: loop {
                                             tokio::select! {
+                                                biased;
+                                                _ = &mut close_rx_fused => {
+                                                    break 'listen;
+                                                }
+                                                _ = next_frame(&mut reader, None) => {
+                                                    // Client disconnected or sent data while subscribed.
+                                                    break 'listen;
+                                                }
                                                 rec_res = rx.recv() => {
                                                     match rec_res {
                                                         Ok(record) => {
@@ -1039,18 +1166,21 @@ pub async fn run_server(
                                                             apply_pipeline_stages_to_vec(&mut vec, &engine_listen, &pipeline_stages);
                                                             if !vec.is_empty() {
                                                                 let is_tag_allowed = allowed_tags.is_empty() || allowed_tags.contains(&(vec[0].type_tag as u32));
-                                                                if is_tag_allowed
-                                                                    && writer.send(crate::codec::LivenFrame::Records(vec)).await.is_err() {
-                                                                        break;
+                                                                if is_tag_allowed {
+                                                                    let sent = tokio::select! {
+                                                                        biased;
+                                                                        _ = &mut close_rx_fused => false,
+                                                                        res = writer.send(crate::codec::LivenFrame::Records(vec)) => res.is_ok(),
+                                                                    };
+                                                                    if !sent {
+                                                                        break 'listen;
                                                                     }
+                                                                }
                                                             }
                                                         }
                                                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                                                        Err(_) => break,
+                                                        Err(_) => break 'listen,
                                                     }
-                                                }
-                                                _ = &mut close_rx_fused => {
-                                                    break;
                                                 }
                                             }
                                         }
@@ -1068,9 +1198,16 @@ pub async fn run_server(
                                         };
 
                                         let mut rx = engine_client.subscribe();
-                                        let mut is_closed = false;
-                                        loop {
+                                        'tail: loop {
                                             tokio::select! {
+                                                biased;
+                                                _ = &mut close_rx_fused => {
+                                                    break 'tail;
+                                                }
+                                                _ = next_frame(&mut reader, None) => {
+                                                    // Client disconnected or sent data while subscribed.
+                                                    break 'tail;
+                                                }
                                                 rec_res = rx.recv() => {
                                                     match rec_res {
                                                         Ok(record) => {
@@ -1078,25 +1215,25 @@ pub async fn run_server(
                                                                 && !access.is_protected_stream(&record.stream_name)
                                                             {
                                                                 let is_tag_allowed = allowed_tags.is_empty() || allowed_tags.contains(&(record.type_tag as u32));
-                                                                if is_tag_allowed
-                                                                    && writer.send(crate::codec::LivenFrame::Records(vec![record])).await.is_err() {
-                                                                        break;
+                                                                if is_tag_allowed {
+                                                                    let sent = tokio::select! {
+                                                                        biased;
+                                                                        _ = &mut close_rx_fused => false,
+                                                                        res = writer.send(crate::codec::LivenFrame::Records(vec![record])) => res.is_ok(),
+                                                                    };
+                                                                    if !sent {
+                                                                        break 'tail;
                                                                     }
+                                                                }
                                                             }
                                                         }
                                                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                                                        Err(_) => break,
+                                                        Err(_) => break 'tail,
                                                     }
-                                                }
-                                                _ = &mut close_rx_fused => {
-                                                    is_closed = true;
-                                                    break;
                                                 }
                                             }
                                         }
-                                        if is_closed {
-                                            break;
-                                        }
+                                        break;
                                     } else {
                                         let records = match parse_query(&query_str) {
                                             Ok(query) => match crate::executor::execute_query_for_access(&engine_client, &query, &access) {
@@ -1138,6 +1275,7 @@ pub async fn run_server(
                 }
             }
         }
+        active_guard.clear();
     }
 
     if run_ui {
@@ -1407,22 +1545,29 @@ async fn handle_socket(
     let auth_key_hash_for_conn = session_token
         .as_deref()
         .and_then(|token| session_auth_key_hash(&state, token));
-    if let Some(ref hash) = auth_key_hash_for_conn {
+    let connection_id = auth_key_hash_for_conn
+        .as_ref()
+        .map(|_| next_connection_id());
+    let mut active_conn_guard = ActiveConnectionGuard::new(state.clone());
+    if let (Some(ref hash), Some(id)) = (auth_key_hash_for_conn.as_ref(), connection_id) {
         let mut conns = state.active_connections.lock().unwrap();
         conns.push(ActiveNativeConnection {
-            auth_key_hash: hash.clone(),
+            id,
+            auth_key_hash: hash.to_string(),
             role: session_role.clone(),
             stream_rules: session_stream_rules.clone(),
             session_id: session_token.clone(),
             close_tx: Some(close_tx),
         });
+        drop(conns);
+        active_conn_guard.track(id);
     }
 
     // Spawn stats broadcast loop
     let mut stats_interval = tokio::time::interval(Duration::from_millis(1000));
     let (stats_cancel_tx, mut stats_cancel_rx) = tokio::sync::oneshot::channel::<()>();
 
-    tokio::spawn(async move {
+    let mut stats_task = TaskGuard::new(tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = stats_interval.tick() => {
@@ -1451,12 +1596,12 @@ async fn handle_socket(
                 }
             }
         }
-    });
+    }));
 
     let (query_tx, mut query_rx) = tokio::sync::mpsc::channel::<(String, AccessPolicy)>(5);
     let engine_query = state.engine.clone();
 
-    let query_task = tokio::spawn(async move {
+    let mut query_task = TaskGuard::new(tokio::spawn(async move {
         while let Some((query_str, query_access)) = query_rx.recv().await {
             let query_trimmed = query_str.trim();
             let is_tail = (query_trimmed.starts_with("tail(\"") && query_trimmed.ends_with("\")"))
@@ -1496,7 +1641,8 @@ async fn handle_socket(
                             engine_query.clone(),
                             pipeline,
                             query_access.clone(),
-                        );
+                        )
+                        .await;
                         let mut stream = Box::pin(stream);
                         while let Some(record) = stream.next().await {
                             let resp = WsResponse::QueryResult { data: record };
@@ -1542,7 +1688,8 @@ async fn handle_socket(
                                 engine_query.clone(),
                                 stages,
                                 query_access.clone(),
-                            );
+                            )
+                            .await;
                             let mut stream = Box::pin(stream);
                             while let Some(record) = stream.next().await {
                                 let resp = WsResponse::QueryResult { data: record };
@@ -1578,89 +1725,133 @@ async fn handle_socket(
                 }
             }
         }
-    });
+    }));
 
     // Per-query capability check: verify the session role and stream rules are
     // still valid before forwarding each WsRequest::Query to the processing task.
     let mut access = AccessPolicy::from_role(&session_role, &session_stream_rules);
 
     let mut close_rx_fused = close_rx;
-    loop {
-        tokio::select! {
-            msg = receiver.next() => {
-                match msg {
-                    Some(Ok(Message::Text(txt))) => {
-                        if let Ok(req) = serde_json::from_str::<WsRequest>(&txt) {
-                            match req {
-                                WsRequest::Query { query } => {
-                                    // Re-validate session before every query.
-                                    if let Some(ref token) = session_token {
-                                        let sessions = state.sessions.lock().unwrap();
-                                        if let Some(session) = sessions.get(token) {
-                                            let current_role = session.role.clone();
-                                            let current_rules = session.stream_rules.clone();
-                                            if current_role != session_role
-                                                || current_rules != session_stream_rules
-                                            {
-                                                break;
-                                            }
-                                            access = AccessPolicy::from_role(
-                                                &current_role,
-                                                &current_rules,
-                                            );
-                                        } else {
-                                            break;
-                                        }
+    let mut pending_message: Option<Result<Message, axum::Error>> = None;
+    'socket: loop {
+        let msg = if let Some(pending) = pending_message.take() {
+            Some(pending)
+        } else {
+            tokio::select! {
+                biased;
+                _ = &mut close_rx_fused => break 'socket,
+                msg = receiver.next() => msg,
+            }
+        };
+        match msg {
+            Some(Ok(Message::Text(txt))) => {
+                if let Ok(req) = serde_json::from_str::<WsRequest>(&txt) {
+                    match req {
+                        WsRequest::Query { query } => {
+                            // Re-validate session before every query.
+                            if let Some(ref token) = session_token {
+                                let sessions = state.sessions.lock().unwrap();
+                                if let Some(session) = sessions.get(token) {
+                                    let current_role = session.role.clone();
+                                    let current_rules = session.stream_rules.clone();
+                                    if current_role != session_role
+                                        || current_rules != session_stream_rules
+                                    {
+                                        break 'socket;
                                     }
+                                    access = AccessPolicy::from_role(&current_role, &current_rules);
+                                } else {
+                                    break 'socket;
+                                }
+                            }
 
-                                    if let Err(e) = crate::executor::authorize_query_str(&query, &access) {
-                                        let wire_err = WireError::from_liven(&e);
-                                        let resp = WsResponse::Error {
-                                            code: Some(wire_err.code),
-                                            message: wire_err.message,
-                                        };
-                                        if let Ok(msg_str) = serde_json::to_string(&resp) {
-                                            let mut sender_guard = sender.lock().await;
-                                            let _ = sender_guard.send(Message::Text(msg_str)).await;
-                                        }
-                                    } else {
-                                        let _ = query_tx.send((query, access.clone())).await;
+                            if let Err(e) = crate::executor::authorize_query_str(&query, &access) {
+                                let wire_err = WireError::from_liven(&e);
+                                let resp = WsResponse::Error {
+                                    code: Some(wire_err.code),
+                                    message: wire_err.message,
+                                };
+                                if let Ok(msg_str) = serde_json::to_string(&resp) {
+                                    let send_error = async {
+                                        let mut sender_guard = sender.lock().await;
+                                        let _ = sender_guard.send(Message::Text(msg_str)).await;
+                                    };
+                                    tokio::pin!(send_error);
+                                    tokio::select! {
+                                        biased;
+                                        _ = &mut close_rx_fused => break 'socket,
+                                        _ = &mut send_error => {}
                                     }
                                 }
-                                WsRequest::Ping => {
-                                    let resp = WsResponse::Pong;
-                                    if let Ok(msg_str) = serde_json::to_string(&resp) {
-                                        let mut sender_guard = sender.lock().await;
-                                        if sender_guard.send(Message::Text(msg_str)).await.is_err() {
+                            } else {
+                                // Wait for query queue capacity while still watching
+                                // for socket closure and revocation. One extra frame
+                                // is retained at most, preserving backpressure.
+                                let send_query = query_tx.send((query, access.clone()));
+                                tokio::pin!(send_query);
+                                loop {
+                                    tokio::select! {
+                                        biased;
+                                        _ = &mut close_rx_fused => break 'socket,
+                                        res = &mut send_query => {
+                                            if res.is_err() {
+                                                break 'socket;
+                                            }
                                             break;
+                                        }
+                                        msg = receiver.next() => {
+                                            match msg {
+                                                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break 'socket,
+                                                Some(Ok(other)) if pending_message.is_none() => {
+                                                    pending_message = Some(Ok(other));
+                                                }
+                                                Some(Ok(_)) => {
+                                                    // Queue and the single buffered frame are
+                                                    // both occupied: close instead of
+                                                    // buffering an unbounded input stream.
+                                                    break 'socket;
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
+                        WsRequest::Ping => {
+                            let resp = WsResponse::Pong;
+                            if let Ok(msg_str) = serde_json::to_string(&resp) {
+                                let send_pong = async {
+                                    let mut sender_guard = sender.lock().await;
+                                    if sender_guard.send(Message::Text(msg_str)).await.is_err() {
+                                        return false;
+                                    }
+                                    true
+                                };
+                                tokio::pin!(send_pong);
+                                let sent = tokio::select! {
+                                    biased;
+                                    _ = &mut close_rx_fused => false,
+                                    ok = &mut send_pong => ok,
+                                };
+                                if !sent {
+                                    break 'socket;
+                                }
+                            }
+                        }
                     }
-                    Some(Ok(Message::Close(_))) => break,
-                    _ => break,
                 }
             }
-            _ = &mut close_rx_fused => {
-                break;
-            }
+            Some(Ok(Message::Close(_))) => break 'socket,
+            _ => break 'socket,
         }
     }
 
     let _ = stats_cancel_tx.send(());
-    // Stop the detached subscription task so it cannot keep the socket alive
-    // and continue delivering records after this connection is closed/evicted.
-    query_task.abort();
-    let _ = query_task.await;
-    // Remove from active_connections on close. Match on the session id so
-    // closing one dashboard tab does not unregister other sessions that share
-    // the same auth key.
-    if let Some(ref token) = session_token {
-        let mut conns = state.active_connections.lock().unwrap();
-        conns.retain(|c| c.session_id.as_deref() != Some(token.as_str()));
-    }
+    // Stop background tasks so they cannot keep the socket alive or continue
+    // delivering records after this connection is closed/evicted.
+    stats_task.abort_and_join().await;
+    query_task.abort_and_join().await;
+    active_conn_guard.clear();
 }
 
 // REST endpoints
@@ -2766,5 +2957,28 @@ mod tests {
         // present in auth_keys, which is what triggered the kills.
         let old_behaviour = crate::security::hex_encode(blake3::hash(b"session-id-1").as_bytes());
         assert!(lookup_key_by_hash(&engine, &old_behaviour).is_none());
+    }
+
+    /// Dropping a task's `JoinHandle` only detaches it. The guard must abort
+    /// owned WebSocket tasks when the parent connection future is cancelled.
+    #[tokio::test]
+    async fn task_guard_aborts_owned_task_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(StorageEngine::new(dir.path(), 1024 * 1024).unwrap());
+        let rx = engine.subscribe();
+        let task = tokio::spawn(async move {
+            let mut rx = rx;
+            while rx.recv().await.is_ok() {}
+        });
+        assert_eq!(engine.broadcast_subscriber_count(), 1);
+        let guard = TaskGuard::new(task);
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while engine.broadcast_subscriber_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("task was not aborted when its guard was dropped");
     }
 }

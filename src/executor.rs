@@ -3126,12 +3126,28 @@ pub fn execute_query_stream(
 }
 
 /// Live-streaming pipeline query scoped to the caller's access policy.
-pub(crate) fn execute_query_stream_for_access(
+///
+/// Historical replay runs on the blocking pool so a cancelled transport task
+/// can stop waiting for it. The live subscription is still opened only after
+/// the replay is collected, preserving the synchronous path's ordering.
+pub(crate) async fn execute_query_stream_for_access(
     engine: Arc<StorageEngine>,
     stages: Vec<PipelineStage>,
     access: crate::security::AccessPolicy,
 ) -> impl Stream<Item = Record> {
-    execute_query_stream_visible(engine, stages, Some(access))
+    let history_engine = engine.clone();
+    let history_stages = stages.clone();
+    let history_access = access.clone();
+    let historical = tokio::task::spawn_blocking(move || {
+        execute_query_historical_visible(&history_engine, &history_stages, Some(&history_access))
+    })
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!("Historical replay task failed: {e}");
+        Vec::new()
+    });
+    let rx = engine.subscribe();
+    build_query_stream(engine, stages, Some(access), historical, rx)
 }
 
 fn execute_query_stream_visible(
@@ -3144,6 +3160,16 @@ fn execute_query_stream_visible(
 
     // Setup active subscription for real-time live events
     let rx = engine.subscribe();
+    build_query_stream(engine, stages, visibility, historical, rx)
+}
+
+fn build_query_stream(
+    engine: Arc<StorageEngine>,
+    stages: Vec<PipelineStage>,
+    visibility: Option<crate::security::AccessPolicy>,
+    historical: Vec<Record>,
+    rx: tokio::sync::broadcast::Receiver<Record>,
+) -> impl Stream<Item = Record> {
     let live_stream = stream::unfold(rx, |mut rx| async move {
         loop {
             match rx.recv().await {
