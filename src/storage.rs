@@ -502,6 +502,9 @@ pub struct StorageEngine {
     /// Serializes compaction and retention, which both rewrite/delete inactive
     /// segments and move index pointers.
     maintenance_lock: Arc<Mutex<()>>,
+    /// True while compaction's pointer-swap loop is replacing index entries.
+    /// Readers that briefly see a missing key consult this before retrying.
+    compaction_swapping: AtomicBool,
     /// Hot-backup reader/writer lock. A backup holds the read side for the whole
     /// copy; compaction and retention take the write side only around the step
     /// that unlinks segments.
@@ -1692,6 +1695,7 @@ impl StorageEngine {
             streams_set: streams_set.clone(),
             pending_inserts: pending_inserts.clone(),
             maintenance_lock: maintenance_lock.clone(),
+            compaction_swapping: AtomicBool::new(false),
             backup_lock: backup_lock.clone(),
             backup_root: None,
             memory_indexes: Default::default(),
@@ -2138,6 +2142,7 @@ impl StorageEngine {
             streams_set: streams_set.clone(),
             pending_inserts: Arc::new(Mutex::new(HashSet::new())),
             maintenance_lock: Arc::new(Mutex::new(())),
+            compaction_swapping: AtomicBool::new(false),
             backup_lock: Arc::new(RwLock::new(())),
             backup_root: None,
             memory_indexes: Default::default(),
@@ -5228,6 +5233,102 @@ impl StorageEngine {
         self.read_record_with_file(&file, pointer)
     }
 
+    /// A missing segment file is the signature of a pointer superseded by
+    /// compaction. Other I/O and integrity failures are genuine storage errors.
+    fn is_missing_segment_error(error: &LivenError) -> bool {
+        matches!(error, LivenError::Io(io) if io.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    /// Current primary-index pointer for `key`, stable across compaction and
+    /// writer pointer swaps. `SkipMap::insert` replaces a node by marking the
+    /// old one and inserting a new one, so a concurrent `get` can briefly see
+    /// no entry; pointer writers hold `active_file` across the index update, so
+    /// taking the same barrier on a miss yields a stable answer.
+    fn stable_live_pointer(&self, key: &IndexKey) -> Option<LogPointer> {
+        if let Some(entry) = self.skipmap.get(key) {
+            return Some(*entry.value());
+        }
+        if !self.compaction_swapping.load(Ordering::Acquire) {
+            return None;
+        }
+        let _active = self.active_file.lock().unwrap();
+        self.skipmap.get(key).map(|entry| *entry.value())
+    }
+
+    fn stable_timestamp_pointer(
+        &self,
+        index: &Arc<timestamp_index::TimestampIndex>,
+        timestamp: i64,
+        seq_id: u64,
+    ) -> Option<LogPointer> {
+        if let Some(pointer) = index.get(timestamp, seq_id) {
+            return Some(pointer);
+        }
+        if !self.compaction_swapping.load(Ordering::Acquire) {
+            return None;
+        }
+        let _active = self.active_file.lock().unwrap();
+        index.get(timestamp, seq_id)
+    }
+
+    /// Snapshot up to `limit` live index entries for `prefix` after `after`.
+    /// Holding `active_file` for one chunk prevents compaction's replace-based
+    /// pointer swap from hiding a key from range iteration; chunks keep the
+    /// barrier short and advance by the last key seen.
+    fn collect_live_entries_chunk(
+        &self,
+        prefix: &IndexKey,
+        after: Option<&IndexKey>,
+        limit: usize,
+    ) -> Vec<(IndexKey, LogPointer)> {
+        use std::ops::Bound;
+        let _active = self.active_file.lock().unwrap();
+        let lower = match after {
+            Some(key) => Bound::Excluded(key),
+            None => Bound::Included(prefix),
+        };
+        let mut entries = Vec::with_capacity(limit.min(4096));
+        for entry in self.skipmap.range::<IndexKey, _>((lower, Bound::Unbounded)) {
+            if !prefix.is_prefix_of(entry.key()) {
+                break;
+            }
+            entries.push((entry.key().clone(), *entry.value()));
+            if entries.len() >= limit {
+                break;
+            }
+        }
+        entries
+    }
+
+    /// Read a pointer, following at most a few bounded relocations published by
+    /// compaction. `refresh` returns the current pointer for the same logical
+    /// entry, or `None` when the entry no longer exists. A missing file with no
+    /// relocated pointer is a genuine storage error and is returned unchanged.
+    fn read_record_following_relocation(
+        &self,
+        pointer: LogPointer,
+        mut refresh: impl FnMut() -> Option<LogPointer>,
+    ) -> crate::error::Result<Option<Record>> {
+        const MAX_RELOCATION_RETRIES: usize = 4;
+        let mut current = pointer;
+        for attempt in 0..=MAX_RELOCATION_RETRIES {
+            match self.read_record(current) {
+                Ok(record) => return Ok(Some(record)),
+                Err(error) if Self::is_missing_segment_error(&error) => {
+                    let Some(next) = refresh() else {
+                        return Ok(None);
+                    };
+                    if next == current || attempt == MAX_RELOCATION_RETRIES {
+                        return Err(error);
+                    }
+                    current = next;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("relocation loop always returns")
+    }
+
     /// Like [`read_record`](Self::read_record) but with an already-resolved file
     /// handle, so scans can avoid re-locking the handle cache per record.
     fn read_record_with_file(
@@ -5368,11 +5469,11 @@ impl StorageEngine {
         key: &str,
     ) -> crate::error::Result<Option<Record>> {
         let index_key = self.index_key_ns(namespace, stream_name, key)?;
-        if let Some(entry) = self.skipmap.get(&index_key) {
-            Ok(Some(self.read_record(*entry.value())?))
-        } else {
-            Ok(None)
-        }
+        let Some(pointer) = self.stable_live_pointer(&index_key) else {
+            return Ok(None);
+        };
+        run_read_test_hook();
+        self.read_record_following_relocation(pointer, || self.stable_live_pointer(&index_key))
     }
 
     /// Lists all streams in the default (empty) namespace.
@@ -5439,12 +5540,21 @@ impl StorageEngine {
             return Vec::new();
         };
         let mut keys = Vec::new();
-        for entry in self.skipmap.iter() {
-            if !prefix.is_prefix_of(entry.key()) {
-                continue;
+        let mut after: Option<IndexKey> = None;
+        loop {
+            let chunk = self.collect_live_entries_chunk(&prefix, after.as_ref(), 4096);
+            let count = chunk.len();
+            if count == 0 {
+                break;
             }
-            if let Some(bytes) = entry.key().key_bytes() {
-                keys.push(String::from_utf8_lossy(bytes).into_owned());
+            after = chunk.last().map(|(key, _)| key.clone());
+            for (key, _) in chunk {
+                if let Some(bytes) = key.key_bytes() {
+                    keys.push(String::from_utf8_lossy(bytes).into_owned());
+                }
+            }
+            if count < 4096 {
+                break;
             }
         }
         keys
@@ -5722,10 +5832,7 @@ impl StorageEngine {
     where
         F: FnMut(&log_reader::LogFrame, &log_reader::ParsedLogPayload) -> crate::error::Result<()>,
     {
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(_) => return Ok(()),
-        };
+        let file = File::open(path).map_err(LivenError::Io)?;
         let actual_len = file.metadata().map_err(LivenError::Io)?.len();
         let file_len = active_len.map_or(actual_len, |l| l.min(actual_len));
         let (format, frame_start) = match detect_segment_format(&file, segment_id) {
@@ -5807,27 +5914,32 @@ impl StorageEngine {
 
     fn read_history_pointers(
         &self,
-        mut pointers: Vec<LogPointer>,
+        mut pointers: Vec<(IndexKey, LogPointer)>,
         max_records: usize,
     ) -> crate::error::Result<Vec<Record>> {
         let effective_limit = std::cmp::min(max_records, self.max_scan_results);
-        pointers.sort_by_key(|p| p.seq_id);
+        pointers.sort_by_key(|(_, pointer)| pointer.seq_id);
         if max_records > self.max_scan_results && pointers.len() >= self.max_scan_results {
             return Err(LivenError::Query(format!(
                 "Scan result limit reached ({} records).\n   Refine your query with filter(), limit(), or a key-based lookup.\n   Override with max_scan_results in liven.toml.",
                 self.max_scan_results
             )));
         }
+        run_read_test_hook();
         let mut records = Vec::with_capacity(pointers.len().min(effective_limit));
-        for pointer in pointers.into_iter().take(effective_limit) {
+        for (key, pointer) in pointers.into_iter().take(effective_limit) {
             self.frames_read.fetch_add(1, Ordering::Relaxed);
-            match self.read_record(pointer) {
-                Ok(record) => records.push(record),
-                Err(LivenError::Integrity(message)) => {
-                    return Err(LivenError::Integrity(message));
-                }
-                Err(_) => {}
-            }
+            let Some(record) = self.read_record_following_relocation(pointer, || {
+                self.stable_live_pointer(&key)
+                    .filter(|current| current.seq_id == pointer.seq_id)
+            })?
+            else {
+                // The historical version is no longer present: compaction only
+                // copies the current live version, so an older version that was
+                // removed by compaction is consistent with post-compaction state.
+                continue;
+            };
+            records.push(record);
         }
         records.sort_by_key(|r| r.sequence_id);
         Ok(records)
@@ -5840,6 +5952,9 @@ impl StorageEngine {
         time_range: Option<(i64, i64)>,
         max_records: usize,
     ) -> crate::error::Result<Vec<Record>> {
+        // Direct segment-file reader: keep compaction/retention from unlinking
+        // inputs until the candidate snapshot has been scanned.
+        let _backup = self.backup_lock.read().unwrap();
         self.ensure_history_summaries()?;
         let candidates = self.history_candidates(|summary| {
             summary.contains_stream(stream_name, namespace)
@@ -5876,6 +5991,7 @@ impl StorageEngine {
         namespace: Option<&[String]>,
         max_records: usize,
     ) -> crate::error::Result<Vec<Record>> {
+        let _backup = self.backup_lock.read().unwrap();
         self.ensure_history_summaries()?;
         let candidates = self.history_candidates(|summary| {
             summary.may_contain_stream_key(stream_name, namespace, key)
@@ -5907,6 +6023,7 @@ impl StorageEngine {
         at_ms: i64,
         max_records: usize,
     ) -> crate::error::Result<Vec<Record>> {
+        let _backup = self.backup_lock.read().unwrap();
         self.ensure_history_summaries()?;
         let candidates = self.history_candidates(|summary| {
             summary.contains_stream(stream_name, Some(namespace))
@@ -5942,7 +6059,7 @@ impl StorageEngine {
                 Ok(())
             })?;
         }
-        let pointers = latest.into_values().collect();
+        let pointers: Vec<(IndexKey, LogPointer)> = latest.into_iter().collect();
         self.read_history_pointers(pointers, max_records)
     }
 
@@ -6013,6 +6130,7 @@ impl StorageEngine {
     /// Opt-in history view across **all** streams: every frame, including tombstones
     /// and superseded versions, in ascending `sequence_id` order.
     pub fn scan_history_all(&self, max_records: usize) -> crate::error::Result<Vec<Record>> {
+        let _backup = self.backup_lock.read().unwrap();
         self.ensure_history_summaries()?;
         let candidates: Vec<(u64, PathBuf)> = {
             let map = self.history_segments.read().unwrap();
@@ -6058,7 +6176,6 @@ impl StorageEngine {
         after_key: &str,
         limit: usize,
     ) -> crate::error::Result<Vec<Record>> {
-        use std::ops::Bound;
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -6068,28 +6185,32 @@ impl StorageEngine {
         } else {
             IndexKey::new(&[], stream_name, after_key.as_bytes())?
         };
-        let lower = if after_key.is_empty() {
-            Bound::Included(&start_key)
+        let mut after = if after_key.is_empty() {
+            None
         } else {
-            Bound::Excluded(&start_key)
+            Some(start_key)
         };
         let mut records = Vec::with_capacity(limit.min(64));
-        for entry in self.skipmap.range::<IndexKey, _>((lower, Bound::Unbounded)) {
-            if !prefix.is_prefix_of(entry.key()) {
+        while records.len() < limit {
+            let chunk_limit = (limit - records.len()).min(4096);
+            let chunk = self.collect_live_entries_chunk(&prefix, after.as_ref(), chunk_limit);
+            let count = chunk.len();
+            if count == 0 {
                 break;
             }
-            let pointer = *entry.value();
-            let record = match self.read_record(pointer) {
-                Ok(record) => record,
-                Err(_) => {
-                    let Some(current) = self.skipmap.get(entry.key()) else {
-                        continue;
-                    };
-                    self.read_record(*current.value())?
+            after = chunk.last().map(|(key, _)| key.clone());
+            for (key, pointer) in chunk {
+                run_read_test_hook();
+                if let Some(record) = self
+                    .read_record_following_relocation(pointer, || self.stable_live_pointer(&key))?
+                {
+                    records.push(record);
                 }
-            };
-            records.push(record);
-            if records.len() >= limit {
+                if records.len() >= limit {
+                    break;
+                }
+            }
+            if records.len() >= limit || count < chunk_limit {
                 break;
             }
         }
@@ -6106,21 +6227,27 @@ impl StorageEngine {
         stream_name: &str,
         mut visit: impl FnMut(Record),
     ) -> crate::error::Result<()> {
-        use std::ops::Bound;
         let Ok(prefix) = IndexKey::stream_prefix(namespace, stream_name) else {
             return Ok(());
         };
-        for entry in self
-            .skipmap
-            .range::<IndexKey, _>((Bound::Included(&prefix), Bound::Unbounded))
-        {
-            if !prefix.is_prefix_of(entry.key()) {
+        let mut after: Option<IndexKey> = None;
+        loop {
+            let chunk = self.collect_live_entries_chunk(&prefix, after.as_ref(), 4096);
+            let count = chunk.len();
+            if count == 0 {
                 break;
             }
-            // A record compacted away between the range step and the read is
-            // simply skipped.
-            if let Ok(record) = self.read_record(*entry.value()) {
-                visit(record);
+            after = chunk.last().map(|(key, _)| key.clone());
+            for (key, pointer) in chunk {
+                run_read_test_hook();
+                if let Some(record) = self
+                    .read_record_following_relocation(pointer, || self.stable_live_pointer(&key))?
+                {
+                    visit(record);
+                }
+            }
+            if count < 4096 {
+                break;
             }
         }
         Ok(())
@@ -6132,27 +6259,29 @@ impl StorageEngine {
         stream_name: &str,
         max_records: usize,
     ) -> crate::error::Result<Vec<Record>> {
-        use std::ops::Bound;
         let effective_limit = std::cmp::min(max_records, self.max_scan_results);
         let Ok(prefix) = IndexKey::stream_prefix(namespace, stream_name) else {
             return Ok(Vec::new());
         };
 
         // Snapshot the stream's live pointers, then read/decrypt them in
-        // parallel. `par_iter().collect()` preserves index order.
+        // parallel. `par_iter().collect()` preserves index order. Chunked
+        // snapshots keep pointer-swap visibility stable without a long barrier.
         let mut entries: Vec<(IndexKey, LogPointer)> =
             Vec::with_capacity(effective_limit.min(4096));
-        for entry in self
-            .skipmap
-            .range::<IndexKey, _>((Bound::Included(&prefix), Bound::Unbounded))
-        {
-            if !prefix.is_prefix_of(entry.key()) {
-                break; // past this stream's key range
-            }
-            if entries.len() >= effective_limit {
+        let mut after: Option<IndexKey> = None;
+        while entries.len() < effective_limit {
+            let limit = (effective_limit - entries.len()).min(4096);
+            let chunk = self.collect_live_entries_chunk(&prefix, after.as_ref(), limit);
+            let count = chunk.len();
+            if count == 0 {
                 break;
             }
-            entries.push((entry.key().clone(), *entry.value()));
+            after = chunk.last().map(|(key, _)| key.clone());
+            entries.extend(chunk);
+            if entries.len() >= effective_limit || count < limit {
+                break;
+            }
         }
         if let Some((_, pointer)) = entries
             .iter()
@@ -6163,6 +6292,8 @@ impl StorageEngine {
                 pointer.segment_id
             )));
         }
+
+        run_read_test_hook();
 
         // Resolve each referenced segment's handle once; the per-record path
         // otherwise locks the handle cache for every read.
@@ -6175,18 +6306,36 @@ impl StorageEngine {
             }
         }
 
+        let read_error: Mutex<Option<LivenError>> = Mutex::new(None);
         let read_one = |key: &IndexKey, pointer: &LogPointer| -> Option<Record> {
-            self.frames_read.fetch_add(1, Ordering::Relaxed);
-            if let Some(file) = handles.get(&pointer.segment_id)
-                && let Ok(r) = self.read_record_with_file(file, *pointer)
-            {
-                return Some(r);
+            let result = (|| -> crate::error::Result<Option<Record>> {
+                self.frames_read.fetch_add(1, Ordering::Relaxed);
+                if let Some(file) = handles.get(&pointer.segment_id) {
+                    match self.read_record_with_file(file, *pointer) {
+                        Ok(r) => return Ok(Some(r)),
+                        Err(error) if Self::is_missing_segment_error(&error) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                // Compaction may have relocated the record; follow the fresh
+                // pointer for the same key. If the key is gone, it was deleted
+                // concurrently.
+                let Some(current) = self.stable_live_pointer(key) else {
+                    return Ok(None);
+                };
+                self.frames_read.fetch_add(1, Ordering::Relaxed);
+                self.read_record_following_relocation(current, || self.stable_live_pointer(key))
+            })();
+            match result {
+                Ok(record) => record,
+                Err(error) => {
+                    let mut slot = read_error.lock().unwrap();
+                    if slot.is_none() {
+                        *slot = Some(error);
+                    }
+                    None
+                }
             }
-            // Compaction may have relocated the record; retry once with a fresh
-            // pointer, and give up if it is gone.
-            let pointer = *self.skipmap.get(key)?.value();
-            self.frames_read.fetch_add(1, Ordering::Relaxed);
-            self.read_record(pointer).ok()
         };
         let mut records: Vec<Record> = match self.scan_pool.as_deref() {
             Some(pool) => pool.install(|| {
@@ -6201,6 +6350,9 @@ impl StorageEngine {
                 .filter_map(|(key, pointer)| read_one(key, pointer))
                 .collect(),
         };
+        if let Some(error) = read_error.into_inner().unwrap() {
+            return Err(error);
+        }
 
         if records.len() >= self.max_scan_results && max_records > self.max_scan_results {
             return Err(LivenError::Query(format!(
@@ -6229,6 +6381,9 @@ impl StorageEngine {
         include_tombstones: bool,
         dedup: bool,
     ) -> crate::error::Result<Vec<Record>> {
+        // Direct segment-file scan: prevent compaction/retention from unlinking
+        // a segment between directory enumeration and read.
+        let _backup = self.backup_lock.read().unwrap();
         // Apply the global max_scan_results limit if it's lower than the requested max_records
         let effective_limit = std::cmp::min(max_records, self.max_scan_results);
 
@@ -6788,10 +6943,13 @@ impl StorageEngine {
             integrity.append_compacted(&input_ids, &[compacted_segment_id], "compaction")?;
         }
 
-        // Swap pointers. The flusher holds  while applying a group
+        // Swap pointers. The flusher holds `active_file` while applying a group
         // commit, including its index updates, so taking the same mutex here closes
-        // the race with concurrent upserts and tombstones.
+        // the race with concurrent upserts and tombstones. The flag covers the
+        // replace-based SkipMap updates so readers that briefly observe a missing
+        // key know to wait for the swap barrier instead of treating it as deleted.
         {
+            let _swap_guard = CompactionSwapGuard::enter(&self.compaction_swapping);
             let _flusher_guard = self.active_file.lock().unwrap();
             for (compound_key, (old_ptr, new_ptr)) in new_pointers {
                 // Only swap if the entry still points at the exact frame we read.
@@ -6878,6 +7036,22 @@ impl StorageEngine {
             warn!("post-compaction snapshot failed: {e}");
         }
         Ok(())
+    }
+}
+
+/// Resets the compaction pointer-swap flag on normal exit and unwinding.
+struct CompactionSwapGuard<'a>(&'a AtomicBool);
+
+impl<'a> CompactionSwapGuard<'a> {
+    fn enter(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self(flag)
+    }
+}
+
+impl Drop for CompactionSwapGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -6971,6 +7145,34 @@ fn run_retention_test_hook() {
     #[cfg(feature = "test-hooks")]
     {
         let hook = RETENTION_TEST_HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static READ_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Test-only hook invoked after a read path captures a pointer and before it
+/// resolves the segment, so tests can run compaction in the window.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn set_read_test_hook<F>(hook: F)
+where
+    F: FnOnce() + 'static,
+{
+    READ_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[inline]
+fn run_read_test_hook() {
+    #[cfg(feature = "test-hooks")]
+    {
+        let hook = READ_TEST_HOOK.with(|slot| slot.borrow_mut().take());
         if let Some(hook) = hook {
             hook();
         }
@@ -7801,19 +8003,44 @@ impl StorageEngine {
         end_ms: i64,
     ) -> crate::error::Result<Vec<Record>> {
         let stream_prefix = IndexKey::stream_prefix(namespace, stream_name)?;
-        let ts_idx_guard = self.timestamp_indexes.lock().unwrap();
-        let pointers = match ts_idx_guard.get(&stream_prefix) {
-            Some(idx) => idx.range(start_ms, end_ms),
-            None => return Ok(vec![]),
+        let ts_idx = {
+            let ts_idx_guard = self.timestamp_indexes.lock().unwrap();
+            match ts_idx_guard.get(&stream_prefix) {
+                Some(idx) => idx.clone(),
+                None => return Ok(vec![]),
+            }
         };
-        drop(ts_idx_guard);
+        let mut pointers = Vec::new();
+        let mut after: Option<(i64, u64)> = None;
+        loop {
+            let chunk = {
+                let _active = self.active_file.lock().unwrap();
+                ts_idx.range_chunk(start_ms, end_ms, after, 4096)
+            };
+            let count = chunk.len();
+            if count == 0 {
+                break;
+            }
+            after = chunk.last().map(|(key, _)| *key);
+            pointers.extend(chunk.into_iter().map(|(_, pointer)| pointer));
+            if count < 4096 {
+                break;
+            }
+        }
+        run_read_test_hook();
 
         let mut records = Vec::with_capacity(pointers.len());
         use std::collections::HashMap;
         let mut seen: HashMap<IndexKey, usize> = HashMap::new();
         for ptr in pointers {
-            match self.read_record(ptr) {
-                Ok(rec) => {
+            match self.read_record_following_relocation(ptr, || {
+                // Compaction keeps the (timestamp, seq_id) index key and only
+                // replaces the pointer, so this resolves a relocated frame
+                // without ever returning a different version.
+                self.stable_timestamp_pointer(&ts_idx, ptr.timestamp, ptr.seq_id)
+                    .filter(|current| current.seq_id == ptr.seq_id)
+            }) {
+                Ok(Some(rec)) => {
                     if rec.namespace == namespace
                         && rec.stream_name == stream_name
                         && rec.timestamp >= start_ms
@@ -7821,16 +8048,19 @@ impl StorageEngine {
                         && rec.flags & 0x02 == 0
                     // Skip tombstones
                     {
-                        // Liveness check: only accept the frame the key currently
-                        // points at. This rejects stale index entries left by a
-                        // supersede/delete (belt-and-braces with the index
-                        // maintenance in append/compact).
+                        // Liveness check: only accept the version the key still
+                        // points at. Compaction may have relocated the frame, so
+                        // compare sequence ids rather than full pointer identity.
                         let Ok(compound) =
                             IndexKey::new(&rec.namespace, &rec.stream_name, rec.key.as_bytes())
                         else {
                             continue;
                         };
-                        if self.skipmap.get(&compound).map(|e| *e.value()) != Some(ptr) {
+                        if self
+                            .stable_live_pointer(&compound)
+                            .map(|current| current.seq_id)
+                            != Some(ptr.seq_id)
+                        {
                             continue;
                         }
                         if let Some(&prev_idx) = seen.get(&compound) {
@@ -7841,15 +8071,8 @@ impl StorageEngine {
                         }
                     }
                 }
-                Err(LivenError::Integrity(message)) => {
-                    return Err(LivenError::Integrity(message));
-                }
-                Err(e) => {
-                    warn!(
-                        "scan_by_time_range: failed to read record at {:?}: {}",
-                        ptr, e
-                    );
-                }
+                Ok(None) => {}
+                Err(e) => return Err(e),
             }
         }
         Ok(records)
