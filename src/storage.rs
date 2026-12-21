@@ -6927,10 +6927,12 @@ impl StorageEngine {
         stream_name: &str,
         after_key: &str,
         limit: usize,
+        cancel: Option<&AtomicBool>,
     ) -> crate::error::Result<Vec<Record>> {
-        if limit == 0 {
+        if limit == 0 || scan_cancelled(cancel) {
             return Ok(Vec::new());
         }
+        let effective_limit = std::cmp::min(limit, self.max_scan_results);
         let prefix = IndexKey::stream_prefix(&[], stream_name)?;
         let start_key = if after_key.is_empty() {
             prefix.clone()
@@ -6942,9 +6944,12 @@ impl StorageEngine {
         } else {
             Some(start_key)
         };
-        let mut records = Vec::with_capacity(limit.min(64));
-        while records.len() < limit {
-            let chunk_limit = (limit - records.len()).min(4096);
+        let mut records = Vec::with_capacity(effective_limit.min(64));
+        while records.len() < effective_limit {
+            if scan_cancelled(cancel) {
+                return Ok(Vec::new());
+            }
+            let chunk_limit = (effective_limit - records.len()).min(4096);
             let chunk = self.collect_live_entries_chunk(&prefix, after.as_ref(), chunk_limit);
             let count = chunk.len();
             if count == 0 {
@@ -6952,19 +6957,34 @@ impl StorageEngine {
             }
             after = chunk.last().map(|(key, _)| key.clone());
             for (key, pointer) in chunk {
+                if scan_cancelled(cancel) {
+                    return Ok(Vec::new());
+                }
                 run_read_test_hook();
+                if scan_cancelled(cancel) {
+                    return Ok(Vec::new());
+                }
                 if let Some(record) = self
                     .read_record_following_relocation(pointer, || self.stable_live_pointer(&key))?
                 {
                     records.push(record);
                 }
-                if records.len() >= limit {
+                if records.len() >= effective_limit {
                     break;
                 }
             }
-            if records.len() >= limit || count < chunk_limit {
+            if records.len() >= effective_limit || count < chunk_limit {
                 break;
             }
+        }
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
+        }
+        if records.len() >= self.max_scan_results && limit > self.max_scan_results {
+            return Err(LivenError::Query(format!(
+                "Scan result limit reached ({} records).\n   Refine your query with filter(), limit(), or a key-based lookup.\n   Override with max_scan_results in liven.toml.",
+                self.max_scan_results
+            )));
         }
         Ok(records)
     }

@@ -53,9 +53,17 @@ fn overflowing_numbers_are_parse_errors() {
     assert!(parse_query("from(s) | limit(99999999999999999999999)").is_err());
     assert!(parse_query("from(s) | window(99999999999999999999999, count)").is_err());
     assert!(parse_query("from(s) | window(0, count)").is_err());
+    // Page sizes and offsets must not silently fall back to defaults on overflow.
+    assert!(parse_query("from(s) | page(cursor(\"\"), 99999999999999999999999)").is_err());
+    assert!(parse_query("from(s) | page(99999999999999999999999, 10)").is_err());
+    assert!(parse_query("from(s) | page(1, 99999999999999999999999)").is_err());
+    assert!(parse_query("from(s) | page(cursor(\"\"), -1)").is_err());
+    assert!(parse_query("from(s) | page(cursor(\"\"))").is_err());
     // Values that fit still parse.
     assert!(parse_query("from(s) | limit(10)").is_ok());
     assert!(parse_query("from(s) | window(1000, count)").is_ok());
+    assert!(parse_query("from(s) | page(cursor(\"\"), 0)").is_ok());
+    assert!(parse_query("from(s) | page(1, 10)").is_ok());
 }
 
 #[test]

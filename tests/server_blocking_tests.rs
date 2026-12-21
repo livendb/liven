@@ -6,6 +6,8 @@ use liven::client::LivenClient;
 use liven::config::{
     AppConfig, AuthKeyConfig, LimitsConfig, SecurityConfig, ServerConfig, StorageConfig,
 };
+use liven::executor::execute_query;
+use liven::parser::parse_query;
 use liven::server::{
     AuthKeyRecord, gate_wait_probe, reset_gate_wait_probe, reset_server_blocking_probe,
     reset_server_cancel_probe, run_server, server_blocking_limit, server_blocking_probe,
@@ -1323,4 +1325,92 @@ async fn native_listen_replays_history_and_reports_replay_panic() {
     );
     assert_eq!(engine.broadcast_subscriber_count(), baseline);
     assert!(wait_until(Duration::from_secs(2), || server_blocking_probe().0 == 0).await);
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn cursor_pagination_enforces_scan_limit_across_transports() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = StorageOptions::new(dir.path())
+        .max_index_ram_bytes(64 * 1024 * 1024)
+        .snapshot_interval_secs(0)
+        .open()
+        .unwrap();
+    engine.set_max_scan_results(3);
+    let engine = Arc::new(engine);
+    append_records(&engine, "paged", 10);
+    append_records(&engine, "small", 2);
+    let (db_port, ui_port) = launch_server(engine.clone(), dir.path(), "none").await;
+
+    let oversized = r#"from("paged") | page(cursor(""), 10)"#;
+    let embedded = execute_query(&engine, &parse_query(oversized).unwrap()).unwrap_err();
+    assert!(
+        embedded
+            .to_string()
+            .contains("Scan result limit reached (3 records)"),
+        "{embedded}"
+    );
+
+    let mut native = native_connect(db_port, "none", None).await;
+    let native_err = native.page_cursor("paged", "", 10).await.unwrap_err();
+    assert!(
+        native_err.to_string().contains("Scan result limit reached"),
+        "{native_err}"
+    );
+    let bounded = native.page_cursor("paged", "", 2).await.unwrap();
+    assert_eq!(
+        bounded
+            .iter()
+            .map(|r| r.key.to_string())
+            .collect::<Vec<_>>(),
+        vec!["k0", "k1"]
+    );
+
+    let rest_headers = [("content-type".to_string(), "application/json".to_string())];
+    let rest_body = serde_json::json!({"query": oversized}).to_string();
+    let (status, _, body) = send_http(
+        ui_port,
+        "POST",
+        "/api/query",
+        &rest_headers,
+        Some(&rest_body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 400);
+    assert!(
+        body.contains("Scan result limit reached (3 records)"),
+        "{body}"
+    );
+    let rest_body =
+        serde_json::json!({"query": r#"from("paged") | page(cursor(""), 2)"#}).to_string();
+    let (status, _, body) = send_http(
+        ui_port,
+        "POST",
+        "/api/query",
+        &rest_headers,
+        Some(&rest_body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 200, "{body}");
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+    assert_eq!(rows.len(), 2);
+
+    let mut ws = ws_connect(ui_port, None).await;
+    ws_send_text(
+        &mut ws,
+        r#"{"type":"query","query":"from(\"paged\") | page(cursor(\"k0\"), 10)"}"#,
+    )
+    .await;
+    let ws_error = ws_read_until(&mut ws, "error", Duration::from_secs(2)).await;
+    assert!(ws_error.contains("Scan result limit reached"), "{ws_error}");
+    ws_send_text(
+        &mut ws,
+        r#"{"type":"query","query":"from(\"small\") | page(cursor(\"\"), 2)"}"#,
+    )
+    .await;
+    let ws_page = ws_read_until(&mut ws, "query_result", Duration::from_secs(2)).await;
+    assert!(ws_page.contains("k0"), "{ws_page}");
 }

@@ -32,6 +32,18 @@ fn read_query(stream: &str) -> Query {
     }])
 }
 
+fn cursor_query(stream: &str, page_size: usize) -> Query {
+    Query::Pipeline(vec![
+        PipelineStage::From {
+            stream_name: stream.to_string(),
+        },
+        PipelineStage::PageCursor {
+            cursor: String::new(),
+            page_size,
+        },
+    ])
+}
+
 fn insert_query(stream: &str) -> Query {
     Query::Insert {
         stream_name: stream.to_string(),
@@ -448,6 +460,7 @@ fn auth_system_stream_is_admin_only() {
     let queries = |stream: &str| -> Vec<Query> {
         vec![
             read_query(stream),
+            cursor_query(stream, 10),
             insert_query(stream),
             Query::InsertBatch {
                 stream_name: stream.to_string(),
@@ -562,8 +575,17 @@ fn auth_stream_is_hidden_from_listing_and_whole_database_scans() {
     for policy in [&read_only, &wildcard] {
         assert_eq!(stream_names(policy), vec!["visible"]);
 
-        // Explicit access is denied.
+        // Explicit access is denied, including through cursor pagination.
         assert!(execute_query_for_access(&engine, &read_query("auth_keys"), policy).is_err());
+        assert!(execute_query_for_access(&engine, &cursor_query("auth_keys", 10), policy).is_err());
+
+        // Read-only clients can paginate non-protected streams.
+        assert_eq!(
+            execute_query_for_access(&engine, &cursor_query("visible", 10), policy)
+                .unwrap()
+                .len(),
+            2
+        );
 
         // Whole-database scans and aggregations exclude the protected stream.
         let rows = execute_query_for_access(&engine, &Query::Pipeline(vec![]), policy).unwrap();
@@ -580,6 +602,12 @@ fn auth_stream_is_hidden_from_listing_and_whole_database_scans() {
     }
 
     assert_eq!(stream_names(&admin), vec!["auth_keys", "visible"]);
+    assert_eq!(
+        execute_query_for_access(&engine, &cursor_query("auth_keys", 10), &admin)
+            .unwrap()
+            .len(),
+        1
+    );
     let all = execute_query_for_access(&engine, &Query::Pipeline(vec![]), &admin).unwrap();
     assert_eq!(all.len(), 3);
     let counted = execute_query_for_access(

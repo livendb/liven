@@ -221,22 +221,19 @@ fn parse_page_stage(input: &str) -> IResult<&str, PipelineStage> {
                     tag("cursor"),
                     delimited(char('('), ws(parse_string_literal), char(')')),
                     ws(char(',')),
-                    ws(parse_digits),
+                    ws(parse_usize_digits),
                 )),
-                |(_, cursor, _, size_str)| {
-                    let page_size = size_str.parse::<usize>().unwrap_or(50);
-                    PipelineStage::PageCursor { cursor, page_size }
-                },
+                |(_, cursor, _, page_size)| PipelineStage::PageCursor { cursor, page_size },
             ),
             map(
-                tuple((ws(parse_digits), ws(char(',')), ws(parse_digits))),
-                |(num_str, _, size_str)| {
-                    let page_number = num_str.parse::<usize>().unwrap_or(1);
-                    let page_size = size_str.parse::<usize>().unwrap_or(50);
-                    PipelineStage::Page {
-                        page_number,
-                        page_size,
-                    }
+                tuple((
+                    ws(parse_usize_digits),
+                    ws(char(',')),
+                    ws(parse_usize_digits),
+                )),
+                |(page_number, _, page_size)| PipelineStage::Page {
+                    page_number,
+                    page_size,
                 },
             ),
         )),
@@ -290,6 +287,14 @@ where
 
 fn parse_digits(input: &str) -> IResult<&str, &str> {
     digit1(input)
+}
+
+fn parse_usize_digits(input: &str) -> IResult<&str, usize> {
+    let (input, digits) = parse_digits(input)?;
+    let value = digits.parse::<usize>().map_err(|_| {
+        nom::Err::Failure(nom::error::Error::new(input, nom::error::ErrorKind::Digit))
+    })?;
+    Ok((input, value))
 }
 
 fn parse_tag_or(input: &str) -> IResult<&str, &str> {

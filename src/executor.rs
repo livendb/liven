@@ -376,14 +376,15 @@ pub(crate) fn query_is_cheap(query: &Query) -> bool {
                 && !stages.iter().any(|stage| {
                     matches!(
                         stage,
-                        PipelineStage::Recall { .. } | PipelineStage::Correlate { .. }
+                        PipelineStage::Recall { .. }
+                            | PipelineStage::Correlate { .. }
+                            | PipelineStage::Enrich { .. }
+                            | PipelineStage::Chain { .. }
+                            | PipelineStage::VectorFilter { .. }
+                            | PipelineStage::VectorSearch { .. }
                     )
                 })
-                && stages.iter().any(|stage| match stage {
-                    PipelineStage::Get { .. } => true,
-                    PipelineStage::Filter { expr } => filter_is_unique_key_eq(expr),
-                    _ => false,
-                })
+                && extract_key_source(stages).is_some()
         }
         _ => false,
     }
@@ -411,20 +412,6 @@ pub(crate) fn query_is_mutation(query: &Query) -> bool {
             | Query::ShredTenant { .. }
             | Query::RotateTenantKey { .. }
     )
-}
-
-fn filter_is_unique_key_eq(expr: &FilterExpr) -> bool {
-    match expr {
-        FilterExpr::Simple {
-            field,
-            operator,
-            value,
-        } => field == "key" && *operator == Op::Eq && matches!(value, DataValue::String(_)),
-        FilterExpr::And { left, right } => {
-            filter_is_unique_key_eq(left) || filter_is_unique_key_eq(right)
-        }
-        _ => false,
-    }
 }
 
 fn execute_query_for_access_inner(
@@ -1944,7 +1931,7 @@ fn execute_query_visible(
                 && let Some(PipelineStage::From { stream_name }) = stages.first()
                 && let PipelineStage::PageCursor { cursor, page_size } = &stages[1]
             {
-                return engine.scan_live_stream_after_key(stream_name, cursor, *page_size);
+                return engine.scan_live_stream_after_key(stream_name, cursor, *page_size, cancel);
             }
 
             // Fast path: if the pipeline resolves to a single key equality
@@ -3577,6 +3564,12 @@ mod cancel_tests {
             r#"from("s") | filter(key == "k") | count()"#
         )));
         assert!(query_is_cheap(&parse(r#"from("s") | get("k") | map(a)"#)));
+        assert!(query_is_cheap(&parse(
+            r#"from("s") | filter(key == "k") | page(cursor(""), 100)"#
+        )));
+        assert!(query_is_cheap(&parse(
+            r#"from("s") | get("k") | page(cursor(""), 100)"#
+        )));
         assert!(query_is_cheap(&Query::Status));
 
         // Listings, explain plans, scans, history and aggregation touch
@@ -3590,11 +3583,54 @@ mod cancel_tests {
         }));
         assert!(!query_is_cheap(&parse(r#"from("s") | count()"#)));
         assert!(!query_is_cheap(&parse(
+            r#"from("s") | page(cursor(""), 100)"#
+        )));
+        assert!(!query_is_cheap(&parse(
+            r#"from("s") | page(cursor(""), 100) | get("k")"#
+        )));
+        assert!(!query_is_cheap(&parse(
+            r#"from("s") | limit(1) | get("k")"#
+        )));
+        assert!(!query_is_cheap(&parse(
             r#"from("s") | history() | get("k")"#
         )));
         assert!(!query_is_cheap(&parse(
             r#"from("s") | filter(not key == "k")"#
         )));
+
+        // Point lookups followed by stages that perform extra storage reads or
+        // vector work are not cheap.
+        for expensive in [
+            PipelineStage::Enrich {
+                source_stream: "other".to_string(),
+                join_key: "id".to_string(),
+            },
+            PipelineStage::Chain {
+                target_stream: "other".to_string(),
+                join_key: "id".to_string(),
+            },
+            PipelineStage::VectorFilter {
+                field: "v".to_string(),
+                query_vector: vec![1, 2],
+                threshold: ordered_float::OrderedFloat(0.5),
+            },
+            PipelineStage::VectorSearch {
+                field: "v".to_string(),
+                query_vector: vec![1, 2],
+                top_k: 1,
+            },
+        ] {
+            let query = Query::Pipeline(vec![
+                PipelineStage::From {
+                    stream_name: "s".to_string(),
+                },
+                PipelineStage::Get {
+                    key: "k".to_string(),
+                },
+                expensive.clone(),
+            ]);
+            assert!(!query_is_cheap(&query), "unexpectedly cheap: {expensive:?}");
+        }
 
         // An inexpensive key lookup followed by a whole-stream correlate or
         // memory recall is not cheap.
@@ -3708,6 +3744,66 @@ mod cancel_tests {
         let rows = execute_query(&engine, &matched).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].key.as_str(), "b");
+    }
+
+    #[test]
+    fn cancelled_cursor_scan_stops_before_reading_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            StorageOptions::new(dir.path())
+                .max_index_ram_bytes(64 * 1024 * 1024)
+                .snapshot_interval_secs(0)
+                .open()
+                .unwrap(),
+        );
+        let mut batch = Vec::new();
+        for i in 0..500 {
+            batch.push((
+                "s".to_string(),
+                format!("k{i:03}"),
+                DataValue::String(format!("v{i}")),
+            ));
+        }
+        engine.append_batch(batch).unwrap();
+        let frames_before = engine.frames_read.load(Ordering::Relaxed);
+        let query = parse_query(r#"from("s") | page(cursor(""), 1000)"#).unwrap();
+        let access = crate::security::AccessPolicy::from_caps(crate::security::CAP_ROOT);
+
+        let already_cancelled = AtomicBool::new(true);
+        let result =
+            execute_query_for_access_cancellable(&engine, &query, &access, &already_cancelled)
+                .unwrap();
+        assert!(result.is_empty());
+        assert_eq!(engine.frames_read.load(Ordering::Relaxed), frames_before);
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let thread_engine = engine.clone();
+        let thread_cancel = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            crate::storage::set_read_test_hook(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+            });
+            execute_query_for_access_cancellable(&thread_engine, &query, &access, &thread_cancel)
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        cancel.store(true, Ordering::SeqCst);
+        release_tx.send(()).unwrap();
+        let result = handle.join().unwrap().unwrap();
+        assert!(
+            result.is_empty(),
+            "cancelled cursor scan must return no records"
+        );
+        assert_eq!(
+            engine.frames_read.load(Ordering::Relaxed),
+            frames_before,
+            "cancelled cursor scan must not read record frames"
+        );
+        assert_eq!(engine.list_keys("s").len(), 500);
     }
 
     #[test]
