@@ -379,7 +379,8 @@ fn stage_and_verify(
         .recovery_mode(RecoveryMode::Strict)
         .format_version(body.format_version.max(1))
         .encryption_mode(EncryptionMode::Off)
-        .integrity(integrity);
+        .integrity(integrity)
+        .shutdown_snapshot(false);
     if let Some(cipher) = cipher {
         open = open.cipher(cipher);
     }

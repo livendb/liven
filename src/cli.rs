@@ -141,6 +141,7 @@ fn build_storage_options(
         .commit_drain_window_us(5_000)
         .commit_max_batch_size(2_048)
         .format_version(config.storage.format_version)
+        .snapshot_interval_secs(config.storage.snapshot_interval_secs)
         .scan_threads(config.limits.scan_threads);
     if !config.backup.root.trim().is_empty() {
         options = options.backup_root(config.backup.root.trim());
@@ -1457,9 +1458,6 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let engine = Arc::new(engine);
-            engine.start_snapshot_thread(std::time::Duration::from_secs(
-                config.storage.snapshot_interval_secs,
-            ));
 
             // Start embedded Axum web servers
             server::run_server(engine, config, run_ui).await?;

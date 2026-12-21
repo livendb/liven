@@ -100,7 +100,8 @@ fn master_rotation_rewraps_keys_and_retires_the_old_master() {
     let new_path = root.path().join("new.key");
     new.save(&new_path).unwrap();
     let report = rotate_master_key(&data, &old, &new).unwrap();
-    assert_eq!(report.rewrapped, 2);
+    // Two tenant keys plus the dedicated encrypted-snapshot key written on close.
+    assert_eq!(report.rewrapped, 3);
     assert_ne!(report.old_fingerprint, report.new_fingerprint);
     assert!(!data.join("keys").join("rotate").exists());
 

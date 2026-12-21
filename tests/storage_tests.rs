@@ -604,6 +604,11 @@ fn test_recovery_mid_file_corruption_skips_segment() {
             .unwrap();
     }
 
+    // A clean close writes a snapshot, which makes open deliberately cheap and
+    // defers sealed-segment corruption to read (see snapshot_tests). This test
+    // covers the full-scan path, so remove the snapshot first.
+    let _ = std::fs::remove_dir_all(path.join("snapshots"));
+
     // Corrupt a byte in the first segment
     let mut segment_files: Vec<_> = std::fs::read_dir(&path)
         .unwrap()

@@ -115,6 +115,11 @@ fn default_mode_fails_closed_for_inactive_mid_file_crc() {
         pad(&engine, 40);
     }
 
+    // A clean close writes a snapshot, which makes open deliberately cheap and
+    // defers sealed-segment corruption to read (see snapshot_tests). This test
+    // covers the full-scan path, so remove the snapshot first.
+    let _ = std::fs::remove_dir_all(dir.path().join("snapshots"));
+
     // Corrupt the final frame of the lowest-id (inactive) segment. There is
     // nothing valid after it, so this is exactly the mid-file case that must
     // not be truncated without --repair.
