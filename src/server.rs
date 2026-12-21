@@ -248,38 +248,42 @@ impl ServerState {
     }
 }
 
+fn read_auth_record_at_storage_key(
+    engine: &StorageEngine,
+    storage_key: &str,
+) -> Option<AuthKeyRecord> {
+    let rec = engine.get("auth_keys", storage_key).ok()??;
+    let DataValue::String(json_str) = rec.value else {
+        return None;
+    };
+    serde_json::from_str::<AuthKeyRecord>(&json_str).ok()
+}
+
 pub fn lookup_key_by_hash(engine: &StorageEngine, incoming_hash: &str) -> Option<AuthKeyRecord> {
-    let keys = engine.list_keys("auth_keys");
-    for k in keys {
-        if let Ok(Some(rec)) = engine.get("auth_keys", &k)
-            && let DataValue::String(json_str) = rec.value
-            && let Ok(auth_rec) = serde_json::from_str::<AuthKeyRecord>(&json_str)
-            && auth_rec.auth_key == incoming_hash
-        {
-            return Some(auth_rec);
-        }
+    let storage_key = engine.auth_storage_key_for_hash(incoming_hash)?;
+    let auth_rec = read_auth_record_at_storage_key(engine, &storage_key)?;
+    // Fail closed if a concurrent update changed the record between the index
+    // read and the primary-index fetch.
+    if auth_rec.auth_key != incoming_hash {
+        return None;
     }
-    None
+    Some(auth_rec)
 }
 
 pub fn lookup_auth_record_for_key_id(
     engine: &StorageEngine,
     key_id: &str,
 ) -> Option<AuthKeyRecord> {
-    let keys = engine.list_keys("auth_keys");
-    for k in keys {
-        if let Ok(Some(rec)) = engine.get("auth_keys", &k)
-            && let DataValue::String(json_str) = rec.value
-            && let Ok(auth_rec) = serde_json::from_str::<AuthKeyRecord>(&json_str)
-            && auth_rec.key_id == key_id
-        {
-            if auth_rec.status == "active" {
-                return Some(auth_rec);
-            }
-            return None;
-        }
+    let storage_key = engine.auth_storage_key_for_key_id(key_id)?;
+    let auth_rec = read_auth_record_at_storage_key(engine, &storage_key)?;
+    if auth_rec.key_id != key_id {
+        return None;
     }
-    None
+    if auth_rec.status == "active" {
+        Some(auth_rec)
+    } else {
+        None
+    }
 }
 
 pub fn lookup_role_for_key_id(engine: &StorageEngine, key_id: &str) -> Option<String> {
@@ -551,13 +555,21 @@ pub async fn run_server(
                     .collect()
             };
 
-            for (hash, stored_role, stored_rules) in conns_snapshot {
-                if state_for_check.config.security.mode == "none" {
-                    continue;
+            if state_for_check.config.security.mode == "none" {
+                continue;
+            }
+            // One lookup per distinct key hash per pass; no persistent cache
+            // and no change to the 500 ms revocation interval.
+            let mut lookups: HashMap<String, Option<AuthKeyRecord>> = HashMap::new();
+            for (hash, _, _) in &conns_snapshot {
+                if !lookups.contains_key(hash) {
+                    lookups.insert(hash.clone(), lookup_key_by_hash(&engine_for_check, hash));
                 }
+            }
 
-                match lookup_key_by_hash(&engine_for_check, &hash) {
-                    Some(rec) => {
+            for (hash, stored_role, stored_rules) in conns_snapshot {
+                match lookups.get(&hash) {
+                    Some(Some(rec)) => {
                         // Kill connection if key was revoked.
                         if rec.status != "active" {
                             kill_active_connections_for_hash(&state_for_check, &hash);
@@ -572,7 +584,7 @@ pub async fn run_server(
                             kill_active_connections_for_hash(&state_for_check, &hash);
                         }
                     }
-                    None => {
+                    Some(None) | None => {
                         // Key no longer exists in auth_keys — revoke.
                         kill_active_connections_for_hash(&state_for_check, &hash);
                     }

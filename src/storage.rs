@@ -8,7 +8,7 @@ use crate::types::{DataValue, LogPointer, Record};
 use crossbeam_skiplist::SkipMap;
 use fs2::FileExt;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -445,6 +445,546 @@ impl WriteLockTable {
     }
 }
 
+/// Derived in-memory lookup index for the protected authentication stream.
+///
+/// Estimated per-entry overhead for `HashMap<Arc<str>, AuthKeySet>` entries
+/// (hash table slot/control plus inline `One` variant).
+const AUTH_INDEX_MAP_ENTRY_BYTES: u64 = 80;
+/// Estimated overhead for each additional storage-key candidate in a duplicate
+/// BTreeSet beyond the first inline reference.
+const AUTH_INDEX_EXTRA_REF_BYTES: u64 = 48;
+/// Estimated overhead for `HashMap<Arc<str>, AuthIndexFields>` entries.
+const AUTH_INDEX_RECORD_ENTRY_BYTES: u64 = 64;
+/// Estimated `Arc<str>` allocation header charged once per unique string.
+const AUTH_INDEX_ARC_OVERHEAD_BYTES: u64 = 16;
+
+fn auth_string_charge(s: &str) -> u64 {
+    s.len() as u64 + AUTH_INDEX_ARC_OVERHEAD_BYTES
+}
+
+fn auth_extra_refs(len: usize) -> u64 {
+    if len > 1 {
+        (len - 1) as u64 * AUTH_INDEX_EXTRA_REF_BYTES
+    } else {
+        0
+    }
+}
+
+/// Maps the durable credential hash and the record's `key_id` field to the
+/// storage key holding the current record. The primary index and the stored
+/// record remain authoritative; lookups still read the record through the
+/// normal primary-index path and validate the decoded fields.
+///
+/// Its estimated allocation cost is included in `index_ram_bytes` and charged
+/// to the record's namespace, matching the primary/timestamp indexes.
+#[derive(Default)]
+struct AuthLookupIndex {
+    by_hash: HashMap<Arc<str>, AuthKeySet>,
+    by_key_id: HashMap<Arc<str>, AuthKeySet>,
+    by_storage_key: HashMap<Arc<str>, AuthIndexFields>,
+    charged_bytes: u64,
+}
+
+#[derive(Default)]
+struct AuthIndexFields {
+    hash: Option<Arc<str>>,
+    key_id: Option<Arc<str>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum AuthFieldKind {
+    Hash,
+    KeyId,
+}
+
+enum AuthKeySet {
+    One(Arc<str>),
+    Many(BTreeSet<Arc<str>>),
+}
+
+impl AuthKeySet {
+    fn insert(&mut self, key: Arc<str>) {
+        match self {
+            Self::One(existing) => {
+                if *existing != key {
+                    let mut set = BTreeSet::new();
+                    set.insert(std::mem::take(existing));
+                    set.insert(key);
+                    *self = Self::Many(set);
+                }
+            }
+            Self::Many(set) => {
+                set.insert(key);
+            }
+        }
+    }
+
+    /// Returns true when the set became empty.
+    fn remove(&mut self, key: &str) -> bool {
+        match self {
+            Self::One(existing) => existing.as_ref() == key,
+            Self::Many(set) => {
+                set.remove(key);
+                if set.is_empty() {
+                    true
+                } else {
+                    if set.len() == 1 {
+                        let only = set.iter().next().cloned();
+                        if let Some(only) = only {
+                            *self = Self::One(only);
+                        }
+                    }
+                    false
+                }
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Many(set) => set.len(),
+        }
+    }
+
+    fn first(&self) -> Option<&str> {
+        match self {
+            Self::One(key) => Some(key.as_ref()),
+            Self::Many(set) => set.iter().next().map(|key| key.as_ref()),
+        }
+    }
+}
+
+impl AuthLookupIndex {
+    fn charged_bytes(&self) -> u64 {
+        self.charged_bytes
+    }
+
+    fn adjust_charge(&mut self, delta: i64) {
+        if delta >= 0 {
+            self.charged_bytes = self.charged_bytes.saturating_add(delta as u64);
+        } else {
+            self.charged_bytes = self.charged_bytes.saturating_sub((-delta) as u64);
+        }
+    }
+
+    fn extract_fields(value: &DataValue) -> Option<(Option<Arc<str>>, Option<Arc<str>>)> {
+        let DataValue::String(json) = value else {
+            return None;
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json) else {
+            return None;
+        };
+        let hash: Option<Arc<str>> = parsed
+            .get("auth_key")
+            .and_then(serde_json::Value::as_str)
+            .map(Arc::from);
+        let key_id: Option<Arc<str>> = parsed
+            .get("key_id")
+            .and_then(serde_json::Value::as_str)
+            .map(Arc::from);
+        if hash.is_none() && key_id.is_none() {
+            None
+        } else {
+            Some((hash, key_id))
+        }
+    }
+
+    fn clear(&mut self) -> i64 {
+        let delta = -(self.charged_bytes as i64);
+        self.by_hash.clear();
+        self.by_key_id.clear();
+        self.by_storage_key.clear();
+        self.charged_bytes = 0;
+        delta
+    }
+
+    fn remove_mapping(
+        map: &mut HashMap<Arc<str>, AuthKeySet>,
+        field: &str,
+        storage_key: &str,
+    ) -> i64 {
+        let Some(set) = map.get_mut(field) else {
+            return 0;
+        };
+        let before = set.len();
+        let became_empty = set.remove(storage_key);
+        let after = set.len();
+        let mut delta = auth_extra_refs(after) as i64 - auth_extra_refs(before) as i64;
+        if became_empty {
+            map.remove(field);
+            delta -= (AUTH_INDEX_MAP_ENTRY_BYTES + auth_string_charge(field)) as i64;
+        }
+        delta
+    }
+
+    fn insert_mapping(
+        map: &mut HashMap<Arc<str>, AuthKeySet>,
+        field: Arc<str>,
+        storage_key: Arc<str>,
+    ) -> (Arc<str>, i64) {
+        if let Some((existing_key, _)) = map.get_key_value(field.as_ref()) {
+            let canonical = existing_key.clone();
+            let set = map
+                .get_mut(field.as_ref())
+                .expect("auth field mapping exists");
+            let before = set.len();
+            set.insert(storage_key);
+            let after = set.len();
+            (
+                canonical,
+                auth_extra_refs(after) as i64 - auth_extra_refs(before) as i64,
+            )
+        } else {
+            let delta = (AUTH_INDEX_MAP_ENTRY_BYTES + auth_string_charge(&field)) as i64;
+            map.insert(field.clone(), AuthKeySet::One(storage_key));
+            (field, delta)
+        }
+    }
+
+    fn remove_storage_key_no_charge(&mut self, storage_key: &str) -> i64 {
+        let mut delta = 0i64;
+        if let Some(old) = self.by_storage_key.remove(storage_key) {
+            delta -= (AUTH_INDEX_RECORD_ENTRY_BYTES + auth_string_charge(storage_key)) as i64;
+            if let Some(hash) = old.hash {
+                delta += Self::remove_mapping(&mut self.by_hash, &hash, storage_key);
+            }
+            if let Some(key_id) = old.key_id {
+                delta += Self::remove_mapping(&mut self.by_key_id, &key_id, storage_key);
+            }
+        }
+        delta
+    }
+
+    fn remove_storage_key(&mut self, storage_key: &str) -> i64 {
+        let delta = self.remove_storage_key_no_charge(storage_key);
+        self.adjust_charge(delta);
+        delta
+    }
+
+    fn apply_record(&mut self, storage_key: &str, value: &DataValue, is_tombstone: bool) -> i64 {
+        let mut delta = self.remove_storage_key_no_charge(storage_key);
+        if !is_tombstone && let Some((hash, key_id)) = Self::extract_fields(value) {
+            let storage_key_arc: Arc<str> = Arc::from(storage_key);
+            let mut canonical_hash = None;
+            if let Some(hash) = hash {
+                let (canonical, mapping_delta) =
+                    Self::insert_mapping(&mut self.by_hash, hash, storage_key_arc.clone());
+                canonical_hash = Some(canonical);
+                delta += mapping_delta;
+            }
+            let mut canonical_key_id = None;
+            if let Some(key_id) = key_id {
+                let (canonical, mapping_delta) =
+                    Self::insert_mapping(&mut self.by_key_id, key_id, storage_key_arc.clone());
+                canonical_key_id = Some(canonical);
+                delta += mapping_delta;
+            }
+            delta += (AUTH_INDEX_RECORD_ENTRY_BYTES + auth_string_charge(storage_key)) as i64;
+            self.by_storage_key.insert(
+                storage_key_arc,
+                AuthIndexFields {
+                    hash: canonical_hash,
+                    key_id: canonical_key_id,
+                },
+            );
+        }
+        self.adjust_charge(delta);
+        delta
+    }
+}
+
+/// Projected auth-index charge for one flusher batch. Base facts are cached
+/// lazily; the flusher is the only writer, so they stay stable for the batch.
+#[derive(Clone)]
+struct AuthChargeOverlay {
+    base_charged: u64,
+    cleared: bool,
+    cumulative_delta: i64,
+    base_records: HashMap<Arc<str>, Option<(Option<Arc<str>>, Option<Arc<str>>)>>,
+    records: HashMap<Arc<str>, Option<(Option<Arc<str>>, Option<Arc<str>>)>>,
+    base_lens: HashMap<(AuthFieldKind, Arc<str>), usize>,
+    field_delta: HashMap<(AuthFieldKind, Arc<str>), AuthFieldChanges>,
+}
+
+#[derive(Clone, Default)]
+struct AuthFieldChanges {
+    added: HashSet<Arc<str>>,
+    removed: HashSet<Arc<str>>,
+}
+
+impl AuthChargeOverlay {
+    fn new(base_charged: u64) -> Self {
+        Self {
+            base_charged,
+            cleared: false,
+            cumulative_delta: 0,
+            base_records: HashMap::new(),
+            records: HashMap::new(),
+            base_lens: HashMap::new(),
+            field_delta: HashMap::new(),
+        }
+    }
+
+    fn ensure_record(&mut self, index: &AuthLookupIndex, storage_key: &str) {
+        let sk: Arc<str> = Arc::from(storage_key);
+        if self.records.contains_key(&sk) {
+            return;
+        }
+        let base = if self.cleared {
+            None
+        } else {
+            index
+                .by_storage_key
+                .get(storage_key)
+                .map(|fields| (fields.hash.clone(), fields.key_id.clone()))
+        };
+        self.base_records.insert(sk.clone(), base.clone());
+        self.records.insert(sk, base);
+    }
+
+    fn base_len(
+        &mut self,
+        index: &AuthLookupIndex,
+        kind: AuthFieldKind,
+        field: &Arc<str>,
+    ) -> usize {
+        let key = (kind, field.clone());
+        if let Some(&len) = self.base_lens.get(&key) {
+            return len;
+        }
+        let len = if self.cleared {
+            0
+        } else {
+            match kind {
+                AuthFieldKind::Hash => index
+                    .by_hash
+                    .get(field.as_ref())
+                    .map(AuthKeySet::len)
+                    .unwrap_or(0),
+                AuthFieldKind::KeyId => index
+                    .by_key_id
+                    .get(field.as_ref())
+                    .map(AuthKeySet::len)
+                    .unwrap_or(0),
+            }
+        };
+        self.base_lens.insert(key, len);
+        len
+    }
+
+    fn base_contains(&self, storage_key: &Arc<str>, kind: AuthFieldKind, field: &Arc<str>) -> bool {
+        if self.cleared {
+            return false;
+        }
+        self.base_records
+            .get(storage_key)
+            .and_then(|record| record.as_ref())
+            .is_some_and(|(hash, key_id)| match kind {
+                AuthFieldKind::Hash => hash
+                    .as_ref()
+                    .is_some_and(|existing| existing.as_ref() == field.as_ref()),
+                AuthFieldKind::KeyId => key_id
+                    .as_ref()
+                    .is_some_and(|existing| existing.as_ref() == field.as_ref()),
+            })
+    }
+
+    fn current_len(
+        &mut self,
+        index: &AuthLookupIndex,
+        kind: AuthFieldKind,
+        field: &Arc<str>,
+    ) -> usize {
+        let base = self.base_len(index, kind, field);
+        let key = (kind, field.clone());
+        let changes = self.field_delta.get(&key);
+        let added = changes.map(|c| c.added.len()).unwrap_or(0);
+        let removed = changes.map(|c| c.removed.len()).unwrap_or(0);
+        base.saturating_add(added).saturating_sub(removed)
+    }
+
+    fn current_contains(
+        &self,
+        storage_key: &Arc<str>,
+        kind: AuthFieldKind,
+        field: &Arc<str>,
+    ) -> bool {
+        let base = self.base_contains(storage_key, kind, field);
+        if let Some(changes) = self.field_delta.get(&(kind, field.clone())) {
+            if changes.added.contains(storage_key) {
+                return true;
+            }
+            if changes.removed.contains(storage_key) {
+                return false;
+            }
+        }
+        base
+    }
+
+    fn removal_field_delta(current_len: usize, field: &str) -> i64 {
+        if current_len == 0 {
+            0
+        } else if current_len == 1 {
+            -((AUTH_INDEX_MAP_ENTRY_BYTES + auth_string_charge(field)) as i64)
+        } else {
+            -(AUTH_INDEX_EXTRA_REF_BYTES as i64)
+        }
+    }
+
+    fn addition_field_delta(current_len: usize, field: &str) -> i64 {
+        if current_len == 0 {
+            (AUTH_INDEX_MAP_ENTRY_BYTES + auth_string_charge(field)) as i64
+        } else {
+            AUTH_INDEX_EXTRA_REF_BYTES as i64
+        }
+    }
+
+    fn compute_delta(
+        &mut self,
+        index: &AuthLookupIndex,
+        storage_key: &str,
+        new_fields: Option<(Option<Arc<str>>, Option<Arc<str>>)>,
+    ) -> i64 {
+        self.ensure_record(index, storage_key);
+        let sk: Arc<str> = Arc::from(storage_key);
+        let old_fields = self.records.get(&sk).cloned().unwrap_or(None);
+        let mut delta = 0i64;
+        let mut old_hash = None;
+        let mut old_key_id = None;
+        if let Some((old_hash_value, old_key_id_value)) = old_fields {
+            delta -= (AUTH_INDEX_RECORD_ENTRY_BYTES + auth_string_charge(storage_key)) as i64;
+            if let Some(hash) = old_hash_value {
+                let len = self.current_len(index, AuthFieldKind::Hash, &hash);
+                delta += Self::removal_field_delta(len, &hash);
+                old_hash = Some(hash);
+            }
+            if let Some(key_id) = old_key_id_value {
+                let len = self.current_len(index, AuthFieldKind::KeyId, &key_id);
+                delta += Self::removal_field_delta(len, &key_id);
+                old_key_id = Some(key_id);
+            }
+        }
+        if let Some((hash, key_id)) = new_fields {
+            delta += (AUTH_INDEX_RECORD_ENTRY_BYTES + auth_string_charge(storage_key)) as i64;
+            if let Some(hash) = hash {
+                let mut len = self.current_len(index, AuthFieldKind::Hash, &hash);
+                if old_hash
+                    .as_ref()
+                    .is_some_and(|old| old.as_ref() == hash.as_ref())
+                {
+                    len = len.saturating_sub(1);
+                }
+                delta += Self::addition_field_delta(len, &hash);
+            }
+            if let Some(key_id) = key_id {
+                let mut len = self.current_len(index, AuthFieldKind::KeyId, &key_id);
+                if old_key_id
+                    .as_ref()
+                    .is_some_and(|old| old.as_ref() == key_id.as_ref())
+                {
+                    len = len.saturating_sub(1);
+                }
+                delta += Self::addition_field_delta(len, &key_id);
+            }
+        }
+        delta
+    }
+
+    fn note_remove(&mut self, storage_key: &Arc<str>, kind: AuthFieldKind, field: &Arc<str>) {
+        let base_contains = self.base_contains(storage_key, kind, field);
+        let key = (kind, field.clone());
+        let empty = {
+            let entry = self.field_delta.entry(key.clone()).or_default();
+            if entry.added.remove(storage_key) {
+                // Pending insertion cancelled.
+            } else if base_contains {
+                entry.removed.insert(storage_key.clone());
+            }
+            entry.added.is_empty() && entry.removed.is_empty()
+        };
+        if empty {
+            self.field_delta.remove(&key);
+        }
+    }
+
+    fn note_add(&mut self, storage_key: &Arc<str>, kind: AuthFieldKind, field: &Arc<str>) {
+        if self.current_contains(storage_key, kind, field) {
+            return;
+        }
+        let base_contains = self.base_contains(storage_key, kind, field);
+        let key = (kind, field.clone());
+        let empty = {
+            let entry = self.field_delta.entry(key.clone()).or_default();
+            if base_contains && entry.removed.remove(storage_key) {
+                // Restored to the base membership.
+            } else {
+                entry.added.insert(storage_key.clone());
+            }
+            entry.added.is_empty() && entry.removed.is_empty()
+        };
+        if empty {
+            self.field_delta.remove(&key);
+        }
+    }
+
+    fn commit_apply(
+        &mut self,
+        storage_key: &str,
+        new_fields: Option<(Option<Arc<str>>, Option<Arc<str>>)>,
+        delta: i64,
+    ) {
+        let sk: Arc<str> = Arc::from(storage_key);
+        let old_fields = self.records.get(&sk).cloned().unwrap_or(None);
+        if let Some((old_hash, old_key_id)) = old_fields {
+            if let Some(hash) = old_hash {
+                self.note_remove(&sk, AuthFieldKind::Hash, &hash);
+            }
+            if let Some(key_id) = old_key_id {
+                self.note_remove(&sk, AuthFieldKind::KeyId, &key_id);
+            }
+        }
+        if let Some((hash, key_id)) = new_fields {
+            if let Some(ref hash) = hash {
+                self.note_add(&sk, AuthFieldKind::Hash, hash);
+            }
+            if let Some(ref key_id) = key_id {
+                self.note_add(&sk, AuthFieldKind::KeyId, key_id);
+            }
+            self.records.insert(sk, Some((hash, key_id)));
+        } else {
+            self.records.insert(sk, None);
+        }
+        self.cumulative_delta += delta;
+    }
+
+    fn clear_delta(&mut self) -> i64 {
+        let current = self.base_charged as i64 + self.cumulative_delta;
+        let delta = -current;
+        self.cleared = true;
+        self.base_records.clear();
+        self.records.clear();
+        self.base_lens.clear();
+        self.field_delta.clear();
+        self.cumulative_delta = -(self.base_charged as i64);
+        delta
+    }
+}
+
+fn adjust_signed_charge(counter: &AtomicU64, delta: i64) {
+    if delta >= 0 {
+        counter.fetch_add(delta as u64, Ordering::SeqCst);
+    } else {
+        counter.fetch_sub((-delta) as u64, Ordering::SeqCst);
+    }
+}
+
+fn is_auth_stream_key(key: &IndexKey) -> bool {
+    key.decode_stream().is_some_and(|(namespace, stream)| {
+        namespace.is_empty() && stream == crate::security::AUTH_SYSTEM_STREAM
+    })
+}
+
 pub struct StorageEngine {
     data_dir: PathBuf,
     /// Exclusive advisory lock on `<data_dir>/LOCK`, held for the engine's
@@ -481,6 +1021,10 @@ pub struct StorageEngine {
     ns_quota: Arc<AtomicU64>,
     max_fds: usize,
     max_index_ram_bytes: u64,
+    /// Estimated memory of the in-memory index structures: primary skipmap
+    /// entries, timestamp-index entries, the derived authentication lookup
+    /// index, and per-segment history summaries. Bounded globally by
+    /// `max_index_ram_bytes` and per namespace by `namespace_index_ram_bytes`.
     pub index_ram_bytes: Arc<AtomicU64>,
     /// Percentage of `max_index_ram_bytes` at which the high-water metric flips.
     pub index_high_water_percent: AtomicU8,
@@ -547,6 +1091,7 @@ pub struct StorageEngine {
     write_locks: WriteLockTable,
     pub(crate) timestamp_indexes:
         Arc<Mutex<HashMap<IndexKey, Arc<timestamp_index::TimestampIndex>>>>,
+    auth_lookup_index: Arc<Mutex<AuthLookupIndex>>,
     /// Per-segment history metadata (all frames, including superseded versions and
     /// tombstones), keyed by segment id. Rebuilt on startup/lazily when a segment
     /// file is new, changed or missing from the cache.
@@ -1709,6 +2254,7 @@ impl StorageEngine {
             segment_id_counter: segment_id_counter.clone(),
             write_locks: WriteLockTable::new(),
             timestamp_indexes: timestamp_indexes.clone(),
+            auth_lookup_index: Arc::new(Mutex::new(AuthLookupIndex::default())),
             history_segments: history_segments.clone(),
             derived_watermark: derived_watermark.clone(),
             namespace_ram: namespace_ram.clone(),
@@ -1776,6 +2322,9 @@ impl StorageEngine {
         // Complete any shred whose key was destroyed but whose frames were not
         // yet purged. Runs before the flusher starts, so purges are serialized.
         engine.resume_pending_purges()?;
+        // Build the derived authentication lookup index from the recovered live
+        // state (including snapshot-installed entries).
+        engine.rebuild_auth_lookup_index()?;
         // History summaries are loaded from snapshot v3 when present and built
         // lazily on the first history query; never at open.
 
@@ -1805,6 +2354,7 @@ impl StorageEngine {
         let flusher_pending_entries = engine.pending_flush_entries.clone();
         let flusher_last_progress = engine.last_flush_progress_ms.clone();
         let flusher_timestamp_indexes = engine.timestamp_indexes.clone();
+        let flusher_auth_lookup_index = engine.auth_lookup_index.clone();
         let flusher_history_segments = engine.history_segments.clone();
         let flusher_derived_watermark = engine.derived_watermark.clone();
         let flusher_drain_window_us = engine.commit_drain_window_us;
@@ -1846,6 +2396,7 @@ impl StorageEngine {
                 flusher_pending_entries,
                 flusher_last_progress,
                 flusher_timestamp_indexes,
+                flusher_auth_lookup_index,
                 flusher_history_segments,
                 flusher_derived_watermark,
                 flusher_drain_window_us,
@@ -2156,6 +2707,7 @@ impl StorageEngine {
             segment_id_counter: Arc::new(AtomicU64::new(1)),
             write_locks: WriteLockTable::new(),
             timestamp_indexes,
+            auth_lookup_index: Arc::new(Mutex::new(AuthLookupIndex::default())),
             history_segments,
             derived_watermark,
             namespace_ram,
@@ -5468,6 +6020,9 @@ impl StorageEngine {
         stream_name: &str,
         key: &str,
     ) -> crate::error::Result<Option<Record>> {
+        if namespace.is_empty() && stream_name == crate::security::AUTH_SYSTEM_STREAM {
+            note_auth_lookup_probe(0, 1);
+        }
         let index_key = self.index_key_ns(namespace, stream_name, key)?;
         let Some(pointer) = self.stable_live_pointer(&index_key) else {
             return Ok(None);
@@ -5536,6 +6091,9 @@ impl StorageEngine {
 
     /// Namespace-aware [`list_keys`](Self::list_keys).
     pub(crate) fn list_keys_ns(&self, namespace: &[String], stream_name: &str) -> Vec<String> {
+        if namespace.is_empty() && stream_name == crate::security::AUTH_SYSTEM_STREAM {
+            note_auth_lookup_probe(1, 0);
+        }
         let Ok(prefix) = IndexKey::stream_prefix(namespace, stream_name) else {
             return Vec::new();
         };
@@ -5558,6 +6116,80 @@ impl StorageEngine {
             }
         }
         keys
+    }
+
+    /// Estimated bytes currently charged to the derived authentication index
+    /// (test-hooks).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn auth_index_charged_bytes(&self) -> u64 {
+        self.auth_lookup_index.lock().unwrap().charged_bytes()
+    }
+
+    /// Candidate storage key for an authentication credential hash.
+    pub(crate) fn auth_storage_key_for_hash(&self, hash: &str) -> Option<String> {
+        let index = self.auth_lookup_index.lock().unwrap();
+        index
+            .by_hash
+            .get(hash)
+            .and_then(|set| set.first())
+            .map(str::to_string)
+    }
+
+    /// Candidate storage key for an authentication record's `key_id` field.
+    pub(crate) fn auth_storage_key_for_key_id(&self, key_id: &str) -> Option<String> {
+        let index = self.auth_lookup_index.lock().unwrap();
+        index
+            .by_key_id
+            .get(key_id)
+            .and_then(|set| set.first())
+            .map(str::to_string)
+    }
+
+    /// Rebuild the derived authentication lookup index from the recovered
+    /// primary index and stored record values.
+    fn rebuild_auth_lookup_index(&self) -> crate::error::Result<()> {
+        let prefix = IndexKey::stream_prefix(&[], crate::security::AUTH_SYSTEM_STREAM)?;
+        let mut entries = Vec::new();
+        for entry in self.skipmap.iter() {
+            if prefix.is_prefix_of(entry.key())
+                && let Some(bytes) = entry.key().key_bytes()
+                && let Ok(storage_key) = std::str::from_utf8(bytes)
+            {
+                entries.push((storage_key.to_string(), *entry.value()));
+            }
+        }
+        let mut rebuilt = AuthLookupIndex::default();
+        for (storage_key, pointer) in entries {
+            if let Ok(record) = self.read_record(pointer)
+                && record.namespace.is_empty()
+                && record.stream_name == crate::security::AUTH_SYSTEM_STREAM
+            {
+                rebuilt.apply_record(&storage_key, &record.value, false);
+            }
+        }
+        let charge = rebuilt.charged_bytes();
+        *self.auth_lookup_index.lock().unwrap() = rebuilt;
+        if charge > 0 {
+            adjust_history_charge(&self.index_ram_bytes, charge as i64);
+            adjust_signed_charge(&self.namespace_counter(&[]), charge as i64);
+            let current = self.index_ram_bytes.load(Ordering::SeqCst);
+            if current > self.max_index_ram_bytes {
+                if self.recovery_mode == RecoveryMode::Strict {
+                    return Err(create_index_ram_limit_error(
+                        self.max_index_ram_bytes,
+                        current,
+                    ));
+                }
+                let needed_mb = current.div_ceil(1024 * 1024).max(1);
+                warn!(
+                    "RECOVERY: index RAM limit exceeded: {} bytes used of {} allowed. Loaded anyway; new keys will be rejected until usage drops or the limit is raised. Set limits.max_index_ram_mb to at least {} to clear this.",
+                    current, self.max_index_ram_bytes, needed_mb
+                );
+                self.index_high_water_reached.store(true, Ordering::SeqCst);
+            }
+        }
+        Ok(())
     }
 
     /// Scans all historical records from all segments sequentially using safe
@@ -7128,6 +7760,42 @@ thread_local! {
         std::cell::RefCell::new(None);
 }
 
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    /// `(auth_keys list_keys calls, auth_keys record get calls)` on this thread.
+    static AUTH_LOOKUP_PROBE: std::cell::Cell<(u64, u64)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Reset the thread-local authentication lookup work counters (test-hooks).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn reset_auth_lookup_probe() {
+    AUTH_LOOKUP_PROBE.with(|probe| probe.set((0, 0)));
+}
+
+/// Read the thread-local authentication lookup work counters (test-hooks).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn auth_lookup_probe() -> (u64, u64) {
+    AUTH_LOOKUP_PROBE.with(|probe| probe.get())
+}
+
+#[inline]
+fn note_auth_lookup_probe(list_keys: u64, record_gets: u64) {
+    #[cfg(feature = "test-hooks")]
+    {
+        AUTH_LOOKUP_PROBE.with(|probe| {
+            let (list_keys_total, gets_total) = probe.get();
+            probe.set((list_keys_total + list_keys, gets_total + record_gets));
+        });
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        let _ = (list_keys, record_gets);
+    }
+}
+
 /// Test-only hook invoked before retention validates/removes an expired key.
 /// Runs on the calling thread, so setting it inside the retention thread keeps
 /// concurrent tests isolated.
@@ -7837,31 +8505,6 @@ fn namespace_label(namespace: &[String]) -> String {
     namespace.join("/")
 }
 
-/// Check the optional per-namespace quota against a prospective charge within a
-/// batch. Records the projected bytes per counter so several keys in the same
-/// group commit are accounted together. Returns `(max, projected, label)` on
-/// rejection.
-fn check_ns_quota(
-    ns_quota: &Arc<AtomicU64>,
-    ns_ram: &Arc<AtomicU64>,
-    namespace: &[String],
-    projected_ns_bytes: &mut HashMap<usize, u64>,
-    size: u64,
-) -> Result<(), (u64, u64, String)> {
-    let quota = ns_quota.load(Ordering::SeqCst);
-    if quota == 0 {
-        return Ok(());
-    }
-    let key = Arc::as_ptr(ns_ram) as usize;
-    let existing = projected_ns_bytes.get(&key).copied().unwrap_or(0);
-    let projected = ns_ram.load(Ordering::SeqCst) + existing + size;
-    if projected > quota {
-        return Err((quota, projected, namespace_label(namespace)));
-    }
-    projected_ns_bytes.insert(key, existing + size);
-    Ok(())
-}
-
 fn create_index_ram_limit_error(max_bytes: u64, current_bytes: u64) -> LivenError {
     LivenError::IndexRamLimitExceeded {
         max_bytes,
@@ -8104,6 +8747,7 @@ fn run_flusher_loop(
     pending_flush_entries: Arc<AtomicU64>,
     last_flush_progress_ms: Arc<AtomicU64>,
     timestamp_indexes: Arc<Mutex<HashMap<IndexKey, Arc<timestamp_index::TimestampIndex>>>>,
+    auth_lookup_index: Arc<Mutex<AuthLookupIndex>>,
     history_segments: Arc<RwLock<HashMap<u64, SegmentHistoryMeta>>>,
     derived_watermark: Arc<AtomicU64>,
     drain_window_us: u64,
@@ -8184,6 +8828,7 @@ fn run_flusher_loop(
             &high_water_reached,
             &flush_fsyncs,
             &timestamp_indexes,
+            &auth_lookup_index,
             &history_segments,
             &derived_watermark,
             format_version,
@@ -8260,6 +8905,7 @@ fn execute_batch_append(
     high_water_reached: &Arc<AtomicBool>,
     flush_fsyncs: &Arc<AtomicU64>,
     timestamp_indexes: &Arc<Mutex<HashMap<IndexKey, Arc<timestamp_index::TimestampIndex>>>>,
+    auth_lookup_index: &Arc<Mutex<AuthLookupIndex>>,
     history_segments: &Arc<RwLock<HashMap<u64, SegmentHistoryMeta>>>,
     derived_watermark: &Arc<AtomicU64>,
     format_version: u8,
@@ -8396,6 +9042,13 @@ fn execute_batch_append(
     let mut high_water_logged = false;
     // Per-namespace projected new bytes within this batch, keyed by counter ptr.
     let mut projected_ns_bytes: HashMap<usize, u64> = HashMap::new();
+    // Projected auth-index charge deltas within this batch (signed).
+    let mut projected_auth_bytes: i64 = 0;
+    let mut projected_auth_ns_bytes: HashMap<usize, i64> = HashMap::new();
+    let mut auth_overlay = {
+        let guard = auth_lookup_index.lock().unwrap();
+        AuthChargeOverlay::new(guard.charged_bytes())
+    };
 
     SERIALIZATION_BUFFER.with(|buf_cell| {
         let mut local_buf = buf_cell.borrow_mut();
@@ -8410,45 +9063,81 @@ fn execute_batch_append(
                     is_tombstone,
                     response_tx,
                 } => {
-                    if !*is_tombstone {
+                    let is_auth =
+                        namespace.is_empty() && stream_name == crate::security::AUTH_SYSTEM_STREAM;
+                    let auth_new_fields = if is_auth && !*is_tombstone {
+                        AuthLookupIndex::extract_fields(value)
+                    } else {
+                        None
+                    };
+                    let auth_delta = if is_auth {
+                        let guard = auth_lookup_index.lock().unwrap();
+                        auth_overlay.compute_delta(&guard, key.as_str(), auth_new_fields.clone())
+                    } else {
+                        0
+                    };
+                    let new_key_index = if !*is_tombstone {
                         let index_key = IndexKey::new(namespace, stream_name, key.as_bytes())?;
-                        let is_new = !skipmap.contains_key(&index_key)
-                            && !batch_new_keys.contains(&index_key);
-                        if is_new {
-                            let size = primary_charge(&index_key) + TIMESTAMP_INDEX_NODE_BYTES;
-                            let projected =
-                                index_ram_bytes.load(Ordering::SeqCst) + projected_new_bytes + size;
-                            if projected > max_index_ram_bytes {
-                                let _ = response_tx.send(Err(ring_buffer::AckError::IndexRam {
-                                    max_bytes: max_index_ram_bytes,
-                                    current_bytes: projected,
-                                    key: None,
-                                    namespace: None,
-                                }));
-                                continue;
-                            }
-                            if let Err((max_bytes, current_bytes, ns_label)) = check_ns_quota(
-                                ns_quota,
-                                ns_ram,
-                                namespace,
-                                &mut projected_ns_bytes,
-                                size,
-                            ) {
-                                let _ = response_tx.send(Err(ring_buffer::AckError::IndexRam {
-                                    max_bytes,
-                                    current_bytes,
-                                    key: None,
-                                    namespace: Some(ns_label),
-                                }));
-                                continue;
-                            }
-                            projected_new_bytes += size;
-                            batch_new_keys.insert(index_key);
+                        if !skipmap.contains_key(&index_key) && !batch_new_keys.contains(&index_key)
+                        {
+                            Some(index_key)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let primary_new_bytes = new_key_index
+                        .as_ref()
+                        .map(|k| primary_charge(k) + TIMESTAMP_INDEX_NODE_BYTES)
+                        .unwrap_or(0);
+                    let ns_key = Arc::as_ptr(ns_ram) as usize;
+                    let projected = index_ram_bytes.load(Ordering::SeqCst) as i64
+                        + projected_new_bytes as i64
+                        + projected_auth_bytes
+                        + primary_new_bytes as i64
+                        + auth_delta;
+                    let ns_projected = ns_ram.load(Ordering::SeqCst) as i64
+                        + projected_ns_bytes.get(&ns_key).copied().unwrap_or(0) as i64
+                        + projected_auth_ns_bytes.get(&ns_key).copied().unwrap_or(0)
+                        + primary_new_bytes as i64
+                        + auth_delta;
+                    if new_key_index.is_some() || auth_delta > 0 {
+                        if projected > max_index_ram_bytes as i64 {
+                            let _ = response_tx.send(Err(ring_buffer::AckError::IndexRam {
+                                max_bytes: max_index_ram_bytes,
+                                current_bytes: projected.max(0) as u64,
+                                key: None,
+                                namespace: None,
+                            }));
+                            continue;
+                        }
+                        let ns_quota_val = ns_quota.load(Ordering::SeqCst);
+                        if ns_quota_val != 0 && ns_projected > ns_quota_val as i64 {
+                            let _ = response_tx.send(Err(ring_buffer::AckError::IndexRam {
+                                max_bytes: ns_quota_val,
+                                current_bytes: ns_projected.max(0) as u64,
+                                key: None,
+                                namespace: Some(namespace_label(namespace)),
+                            }));
+                            continue;
                         }
                     }
-                    let projected_total =
-                        index_ram_bytes.load(Ordering::SeqCst) + projected_new_bytes;
-                    if projected_total >= high_water_bytes
+                    if let Some(index_key) = new_key_index {
+                        projected_new_bytes += primary_new_bytes;
+                        *projected_ns_bytes.entry(ns_key).or_insert(0) += primary_new_bytes;
+                        batch_new_keys.insert(index_key);
+                    }
+                    if is_auth {
+                        projected_auth_bytes += auth_delta;
+                        *projected_auth_ns_bytes.entry(ns_key).or_insert(0) += auth_delta;
+                        auth_overlay.commit_apply(key.as_str(), auth_new_fields, auth_delta);
+                    }
+                    let projected_total_i64 = index_ram_bytes.load(Ordering::SeqCst) as i64
+                        + projected_new_bytes as i64
+                        + projected_auth_bytes;
+                    let projected_total = projected_total_i64.max(0) as u64;
+                    if projected_total_i64 >= high_water_bytes as i64
                         && !high_water_reached.swap(true, Ordering::SeqCst)
                         && !high_water_logged
                     {
@@ -8534,43 +9223,78 @@ fn execute_batch_append(
                     value,
                     response_tx,
                 } => {
+                    let is_auth =
+                        namespace.is_empty() && stream_name == crate::security::AUTH_SYSTEM_STREAM;
+                    let auth_new_fields = if is_auth {
+                        AuthLookupIndex::extract_fields(value)
+                    } else {
+                        None
+                    };
+                    let auth_delta = if is_auth {
+                        let guard = auth_lookup_index.lock().unwrap();
+                        auth_overlay.compute_delta(&guard, key.as_str(), auth_new_fields.clone())
+                    } else {
+                        0
+                    };
                     let index_key = IndexKey::new(namespace, stream_name, key.as_bytes())?;
-                    let is_new =
-                        !skipmap.contains_key(&index_key) && !batch_new_keys.contains(&index_key);
-                    if is_new {
-                        let size = primary_charge(&index_key) + TIMESTAMP_INDEX_NODE_BYTES;
-                        let projected =
-                            index_ram_bytes.load(Ordering::SeqCst) + projected_new_bytes + size;
-                        if projected > max_index_ram_bytes {
+                    let new_key_index = if !skipmap.contains_key(&index_key)
+                        && !batch_new_keys.contains(&index_key)
+                    {
+                        Some(index_key)
+                    } else {
+                        None
+                    };
+                    let primary_new_bytes = new_key_index
+                        .as_ref()
+                        .map(|k| primary_charge(k) + TIMESTAMP_INDEX_NODE_BYTES)
+                        .unwrap_or(0);
+                    let ns_key = Arc::as_ptr(ns_ram) as usize;
+                    let projected = index_ram_bytes.load(Ordering::SeqCst) as i64
+                        + projected_new_bytes as i64
+                        + projected_auth_bytes
+                        + primary_new_bytes as i64
+                        + auth_delta;
+                    let ns_projected = ns_ram.load(Ordering::SeqCst) as i64
+                        + projected_ns_bytes.get(&ns_key).copied().unwrap_or(0) as i64
+                        + projected_auth_ns_bytes.get(&ns_key).copied().unwrap_or(0)
+                        + primary_new_bytes as i64
+                        + auth_delta;
+                    if new_key_index.is_some() || auth_delta > 0 {
+                        if projected > max_index_ram_bytes as i64 {
                             let _ = response_tx.send(Err(ring_buffer::AckError::IndexRam {
                                 max_bytes: max_index_ram_bytes,
-                                current_bytes: projected,
+                                current_bytes: projected.max(0) as u64,
                                 key: None,
                                 namespace: None,
                             }));
                             continue;
                         }
-                        if let Err((max_bytes, current_bytes, ns_label)) = check_ns_quota(
-                            ns_quota,
-                            ns_ram,
-                            namespace,
-                            &mut projected_ns_bytes,
-                            size,
-                        ) {
+                        let ns_quota_val = ns_quota.load(Ordering::SeqCst);
+                        if ns_quota_val != 0 && ns_projected > ns_quota_val as i64 {
                             let _ = response_tx.send(Err(ring_buffer::AckError::IndexRam {
-                                max_bytes,
-                                current_bytes,
+                                max_bytes: ns_quota_val,
+                                current_bytes: ns_projected.max(0) as u64,
                                 key: None,
-                                namespace: Some(ns_label),
+                                namespace: Some(namespace_label(namespace)),
                             }));
                             continue;
                         }
-                        projected_new_bytes += size;
+                    }
+                    if let Some(index_key) = new_key_index {
+                        projected_new_bytes += primary_new_bytes;
+                        *projected_ns_bytes.entry(ns_key).or_insert(0) += primary_new_bytes;
                         batch_new_keys.insert(index_key);
                     }
-                    let projected_total =
-                        index_ram_bytes.load(Ordering::SeqCst) + projected_new_bytes;
-                    if projected_total >= high_water_bytes
+                    if is_auth {
+                        projected_auth_bytes += auth_delta;
+                        *projected_auth_ns_bytes.entry(ns_key).or_insert(0) += auth_delta;
+                        auth_overlay.commit_apply(key.as_str(), auth_new_fields, auth_delta);
+                    }
+                    let projected_total_i64 = index_ram_bytes.load(Ordering::SeqCst) as i64
+                        + projected_new_bytes as i64
+                        + projected_auth_bytes;
+                    let projected_total = projected_total_i64.max(0) as u64;
+                    if projected_total_i64 >= high_water_bytes as i64
                         && !high_water_reached.swap(true, Ordering::SeqCst)
                         && !high_water_logged
                     {
@@ -8641,9 +9365,11 @@ fn execute_batch_append(
                     keys,
                     response_tx,
                 } => {
-                    let projected_total =
-                        index_ram_bytes.load(Ordering::SeqCst) + projected_new_bytes;
-                    if projected_total >= high_water_bytes
+                    let projected_total_i64 = index_ram_bytes.load(Ordering::SeqCst) as i64
+                        + projected_new_bytes as i64
+                        + projected_auth_bytes;
+                    let projected_total = projected_total_i64.max(0) as u64;
+                    if projected_total_i64 >= high_water_bytes as i64
                         && !high_water_reached.swap(true, Ordering::SeqCst)
                         && !high_water_logged
                     {
@@ -8653,8 +9379,20 @@ fn execute_batch_append(
                         );
                         high_water_logged = true;
                     }
+                    let is_auth =
+                        namespace.is_empty() && stream_name == crate::security::AUTH_SYSTEM_STREAM;
+                    let ns_key = Arc::as_ptr(ns_ram) as usize;
                     let mut count = 0;
                     for key in keys {
+                        if is_auth {
+                            let auth_delta = {
+                                let guard = auth_lookup_index.lock().unwrap();
+                                auth_overlay.compute_delta(&guard, key.as_str(), None)
+                            };
+                            projected_auth_bytes += auth_delta;
+                            *projected_auth_ns_bytes.entry(ns_key).or_insert(0) += auth_delta;
+                            auth_overlay.commit_apply(key.as_str(), None, auth_delta);
+                        }
                         let seq_id = current_seq;
                         current_seq += 1;
 
@@ -8720,6 +9458,12 @@ fn execute_batch_append(
                     stream_name,
                     response_tx,
                 } => {
+                    if namespace.is_empty() && stream_name == crate::security::AUTH_SYSTEM_STREAM {
+                        let auth_delta = auth_overlay.clear_delta();
+                        projected_auth_bytes += auth_delta;
+                        let ns_key = Arc::as_ptr(ns_ram) as usize;
+                        *projected_auth_ns_bytes.entry(ns_key).or_insert(0) += auth_delta;
+                    }
                     let seq_id = current_seq;
                     current_seq += 1;
                     let timestamp = SystemTime::now()
@@ -8777,11 +9521,39 @@ fn execute_batch_append(
                 } => {
                     // Validate the whole batch before writing any frame. If one
                     // new key does not fit, reject all of it atomically.
-                    let mut projected =
-                        index_ram_bytes.load(Ordering::SeqCst) + projected_new_bytes;
                     let ns_key = Arc::as_ptr(ns_ram) as usize;
-                    let mut ns_projected = ns_ram.load(Ordering::SeqCst)
-                        + projected_ns_bytes.get(&ns_key).copied().unwrap_or(0);
+                    let mut trial_overlay = auth_overlay.clone();
+                    let mut batch_auth_delta = 0i64;
+                    let mut first_auth_key: Option<String> = None;
+                    if namespace.is_empty() {
+                        let guard = auth_lookup_index.lock().unwrap();
+                        for (stream_name, key, value) in records.iter() {
+                            if stream_name == crate::security::AUTH_SYSTEM_STREAM {
+                                let fields = AuthLookupIndex::extract_fields(value);
+                                let delta = trial_overlay.compute_delta(
+                                    &guard,
+                                    key.as_str(),
+                                    fields.clone(),
+                                );
+                                trial_overlay.commit_apply(key.as_str(), fields, delta);
+                                batch_auth_delta += delta;
+                                if first_auth_key.is_none() {
+                                    let index_key =
+                                        IndexKey::new(namespace, stream_name, key.as_bytes())?;
+                                    first_auth_key = Some(index_key.label());
+                                }
+                            }
+                        }
+                    }
+                    let projected_after_auth = projected_auth_bytes + batch_auth_delta;
+                    let mut projected = index_ram_bytes.load(Ordering::SeqCst) as i64
+                        + projected_new_bytes as i64
+                        + projected_after_auth;
+                    let ns_auth_after = projected_auth_ns_bytes.get(&ns_key).copied().unwrap_or(0)
+                        + batch_auth_delta;
+                    let mut ns_projected = ns_ram.load(Ordering::SeqCst) as i64
+                        + projected_ns_bytes.get(&ns_key).copied().unwrap_or(0) as i64
+                        + ns_auth_after;
                     let ns_quota_val = ns_quota.load(Ordering::SeqCst);
                     let mut local_new: HashSet<IndexKey> = HashSet::new();
                     let mut added_live_bytes = 0u64;
@@ -8794,19 +9566,37 @@ fn execute_batch_append(
                         {
                             continue;
                         }
-                        let size = primary_charge(&index_key) + TIMESTAMP_INDEX_NODE_BYTES;
-                        if ns_quota_val != 0 && ns_projected + size > ns_quota_val {
-                            offending = Some((index_key.label(), ns_projected + size, true));
+                        let size = (primary_charge(&index_key) + TIMESTAMP_INDEX_NODE_BYTES) as i64;
+                        if ns_quota_val != 0 && ns_projected + size > ns_quota_val as i64 {
+                            offending = Some((
+                                index_key.label(),
+                                (ns_projected + size).max(0) as u64,
+                                true,
+                            ));
                             break;
                         }
-                        if projected + size > max_index_ram_bytes {
-                            offending = Some((index_key.label(), projected + size, false));
+                        if projected + size > max_index_ram_bytes as i64 {
+                            offending =
+                                Some((index_key.label(), (projected + size).max(0) as u64, false));
                             break;
                         }
                         projected += size;
                         ns_projected += size;
-                        added_live_bytes += size;
+                        added_live_bytes += size as u64;
                         local_new.insert(index_key);
+                    }
+                    if offending.is_none() && batch_auth_delta > 0 {
+                        if ns_quota_val != 0 && ns_projected > ns_quota_val as i64 {
+                            let key = first_auth_key
+                                .clone()
+                                .unwrap_or_else(|| namespace_label(namespace));
+                            offending = Some((key, ns_projected.max(0) as u64, true));
+                        } else if projected > max_index_ram_bytes as i64 {
+                            let key = first_auth_key
+                                .clone()
+                                .unwrap_or_else(|| namespace_label(namespace));
+                            offending = Some((key, projected.max(0) as u64, false));
+                        }
                     }
                     if let Some((key, current_bytes, ns_over)) = offending {
                         let _ = response_tx.send(Err(ring_buffer::AckError::IndexRam {
@@ -8822,11 +9612,17 @@ fn execute_batch_append(
                         continue 'entries;
                     }
                     projected_new_bytes += added_live_bytes;
-                    projected_ns_bytes.insert(ns_key, ns_projected);
+                    let prior_ns = projected_ns_bytes.get(&ns_key).copied().unwrap_or(0);
+                    projected_ns_bytes.insert(ns_key, prior_ns.saturating_add(added_live_bytes));
+                    projected_auth_bytes += batch_auth_delta;
+                    *projected_auth_ns_bytes.entry(ns_key).or_insert(0) += batch_auth_delta;
+                    auth_overlay = trial_overlay;
                     batch_new_keys.extend(local_new);
-                    let projected_total =
-                        index_ram_bytes.load(Ordering::SeqCst) + projected_new_bytes;
-                    if projected_total >= high_water_bytes
+                    let projected_total_i64 = index_ram_bytes.load(Ordering::SeqCst) as i64
+                        + projected_new_bytes as i64
+                        + projected_auth_bytes;
+                    let projected_total = projected_total_i64.max(0) as u64;
+                    if projected_total_i64 >= high_water_bytes as i64
                         && !high_water_reached.swap(true, Ordering::SeqCst)
                         && !high_water_logged
                     {
@@ -9169,6 +9965,19 @@ fn execute_batch_append(
                             pointer.seq_id,
                         );
                     }
+                    if record.namespace.is_empty()
+                        && record.stream_name == crate::security::AUTH_SYSTEM_STREAM
+                    {
+                        let delta = auth_lookup_index.lock().unwrap().apply_record(
+                            record.key.as_str(),
+                            &record.value,
+                            is_tombstone,
+                        );
+                        if delta != 0 {
+                            adjust_history_charge(index_ram_bytes, delta);
+                            adjust_signed_charge(&ns_ram, delta);
+                        }
+                    }
 
                     let _ = broadcast_tx.send(record.clone());
                     let _ = response_tx.send(Ok(record));
@@ -9213,6 +10022,19 @@ fn execute_batch_append(
                         pointer.timestamp,
                         pointer.seq_id,
                     );
+                    if record.namespace.is_empty()
+                        && record.stream_name == crate::security::AUTH_SYSTEM_STREAM
+                    {
+                        let delta = auth_lookup_index.lock().unwrap().apply_record(
+                            record.key.as_str(),
+                            &record.value,
+                            false,
+                        );
+                        if delta != 0 {
+                            adjust_history_charge(index_ram_bytes, delta);
+                            adjust_signed_charge(&ns_ram, delta);
+                        }
+                    }
 
                     let _ = broadcast_tx.send(record.clone());
                     let _ = response_tx.send(Ok(record));
@@ -9278,6 +10100,19 @@ fn execute_batch_append(
                                 pointer.seq_id,
                             );
                         }
+                        if record.namespace.is_empty()
+                            && record.stream_name == crate::security::AUTH_SYSTEM_STREAM
+                        {
+                            let delta = auth_lookup_index.lock().unwrap().apply_record(
+                                record.key.as_str(),
+                                &record.value,
+                                is_tombstone,
+                            );
+                            if delta != 0 {
+                                adjust_history_charge(index_ram_bytes, delta);
+                                adjust_signed_charge(&ns_ram, delta);
+                            }
+                        }
 
                         let _ = broadcast_tx.send(record.clone());
                         added_records.push(record);
@@ -9287,7 +10122,16 @@ fn execute_batch_append(
                 let _ = response_tx.send(Ok(added_records));
             }
             PendingComplete::DropStream { response_tx } => {
-                if let Some((_record, frame_len, ..)) = records_iter.next() {
+                if let Some((record, frame_len, _, _, ns_ram)) = records_iter.next() {
+                    if record.namespace.is_empty()
+                        && record.stream_name == crate::security::AUTH_SYSTEM_STREAM
+                    {
+                        let delta = auth_lookup_index.lock().unwrap().clear();
+                        if delta != 0 {
+                            adjust_history_charge(index_ram_bytes, delta);
+                            adjust_signed_charge(&ns_ram, delta);
+                        }
+                    }
                     offset_acc += frame_len;
                 }
                 let _ = response_tx.send(Ok(()));
@@ -9869,9 +10713,28 @@ impl StorageEngine {
                 // updating the derived timestamp index/charges. Serialize the
                 // exact-entry removal with it so the primary index, timestamp
                 // index, and memory accounting stay consistent.
+                let ns = key.decode_stream().map(|(ns, _)| ns).unwrap_or_default();
+                let ns_ram = self.namespace_counter(&ns);
                 let removed = {
                     let _active = self.active_file.lock().unwrap();
-                    entry.remove()
+                    let removed = entry.remove();
+                    let mut auth_delta = 0i64;
+                    if removed
+                        && is_auth_stream_key(&key)
+                        && let Some(bytes) = key.key_bytes()
+                        && let Ok(storage_key) = std::str::from_utf8(bytes)
+                    {
+                        auth_delta = self
+                            .auth_lookup_index
+                            .lock()
+                            .unwrap()
+                            .remove_storage_key(storage_key);
+                    }
+                    if auth_delta != 0 {
+                        adjust_history_charge(&self.index_ram_bytes, auth_delta);
+                        adjust_signed_charge(&ns_ram, auth_delta);
+                    }
+                    removed
                 };
                 if !removed {
                     continue;
@@ -10385,6 +11248,7 @@ mod ack_tests {
             &high_water,
             &fsyncs,
             &timestamp_indexes,
+            &Arc::new(Mutex::new(AuthLookupIndex::default())),
             &Arc::new(RwLock::new(HashMap::new())),
             &Arc::new(AtomicU64::new(0)),
             2,
