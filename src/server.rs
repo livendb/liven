@@ -1759,20 +1759,115 @@ fn wire_error_response(
     (status, headers, err.message).into_response()
 }
 
-/// `host[:port]` of an `Origin` value (`scheme://host[:port]`), lowercased.
-fn origin_authority(origin: &str) -> Option<String> {
-    let (_, rest) = origin.split_once("://")?;
-    let authority = rest.split('/').next()?;
-    (!authority.is_empty()).then(|| authority.to_ascii_lowercase())
+/// A strict `host[:port]` authority from a `Host` header or an `Origin` URL.
+///
+/// The host keeps its original spelling (including IPv6 brackets) so
+/// comparisons stay exact apart from ASCII case; IP parsing is only used to
+/// validate IP literals and decide whether one is loopback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HttpAuthority<'a> {
+    host: &'a str,
+    port: Option<&'a str>,
 }
 
-fn is_loopback_authority(authority: &str) -> bool {
-    let host = if let Some(rest) = authority.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
+impl<'a> HttpAuthority<'a> {
+    fn parse(authority: &'a str) -> Option<Self> {
+        if authority.is_empty() || authority.contains('@') {
+            return None;
+        }
+        // Reject anything that is not a valid HTTP authority: paths, queries,
+        // fragments, whitespace/control bytes, malformed brackets or an
+        // unbracketed IPv6 literal.
+        authority.parse::<axum::http::uri::Authority>().ok()?;
+
+        let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+            let end = rest.find(']')?;
+            let inner = &rest[..end];
+            let suffix = &rest[end + 1..];
+            if inner.parse::<std::net::Ipv6Addr>().is_err() {
+                return None;
+            }
+            let port = if suffix.is_empty() {
+                None
+            } else {
+                Some(parse_port(suffix.strip_prefix(':')?)?)
+            };
+            (&authority[..end + 2], port)
+        } else {
+            let (host, port) = match authority.split_once(':') {
+                Some((host, port)) => (host, Some(parse_port(port)?)),
+                None => (authority, None),
+            };
+            if !valid_hostname_or_ipv4(host) {
+                return None;
+            }
+            (host, port)
+        };
+        Some(HttpAuthority { host, port })
+    }
+
+    fn is_loopback(&self) -> bool {
+        if let Some(inner) = self
+            .host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+        {
+            inner
+                .parse::<std::net::Ipv6Addr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        } else if self.host.eq_ignore_ascii_case("localhost") {
+            true
+        } else {
+            self.host
+                .parse::<std::net::Ipv4Addr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        }
+    }
+
+    fn same_origin(&self, other: &HttpAuthority<'_>) -> bool {
+        self.host.eq_ignore_ascii_case(other.host) && self.port == other.port
+    }
+}
+
+fn parse_port(port: &str) -> Option<&str> {
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    port.parse::<u16>().ok()?;
+    Some(port)
+}
+
+fn valid_hostname_or_ipv4(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return host.parse::<std::net::Ipv4Addr>().is_ok();
+    }
+    true
+}
+
+fn valid_origin_scheme(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+}
+
+/// `host[:port]` of an `Origin` value (`scheme://host[:port]`), validated with
+/// the same strict authority rules as the `Host` header.
+fn origin_authority(origin: &str) -> Option<HttpAuthority<'_>> {
+    let (scheme, rest) = origin.split_once("://")?;
+    if !valid_origin_scheme(scheme) {
+        return None;
+    }
+    HttpAuthority::parse(rest)
+}
+
+fn configured_authority(host: &str, port: u16) -> String {
+    let host = host.trim();
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
     } else {
-        authority.rsplit_once(':').map_or(authority, |(h, _)| h)
-    };
-    host == "localhost" || host == "::1" || host.starts_with("127.")
+        format!("{host}:{port}")
+    }
 }
 
 /// Browser-facing request checks for the HTTP API and dashboard, then
@@ -1792,24 +1887,47 @@ async fn http_guard(
     next: axum::middleware::Next,
 ) -> Response {
     let headers = request.headers();
-    let host = headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .map(|h| h.to_ascii_lowercase());
+    let mut host_values = headers.get_all(header::HOST).iter();
+    let first_host = host_values.next();
+    if host_values.next().is_some() {
+        return (StatusCode::FORBIDDEN, "Host not allowed").into_response();
+    }
+    let host = match first_host {
+        None => None,
+        Some(value) => {
+            let Ok(raw) = value.to_str() else {
+                return (StatusCode::FORBIDDEN, "Host not allowed").into_response();
+            };
+            let Some(authority) = HttpAuthority::parse(raw) else {
+                return (StatusCode::FORBIDDEN, "Host not allowed").into_response();
+            };
+            Some(authority)
+        }
+    };
     let server = &state.config.server;
 
     if state.config.security.mode == "none" {
-        let configured = format!("{}:{}", server.host, server.webui_port).to_ascii_lowercase();
-        let ok = host
-            .as_deref()
-            .is_some_and(|h| is_loopback_authority(h) || h == configured);
+        let configured_raw = configured_authority(&server.host, server.webui_port);
+        let configured = HttpAuthority::parse(&configured_raw);
+        let ok = host.as_ref().is_some_and(|h| {
+            h.is_loopback() || configured.as_ref().is_some_and(|c| c.same_origin(h))
+        });
         if !ok {
             return (StatusCode::FORBIDDEN, "Host not allowed").into_response();
         }
     }
 
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|h| h.to_str().ok()) {
-        let same_origin = origin_authority(origin).is_some_and(|a| Some(&a) == host.as_ref());
+    let mut origin_values = headers.get_all(header::ORIGIN).iter();
+    let first_origin = origin_values.next();
+    if origin_values.next().is_some() {
+        return (StatusCode::FORBIDDEN, "Origin not allowed").into_response();
+    }
+    if let Some(origin_header) = first_origin {
+        let Ok(origin) = origin_header.to_str() else {
+            return (StatusCode::FORBIDDEN, "Origin not allowed").into_response();
+        };
+        let same_origin = origin_authority(origin)
+            .is_some_and(|a| host.as_ref().is_some_and(|h| a.same_origin(h)));
         let listed = server
             .cors_allowed_origins
             .iter()
@@ -3563,6 +3681,113 @@ async fn system_config_handler(State(state): State<Arc<ServerState>>) -> impl In
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_authority_validation_is_strict() {
+        for valid in [
+            "localhost",
+            "localhost:80",
+            "LOCALHOST:65535",
+            "127.0.0.1",
+            "127.0.0.1:43120",
+            "127.0.0.2:1",
+            "127.255.255.254",
+            "[::1]",
+            "[::1]:43120",
+            "[0:0:0:0:0:0:0:1]:80",
+        ] {
+            let parsed =
+                HttpAuthority::parse(valid).unwrap_or_else(|| panic!("{valid:?} should parse"));
+            assert!(parsed.is_loopback(), "{valid:?} should be loopback");
+        }
+        for valid_non_loopback in [
+            "example.com",
+            "example.com:80",
+            "127.evil.example",
+            "127.evil.example:80",
+            "127.0.0.1.evil.example",
+            "evil.127.0.0.1",
+            "10.0.0.1",
+            "0.0.0.0:80",
+            "[::]:80",
+            "[2001:db8::1]:80",
+            "[::ffff:127.0.0.1]",
+        ] {
+            let parsed = HttpAuthority::parse(valid_non_loopback)
+                .unwrap_or_else(|| panic!("{valid_non_loopback:?} should parse"));
+            assert!(
+                !parsed.is_loopback(),
+                "{valid_non_loopback:?} must not be loopback"
+            );
+        }
+        for invalid in [
+            "",
+            "127.0.0.256",
+            "127.0.0",
+            "127.0.0.1:",
+            "127.0.0.1:65536",
+            "127.0.0.1:abc",
+            "127.0.0.1:+80",
+            "127.0.0.1:80:90",
+            "localhost:",
+            "localhost:abc",
+            "[::1",
+            "::1",
+            "[::1]:",
+            "[::1]:65536",
+            "[127.0.0.1]",
+            "[localhost]",
+            "user@127.0.0.1",
+            "127.0.0.1/path",
+            "127.0.0.1?x=1",
+            "127.0.0.1#frag",
+            "127.0.0.1 ",
+            " 127.0.0.1",
+            "127.0.0.1:80 ",
+            ":80",
+            "[fe80::1%25en0]:80",
+        ] {
+            assert!(
+                HttpAuthority::parse(invalid).is_none(),
+                "{invalid:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn origin_authority_validation_matches_host_rules() {
+        let cases = [
+            ("http://127.0.0.1:43120", "127.0.0.1:43120", true),
+            ("https://LOCALHOST:43120", "localhost:43120", true),
+            ("HTTP://[::1]:43120", "[::1]:43120", true),
+            ("ftp://127.0.0.1:43120", "127.0.0.1:43120", false),
+            ("ws://[::1]:43120", "[::1]:43120", false),
+            ("http://[0:0:0:0:0:0:0:1]:43120", "[::1]:43120", false),
+            ("http://127.0.0.1:43120/", "127.0.0.1:43120", false),
+            ("http://127.0.0.1:43120/path", "127.0.0.1:43120", false),
+            ("http://127.0.0.1:43120?x=1", "127.0.0.1:43120", false),
+            ("http://127.0.0.1:43120#frag", "127.0.0.1:43120", false),
+            ("http://user@127.0.0.1:43120", "127.0.0.1:43120", false),
+            ("http://127.0.0.1:43121", "127.0.0.1:43120", false),
+            ("http://127.0.0.1", "127.0.0.1:43120", false),
+            ("http://127.0.0.1:043120", "127.0.0.1:43120", false),
+            ("null", "127.0.0.1:43120", false),
+            ("://127.0.0.1:43120", "127.0.0.1:43120", false),
+            ("1http://127.0.0.1:43120", "127.0.0.1:43120", false),
+            ("http://[::1:43120", "[::1]:43120", false),
+            (
+                "http://127.evil.example:43120",
+                "127.evil.example:43120",
+                true,
+            ),
+        ];
+        for (origin, host, expected) in cases {
+            let parsed_origin = origin_authority(origin);
+            let parsed_host = HttpAuthority::parse(host).unwrap();
+            let same = parsed_origin.is_some_and(|o| o.same_origin(&parsed_host));
+            assert_eq!(same, expected, "{origin:?} vs {host:?}");
+        }
+    }
 
     /// A dashboard session must register its connection under the hash of the
     /// auth key it was created from. Hashing the session id instead (the

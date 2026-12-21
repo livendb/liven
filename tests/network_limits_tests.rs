@@ -131,8 +131,18 @@ mod server {
     }
 
     async fn start_with(port: u16, mode: &str, ui: bool) -> tempfile::TempDir {
+        start_with_cors(port, mode, ui, Vec::new()).await
+    }
+
+    async fn start_with_cors(
+        port: u16,
+        mode: &str,
+        ui: bool,
+        cors_allowed_origins: Vec<String>,
+    ) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        let config = config_with(dir.path(), port, mode);
+        let mut config = config_with(dir.path(), port, mode);
+        config.server.cors_allowed_origins = cors_allowed_origins;
         let engine = Arc::new(StorageEngine::new(dir.path(), 1024 * 1024).unwrap());
         let record = AuthKeyRecord {
             key_id: "default-admin".to_string(),
@@ -232,25 +242,11 @@ mod server {
         assert!(client.query(&big).await.is_err());
     }
 
-    /// Raw HTTP/1.1 request; returns (status, lowercase headers).
-    async fn http(port: u16, path: &str, headers: &[(&str, &str)]) -> (u16, Vec<(String, String)>) {
+    /// Sends a raw HTTP request; returns (status, lowercase headers).
+    async fn http_raw(port: u16, request: &str) -> (u16, Vec<(String, String)>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let mut req = format!("GET {path} HTTP/1.1\r\n");
-        if !headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("connection"))
-        {
-            req.push_str("Connection: close\r\n");
-        }
-        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
-            req.push_str(&format!("Host: 127.0.0.1:{port}\r\n"));
-        }
-        for (k, v) in headers {
-            req.push_str(&format!("{k}: {v}\r\n"));
-        }
-        req.push_str("\r\n");
-        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
         // Read only the response head: an upgrade or keep-alive response does
         // not close the socket.
         let mut raw = Vec::new();
@@ -278,6 +274,25 @@ mod server {
             .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
             .collect();
         (status, headers)
+    }
+
+    /// Raw HTTP/1.1 request; returns (status, lowercase headers).
+    async fn http(port: u16, path: &str, headers: &[(&str, &str)]) -> (u16, Vec<(String, String)>) {
+        let mut req = format!("GET {path} HTTP/1.1\r\n");
+        if !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("connection"))
+        {
+            req.push_str("Connection: close\r\n");
+        }
+        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
+            req.push_str(&format!("Host: 127.0.0.1:{port}\r\n"));
+        }
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        http_raw(port, &req).await
     }
 
     fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -357,5 +372,259 @@ mod server {
         )
         .await;
         assert_eq!(status, 401);
+    }
+
+    #[tokio::test]
+    async fn no_auth_mode_accepts_only_strict_loopback_authorities() {
+        let _dir = start_with(46221, "none", true).await;
+        let ui = 46220;
+        for host in [
+            "127.0.0.1:46220",
+            "127.0.0.2:46220",
+            "127.255.255.254:46220",
+            "[::1]:46220",
+            "localhost:46220",
+            "LOCALHOST:46220",
+            "127.0.0.1",
+            "localhost",
+            "[::1]",
+        ] {
+            let (status, _) = http(ui, "/api/health", &[("Host", host)]).await;
+            assert_eq!(
+                status, 200,
+                "expected loopback Host {host:?} to be accepted"
+            );
+        }
+        for host in [
+            "127.evil.example:46220",
+            "127.0.0.1.evil.example:46220",
+            "127.0.0.256:46220",
+            "127.0.0:46220",
+            "127.0.0.1:99999",
+            "127.0.0.1:abc",
+            "127.0.0.1:",
+            "[::1:46220",
+            "[127.0.0.1]:46220",
+            "127.0.0.1@evil.example:46220",
+            "evil.example@127.0.0.1:46220",
+            "127.0.0.1:46220/path",
+            "127.0.0.1:46220?x=1",
+            "127.0.0.1:46220#frag",
+            "localhost:46220:80",
+            "::1",
+        ] {
+            let (status, _) = http(ui, "/api/health", &[("Host", host)]).await;
+            assert_eq!(status, 403, "expected invalid Host {host:?} to be refused");
+        }
+        // Host and Origin use the same strict authority rules and comparison.
+        let (status, _) = http(
+            ui,
+            "/api/health",
+            &[
+                ("Host", "LOCALHOST:46220"),
+                ("Origin", "http://localhost:46220"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (status, _) = http(
+            ui,
+            "/api/health",
+            &[("Host", "[::1]:46220"), ("Origin", "http://[::1]:46220")],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (status, _) = http(
+            ui,
+            "/api/health",
+            &[
+                ("Host", "127.0.0.1:46220"),
+                ("Origin", "http://127.0.0.1:46221"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 403);
+        let (status, _) = http(
+            ui,
+            "/api/health",
+            &[("Host", "[::1]:46220"), ("Origin", "http://[::1]:46220")],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (status, _) = http(
+            ui,
+            "/api/health",
+            &[
+                ("Host", "127.0.0.1:46220"),
+                ("Origin", "https://evil.example"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 403);
+        for origin in [
+            "http://127.0.0.1:46220/path",
+            "http://[::1:46220",
+            "http://user@127.0.0.1:46220",
+            "",
+        ] {
+            let (status, _) = http(
+                ui,
+                "/api/health",
+                &[("Host", "127.0.0.1:46220"), ("Origin", origin)],
+            )
+            .await;
+            assert_eq!(
+                status, 403,
+                "expected invalid Origin {origin:?} to be refused"
+            );
+        }
+        // No Host header remains refused while unauthenticated.
+        let (status, _) = http_raw(ui, "GET /api/health HTTP/1.0\r\n\r\n").await;
+        assert_eq!(status, 403);
+    }
+
+    #[tokio::test]
+    async fn invalid_loopback_like_host_and_matching_origin_are_refused() {
+        let _dir = start_with(46223, "none", true).await;
+        let ui = 46222;
+        for host in [
+            "127.evil.example:46222",
+            "127.0.0.1.evil.example:46222",
+            "evil.example@127.0.0.1:46222",
+            "[127.0.0.1]:46222",
+        ] {
+            let origin = format!("http://{host}");
+            let (status, _) = http(ui, "/api/health", &[("Host", host), ("Origin", &origin)]).await;
+            assert_eq!(
+                status, 403,
+                "matching invalid Host/Origin {host:?} must not bypass the guard"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_cors_origins_are_preserved_and_malformed_origins_refused() {
+        let _dir = start_with_cors(
+            46225,
+            "auth_key",
+            true,
+            vec!["https://app.example/".to_string()],
+        )
+        .await;
+        let ui = 46224;
+        let (status, headers) = http(ui, "/api/health", &[("Origin", "https://app.example")]).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            header(&headers, "access-control-allow-origin"),
+            Some("https://app.example")
+        );
+        let (status, _) = http(ui, "/api/health", &[("Origin", "https://evil.example")]).await;
+        assert_eq!(status, 403);
+        for origin in [
+            "http://127.0.0.1:46224/path",
+            "http://127.0.0.1:46224?x=1",
+            "http://127.0.0.1:46224#frag",
+            "http://user@127.0.0.1:46224",
+            "http://127.0.0.1:46224:80",
+        ] {
+            let (status, _) = http(ui, "/api/health", &[("Origin", origin)]).await;
+            assert_eq!(
+                status, 403,
+                "expected malformed Origin {origin:?} to be refused"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn websocket_upgrades_enforce_strict_host_and_origin_validation() {
+        let _dir = start_with(46227, "none", true).await;
+        let ui = 46226;
+        let upgrade = [
+            ("Upgrade", "websocket"),
+            ("Connection", "Upgrade"),
+            ("Sec-WebSocket-Version", "13"),
+            ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ];
+
+        // Valid same-origin upgrades succeed.
+        let mut headers = upgrade.to_vec();
+        headers.push(("Origin", "http://127.0.0.1:46226"));
+        let (status, _) = http(ui, "/ws", &headers).await;
+        assert_eq!(status, 101);
+        let mut headers = upgrade.to_vec();
+        headers.push(("Host", "LOCALHOST:46226"));
+        headers.push(("Origin", "http://localhost:46226"));
+        let (status, _) = http(ui, "/ws", &headers).await;
+        assert_eq!(status, 101);
+
+        // A matching but invalid Host/Origin pair cannot bypass validation.
+        for host in [
+            "127.evil.example:46226",
+            "127.0.0.1.evil.example:46226",
+            "[127.0.0.1]:46226",
+        ] {
+            let origin = format!("http://{host}");
+            let mut headers = upgrade.to_vec();
+            headers.push(("Host", host));
+            headers.push(("Origin", &origin));
+            let (status, _) = http(ui, "/ws", &headers).await;
+            assert_eq!(
+                status, 403,
+                "invalid Host {host:?} must be refused before upgrade"
+            );
+        }
+
+        // Malformed and cross-origin values are refused before upgrade.
+        let mut headers = upgrade.to_vec();
+        headers.push(("Origin", "http://127.0.0.1:46226/path"));
+        let (status, _) = http(ui, "/ws", &headers).await;
+        assert_eq!(status, 403);
+        let mut headers = upgrade.to_vec();
+        headers.push(("Origin", "https://evil.example"));
+        let (status, _) = http(ui, "/ws", &headers).await;
+        assert_eq!(status, 403);
+        let mut headers = upgrade.to_vec();
+        headers.push(("Origin", "null"));
+        let (status, _) = http(ui, "/ws", &headers).await;
+        assert_eq!(status, 403);
+    }
+
+    #[tokio::test]
+    async fn duplicate_host_and_origin_headers_are_refused() {
+        let _dir = start_with(46229, "none", true).await;
+        let ui = 46228;
+        for request in [
+            "GET /api/health HTTP/1.1\r\nHost: localhost:46228\r\nHost: 127.evil.example:46228\r\nConnection: close\r\n\r\n",
+            "GET /api/health HTTP/1.1\r\nHost: 127.evil.example:46228\r\nHost: localhost:46228\r\nConnection: close\r\n\r\n",
+            "GET /api/health HTTP/1.1\r\nHost: localhost:46228\r\nHost: localhost:46228\r\nConnection: close\r\n\r\n",
+            "GET /api/health HTTP/1.1\r\nHost: localhost:46228\r\nOrigin: http://localhost:46228\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+            "GET /api/health HTTP/1.1\r\nHost: localhost:46228\r\nOrigin: https://evil.example\r\nOrigin: http://localhost:46228\r\nConnection: close\r\n\r\n",
+            "GET /api/health HTTP/1.1\r\nHost: localhost:46228\r\nOrigin: http://localhost:46228, https://evil.example\r\nConnection: close\r\n\r\n",
+        ] {
+            let (status, _) = http_raw(ui, request).await;
+            assert_eq!(status, 403, "request must be refused: {request:?}");
+        }
+        // A single valid Host/Origin still works.
+        let (status, _) = http(ui, "/api/health", &[("Origin", "http://127.0.0.1:46228")]).await;
+        assert_eq!(status, 200);
+        // WebSocket upgrades with duplicate Host or Origin are refused too.
+        let ws_duplicate_host = "GET /ws HTTP/1.1\r\nHost: localhost:46228\r\nHost: 127.evil.example:46228\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: http://localhost:46228\r\n\r\n";
+        let (status, _) = http_raw(ui, ws_duplicate_host).await;
+        assert_eq!(status, 403);
+        let ws_duplicate_origin = "GET /ws HTTP/1.1\r\nHost: localhost:46228\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: http://localhost:46228\r\nOrigin: https://evil.example\r\n\r\n";
+        let (status, _) = http_raw(ui, ws_duplicate_origin).await;
+        assert_eq!(status, 403);
+    }
+
+    #[tokio::test]
+    async fn missing_host_never_upgrades_websocket_in_none_mode() {
+        let _dir = start_with(46231, "none", true).await;
+        let ui = 46230;
+        let request = "GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        let (status, _) = http_raw(ui, request).await;
+        assert!(
+            matches!(status, 400 | 403),
+            "missing Host must not upgrade; got {status}"
+        );
     }
 }

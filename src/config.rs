@@ -1066,8 +1066,15 @@ fn file_mentions(path: &std::path::Path, needle: &str) -> bool {
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
-    matches!(host, "127.0.0.1" | "::1" | "localhost")
+    let host = host.trim();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Resolves a path from the config file against the config file's directory.
@@ -1379,5 +1386,45 @@ mod snapshot_config_tests {
         )
         .unwrap();
         assert_eq!(cfg.snapshot_interval_secs, 0);
+    }
+}
+
+#[cfg(test)]
+mod loopback_host_tests {
+    use super::*;
+
+    #[test]
+    fn loopback_host_validation_uses_ip_parsing() {
+        for host in [
+            "127.0.0.1",
+            "127.0.0.2",
+            "127.255.255.254",
+            "::1",
+            "[::1]",
+            "localhost",
+            "LOCALHOST",
+            " localhost ",
+        ] {
+            assert!(is_loopback_host(host), "{host:?} should be loopback");
+        }
+        for host in [
+            "",
+            "127.evil.example",
+            "127.0.0.1.evil.example",
+            "127.0.0.256",
+            "127.0.0",
+            "0.0.0.0",
+            "::",
+            "10.0.0.1",
+            "localhost.evil",
+            "127.0.0.1:43121",
+            "[::1",
+            "[]",
+        ] {
+            assert!(
+                !is_loopback_host(host),
+                "{host:?} must not be treated as loopback"
+            );
+        }
     }
 }
