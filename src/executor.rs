@@ -58,6 +58,11 @@ fn authorize_stream_access(
     if access.is_admin() {
         return Ok(());
     }
+    if access.is_protected_stream(stream) {
+        return Err(LivenError::PermissionDenied {
+            stream: stream.to_string(),
+        });
+    }
     if access.stream_rules.is_empty() {
         return if (access.capabilities & required) == required {
             Ok(())
@@ -274,7 +279,7 @@ pub fn execute_query_for_access(
     access: &crate::security::AccessPolicy,
 ) -> crate::error::Result<Vec<Record>> {
     authorize_query(query, access)?;
-    let mut records = execute_query(engine, query)?;
+    let mut records = execute_query_visible(engine, query, Some(access))?;
     if matches!(query, Query::ListStreams) {
         records.retain(|record| {
             let stream = match &record.value {
@@ -283,6 +288,8 @@ pub fn execute_query_for_access(
             };
             access.allows_stream(stream, crate::security::CAP_READ)
         });
+    } else {
+        records.retain(|record| !access.is_protected_stream(&record.stream_name));
     }
     Ok(records)
 }
@@ -1673,6 +1680,26 @@ fn has_history_stage(stages: &[PipelineStage]) -> bool {
 /// Executes any full parsed Query on the StorageEngine, returning results or execution errors.
 #[tracing::instrument(skip(engine, query), fields(query_type = ?query.variant_name()))]
 pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Result<Vec<Record>> {
+    execute_query_visible(engine, query, None)
+}
+
+/// Remove records of streams the caller may not see from a whole-database scan
+/// before aggregation stages run, so protected records cannot leak through
+/// counters or grouped results.
+fn retain_visible_records(
+    records: &mut Vec<Record>,
+    access: Option<&crate::security::AccessPolicy>,
+) {
+    if let Some(access) = access {
+        records.retain(|record| !access.is_protected_stream(&record.stream_name));
+    }
+}
+
+fn execute_query_visible(
+    engine: &StorageEngine,
+    query: &Query,
+    visibility: Option<&crate::security::AccessPolicy>,
+) -> crate::error::Result<Vec<Record>> {
     match query {
         Query::Pipeline(stages) => {
             if let Some(PipelineStage::From { stream_name }) = stages.first()
@@ -1811,6 +1838,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                 _ if history => engine.scan_history_all(usize::MAX)?,
                 _ => engine.scan_historical()?,
             };
+            retain_visible_records(&mut records, visibility);
             try_apply_pipeline_stages_to_vec(&mut records, engine, stages)?;
             Ok(records)
         }
@@ -2425,6 +2453,7 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
                 (_, Some(l)) => engine.scan_historical_limited(l)?,
                 (_, None) => engine.scan_historical()?,
             };
+            retain_visible_records(&mut records, visibility);
             try_apply_pipeline_stages_to_vec(&mut records, engine, pipeline)?;
             Ok(records)
         }
@@ -2433,6 +2462,14 @@ pub fn execute_query(engine: &StorageEngine, query: &Query) -> crate::error::Res
 
 /// Executes a pipeline query on static historical database records.
 pub fn execute_query_historical(engine: &StorageEngine, stages: &[PipelineStage]) -> Vec<Record> {
+    execute_query_historical_visible(engine, stages, None)
+}
+
+fn execute_query_historical_visible(
+    engine: &StorageEngine,
+    stages: &[PipelineStage],
+    visibility: Option<&crate::security::AccessPolicy>,
+) -> Vec<Record> {
     let history = has_history_stage(stages);
     let mut records = match stages.first() {
         Some(PipelineStage::From { stream_name }) if history => engine
@@ -2444,6 +2481,7 @@ pub fn execute_query_historical(engine: &StorageEngine, stages: &[PipelineStage]
         _ if history => engine.scan_history_all(usize::MAX).unwrap_or_default(),
         _ => engine.scan_historical().unwrap_or_default(),
     };
+    retain_visible_records(&mut records, visibility);
     apply_pipeline_stages_to_vec(&mut records, engine, stages);
     records
 }
@@ -3084,8 +3122,25 @@ pub fn execute_query_stream(
     engine: Arc<StorageEngine>,
     stages: Vec<PipelineStage>,
 ) -> impl Stream<Item = Record> {
+    execute_query_stream_visible(engine, stages, None)
+}
+
+/// Live-streaming pipeline query scoped to the caller's access policy.
+pub(crate) fn execute_query_stream_for_access(
+    engine: Arc<StorageEngine>,
+    stages: Vec<PipelineStage>,
+    access: crate::security::AccessPolicy,
+) -> impl Stream<Item = Record> {
+    execute_query_stream_visible(engine, stages, Some(access))
+}
+
+fn execute_query_stream_visible(
+    engine: Arc<StorageEngine>,
+    stages: Vec<PipelineStage>,
+    visibility: Option<crate::security::AccessPolicy>,
+) -> impl Stream<Item = Record> {
     // Stream historical records first
-    let historical = execute_query_historical(&engine, &stages);
+    let historical = execute_query_historical_visible(&engine, &stages, visibility.as_ref());
 
     // Setup active subscription for real-time live events
     let rx = engine.subscribe();
@@ -3101,6 +3156,7 @@ pub fn execute_query_stream(
 
     let engine_filter = engine.clone();
     let stages_filter = stages.clone();
+    let visibility_filter = visibility;
     let engine_map = engine;
     let stages_map = stages;
 
@@ -3108,10 +3164,15 @@ pub fn execute_query_stream(
     stream::iter(historical).chain(
         live_stream
             .filter(move |r| {
+                let visible = visibility_filter
+                    .as_ref()
+                    .is_none_or(|access| !access.is_protected_stream(&r.stream_name));
                 // Evaluate dynamic pipe stages on incoming live records
                 let mut vec = vec![r.clone()];
-                apply_pipeline_stages_to_vec(&mut vec, &engine_filter, &stages_filter);
-                let passes = !vec.is_empty();
+                if visible {
+                    apply_pipeline_stages_to_vec(&mut vec, &engine_filter, &stages_filter);
+                }
+                let passes = visible && !vec.is_empty();
                 async move { passes }
             })
             .map(move |r| {

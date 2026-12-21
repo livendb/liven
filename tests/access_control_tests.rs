@@ -2,7 +2,9 @@
 //! streams, memory commands, admin bypass and transport-level error parity.
 
 use liven::error::LivenError;
-use liven::executor::{authorize_query, authorize_query_str, execute_query_for_access};
+use liven::executor::{
+    authorize_query, authorize_query_str, authorize_stream, execute_query_for_access,
+};
 use liven::security::{
     AccessPolicy, CAP_DELETE, CAP_INSERT, CAP_NONE, CAP_READ, CAP_ROOT, StreamRule,
     normalize_stream_rules, normalize_stream_rules_for_role,
@@ -430,6 +432,163 @@ fn tail_queries_respect_rules() {
     let all_policy = policy_with(&[rule("*", &["read"])]);
     assert!(authorize_query_str(r#"tail("*")"#, &all_policy).is_ok());
     assert!(authorize_query_str(r#"tail("anything")"#, &all_policy).is_ok());
+}
+
+#[test]
+fn auth_system_stream_is_admin_only() {
+    let read_only = AccessPolicy::from_role("read-only", &[]);
+    let write = AccessPolicy::from_role("write", &[]);
+    let write_delete = AccessPolicy::from_role("write-delete", &[]);
+    let wildcard = AccessPolicy::from_role(
+        "write-delete",
+        &normalized(&[rule("*", &["read", "insert", "delete"])]),
+    );
+    let explicit = policy_with(&[rule("auth_keys", &["read", "insert", "delete"])]);
+
+    let queries = |stream: &str| -> Vec<Query> {
+        vec![
+            read_query(stream),
+            insert_query(stream),
+            Query::InsertBatch {
+                stream_name: stream.to_string(),
+                batch: vec![("k".to_string(), serde_json::json!({"v": 1}))],
+            },
+            Query::Upsert {
+                stream_name: stream.to_string(),
+                key: "k".to_string(),
+                value: serde_json::json!({"v": 1}),
+            },
+            Query::UpsertBatch {
+                stream_name: stream.to_string(),
+                batch: vec![("k".to_string(), serde_json::json!({"v": 1}))],
+            },
+            Query::Update {
+                stream_name: stream.to_string(),
+                key: "k".to_string(),
+                value: serde_json::json!({"v": 1}),
+            },
+            delete_query(stream),
+            Query::Empty {
+                stream_name: stream.to_string(),
+            },
+            Query::Forget {
+                stream_name: stream.to_string(),
+                key: "k".to_string(),
+            },
+            Query::Remember {
+                stream_name: stream.to_string(),
+                value: serde_json::json!({"text": "t", "embedding": [0.1, 0.2]}),
+            },
+        ]
+    };
+
+    for policy in [&read_only, &write, &write_delete, &wildcard, &explicit] {
+        for q in queries("auth_keys") {
+            let err = authorize_query(&q, policy)
+                .expect_err("non-admin must be denied the auth system stream");
+            assert_eq!(denial(&err), "permission_denied", "query: {q:?}");
+        }
+        assert!(authorize_query_str(r#"tail("auth_keys")"#, policy).is_err());
+        for cap in [CAP_READ, CAP_INSERT, CAP_DELETE] {
+            let err = authorize_stream("auth_keys", cap, policy)
+                .expect_err("ingest authorization must deny auth_keys");
+            assert_eq!(denial(&err), "permission_denied");
+            assert!(!policy.allows_stream("auth_keys", cap));
+        }
+        assert_eq!(policy.effective_for_stream("auth_keys"), 0);
+    }
+
+    // Other streams keep their normal behaviour.
+    assert!(authorize_query(&read_query("visible"), &write_delete).is_ok());
+
+    // Administrators retain full access.
+    let admin = AccessPolicy::from_role("admin", &[]);
+    for q in queries("auth_keys") {
+        assert!(authorize_query(&q, &admin).is_ok(), "admin denied: {q:?}");
+    }
+    assert!(authorize_query_str(r#"tail("auth_keys")"#, &admin).is_ok());
+    assert!(admin.allows_stream("auth_keys", CAP_READ));
+}
+
+#[test]
+fn auth_stream_is_hidden_from_listing_and_whole_database_scans() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = liven::storage::StorageOptions::new(dir.path())
+        .max_index_ram_bytes(64 * 1024 * 1024)
+        .open()
+        .unwrap();
+    engine
+        .append(
+            "auth_keys",
+            "default-admin",
+            liven::types::DataValue::String(r#"{"role":"admin"}"#.into()),
+            false,
+        )
+        .unwrap();
+    engine
+        .append(
+            "visible",
+            "v1",
+            liven::types::DataValue::String("v".into()),
+            false,
+        )
+        .unwrap();
+    engine
+        .append(
+            "visible",
+            "v2",
+            liven::types::DataValue::String("v".into()),
+            false,
+        )
+        .unwrap();
+
+    let read_only = AccessPolicy::from_role("read-only", &[]);
+    let wildcard = AccessPolicy::from_role("read-only", &normalized(&[rule("*", &["read"])]));
+    let admin = AccessPolicy::from_role("admin", &[]);
+
+    let stream_names = |policy: &AccessPolicy| -> Vec<String> {
+        let mut names: Vec<String> = execute_query_for_access(&engine, &Query::ListStreams, policy)
+            .unwrap()
+            .into_iter()
+            .map(|r| match r.value {
+                liven::types::DataValue::String(s) => s,
+                _ => r.key.to_string(),
+            })
+            .collect();
+        names.sort();
+        names
+    };
+
+    for policy in [&read_only, &wildcard] {
+        assert_eq!(stream_names(policy), vec!["visible"]);
+
+        // Explicit access is denied.
+        assert!(execute_query_for_access(&engine, &read_query("auth_keys"), policy).is_err());
+
+        // Whole-database scans and aggregations exclude the protected stream.
+        let rows = execute_query_for_access(&engine, &Query::Pipeline(vec![]), policy).unwrap();
+        assert!(rows.iter().all(|r| r.stream_name != "auth_keys"));
+        assert_eq!(rows.len(), 2);
+        let counted = execute_query_for_access(
+            &engine,
+            &Query::Pipeline(vec![PipelineStage::Count]),
+            policy,
+        )
+        .unwrap();
+        assert_eq!(counted.len(), 1);
+        assert_eq!(counted[0].value, liven::types::DataValue::UInt(2));
+    }
+
+    assert_eq!(stream_names(&admin), vec!["auth_keys", "visible"]);
+    let all = execute_query_for_access(&engine, &Query::Pipeline(vec![]), &admin).unwrap();
+    assert_eq!(all.len(), 3);
+    let counted = execute_query_for_access(
+        &engine,
+        &Query::Pipeline(vec![PipelineStage::Count]),
+        &admin,
+    )
+    .unwrap();
+    assert_eq!(counted[0].value, liven::types::DataValue::UInt(3));
 }
 
 #[cfg(feature = "server")]
@@ -1082,11 +1241,12 @@ mod server_tests {
         let agent_session = login(ui_port, AGENT_KEY).await;
         let unrestricted_session = login(ui_port, UNRESTRICTED_KEY).await;
         let all_streams = vec!["auth_keys", "memories-1", "memories-2", "other-1", "secret"];
+        let non_admin_streams = vec!["memories-1", "memories-2", "other-1", "secret"];
         let restricted_streams = vec!["memories-1", "memories-2"];
 
         for (session, expected) in [
             (&agent_session, &restricted_streams[..]),
-            (&unrestricted_session, &all_streams[..]),
+            (&unrestricted_session, &non_admin_streams[..]),
             (&admin_session, &all_streams[..]),
         ] {
             // REST /api/streams
@@ -1127,7 +1287,7 @@ mod server_tests {
         // Native TCP streams()
         for (raw_key, expected) in [
             (AGENT_KEY, &restricted_streams[..]),
-            (UNRESTRICTED_KEY, &all_streams[..]),
+            (UNRESTRICTED_KEY, &non_admin_streams[..]),
             (ADMIN_KEY, &all_streams[..]),
         ] {
             let addr = format!("127.0.0.1:{db_port}?auth_key={raw_key}");
@@ -1145,6 +1305,387 @@ mod server_tests {
             names.sort();
             assert_eq!(names, expected);
         }
+
+        let _ = fs::remove_dir_all(dir.path());
+    }
+
+    #[tokio::test]
+    async fn auth_system_stream_is_protected_across_surfaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_port = free_port();
+        let ui_port = loop {
+            let p = free_port();
+            if p != db_port {
+                break p;
+            }
+        };
+        let config = config_for(dir.path(), db_port, ui_port);
+        let engine = Arc::new(StorageEngine::new(dir.path(), 1024 * 1024).unwrap());
+        let admin_rec = key_record("admin", "admin", ADMIN_KEY, Vec::new());
+        let operator_rec = key_record("operator", "write-delete", UNRESTRICTED_KEY, Vec::new());
+        for rec in [&admin_rec, &operator_rec] {
+            engine
+                .append(
+                    "auth_keys",
+                    &rec.key_id,
+                    DataValue::String(serde_json::to_string(rec).unwrap()),
+                    false,
+                )
+                .unwrap();
+        }
+        engine
+            .append("visible", "seed", DataValue::String("v".into()), false)
+            .unwrap();
+
+        let engine_clone = engine.clone();
+        let config_clone = config.clone();
+        tokio::spawn(async move {
+            let _ = run_server(engine_clone, config_clone, true).await;
+        });
+        for port in [db_port, ui_port] {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        let admin_session = login(ui_port, ADMIN_KEY).await;
+        let operator_session = login(ui_port, UNRESTRICTED_KEY).await;
+
+        let query_headers = |session: &str| {
+            vec![
+                ("cookie".to_string(), format!("liven_session={session}")),
+                ("content-type".to_string(), "application/json".to_string()),
+            ]
+        };
+
+        let denied_queries = [
+            r#"from("auth_keys")"#.to_string(),
+            r#"from("auth_keys").insert("evil", {"key_id":"evil","role":"admin","auth_key":"00","status":"active","stream_rules":[]})"#.to_string(),
+            r#"from("auth_keys").insert([["evil2", {"key_id":"evil2","role":"admin"}]])"#.to_string(),
+            r#"from("auth_keys").upsert("evil3", {"key_id":"evil3","role":"admin"})"#.to_string(),
+            r#"from("auth_keys").update("operator", {"role":"admin"})"#.to_string(),
+            r#"from("auth_keys").delete("admin")"#.to_string(),
+            r#"from("auth_keys").empty()"#.to_string(),
+            r#"tail("auth_keys")"#.to_string(),
+        ];
+        for q in &denied_queries {
+            let body = serde_json::json!({ "query": q }).to_string();
+            let (status, headers, resp_body) = send_http(
+                ui_port,
+                "POST",
+                "/api/query",
+                query_headers(&operator_session),
+                Some(&body),
+            )
+            .await;
+            assert_eq!(
+                status, 403,
+                "non-admin query must be denied: {q}; body={resp_body}"
+            );
+            assert!(
+                headers
+                    .iter()
+                    .any(|(k, v)| k == "x-liven-error-code" && v == "permission_denied"),
+                "{q}: missing permission_denied header: {headers:?}"
+            );
+        }
+
+        // REST ingestion cannot write authentication records.
+        let ingest_body = r#"[{"stream":"auth_keys","key":"evil","value":{"key_id":"evil","role":"admin","auth_key":"deadbeef","status":"active","stream_rules":[]}}]"#.to_string();
+        let (status, headers, body) = send_http(
+            ui_port,
+            "POST",
+            "/api/ingest",
+            query_headers(&operator_session),
+            Some(&ingest_body),
+        )
+        .await;
+        assert_eq!(status, 403, "non-admin ingest must be denied: {body}");
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "x-liven-error-code" && v == "permission_denied"),
+            "missing permission_denied header: {headers:?}"
+        );
+        assert!(engine.get("auth_keys", "evil").unwrap().is_none());
+        assert!(engine.get("auth_keys", "admin").unwrap().is_some());
+        assert!(engine.get("auth_keys", "operator").unwrap().is_some());
+
+        // A wildcard/whole-database query must not return protected records.
+        let history_body = serde_json::json!({ "query": "history()" }).to_string();
+        let (status, _, body) = send_http(
+            ui_port,
+            "POST",
+            "/api/query",
+            query_headers(&operator_session),
+            Some(&history_body),
+        )
+        .await;
+        assert_eq!(status, 200, "wildcard query failed: {body}");
+        let records: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+        assert!(
+            records.iter().all(|r| r["stream_name"] != "auth_keys"),
+            "wildcard query exposed auth records: {body}"
+        );
+        assert!(
+            records.iter().any(|r| r["stream_name"] == "visible"),
+            "wildcard query lost allowed records: {body}"
+        );
+
+        // Admin query and key-management API remain functional.
+        let admin_read = serde_json::json!({ "query": r#"from("auth_keys")"# }).to_string();
+        let (status, _, body) = send_http(
+            ui_port,
+            "POST",
+            "/api/query",
+            query_headers(&admin_session),
+            Some(&admin_read),
+        )
+        .await;
+        assert_eq!(status, 200, "admin auth_keys read failed: {body}");
+        let admin_records: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+        assert!(
+            admin_records.iter().any(|r| r["key"] == "admin"),
+            "admin cannot read auth records: {body}"
+        );
+        let create_body = serde_json::json!({
+            "key_id": "created-by-admin",
+            "role": "read-only"
+        })
+        .to_string();
+        let (status, _, body) = send_http(
+            ui_port,
+            "POST",
+            "/api/system/auth/keys",
+            query_headers(&admin_session),
+            Some(&create_body),
+        )
+        .await;
+        assert_eq!(status, 200, "admin key creation failed: {body}");
+
+        // Native protocol: denial and filtered stream listing.
+        let addr = format!("127.0.0.1:{db_port}?auth_key={UNRESTRICTED_KEY}");
+        let mut native = LivenClient::connect_with_auth_mode(&addr, "operator", "auth_key")
+            .await
+            .expect("native connect");
+        for q in [
+            r#"from("auth_keys")"#,
+            r#"from("auth_keys").insert("evil4", {"role":"admin"})"#,
+            r#"from("auth_keys").delete("admin")"#,
+            r#"tail("auth_keys")"#,
+        ] {
+            let err = native
+                .query(q)
+                .await
+                .expect_err("native must deny auth stream");
+            assert!(err.to_string().contains("permission_denied"), "{q}: {err}");
+        }
+        let streams: Vec<String> = native
+            .query("streams()")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| match r.value {
+                DataValue::String(s) => s,
+                _ => r.key.to_string(),
+            })
+            .collect();
+        assert!(!streams.contains(&"auth_keys".to_string()), "{streams:?}");
+        assert!(streams.contains(&"visible".to_string()), "{streams:?}");
+
+        // WebSocket: denial and filtered stream listing.
+        let mut ws = ws_connect(ui_port, &operator_session).await;
+        ws_send_text(&mut ws, r#"{"type":"query","query":"from(\"auth_keys\")"}"#).await;
+        let error_json = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let text = ws_read_text(&mut ws).await?;
+                let val: serde_json::Value = serde_json::from_str(&text).ok()?;
+                if val["type"] == "error" {
+                    return Some(val);
+                }
+            }
+        })
+        .await
+        .expect("websocket response timeout")
+        .expect("websocket closed before error");
+        assert_eq!(error_json["code"], "permission_denied");
+        let ws_streams = ws_list_streams(ui_port, &operator_session).await;
+        assert!(
+            !ws_streams.contains(&"auth_keys".to_string()),
+            "{ws_streams:?}"
+        );
+        assert!(
+            ws_streams.contains(&"visible".to_string()),
+            "{ws_streams:?}"
+        );
+
+        let _ = fs::remove_dir_all(dir.path());
+    }
+
+    #[tokio::test]
+    async fn websocket_tail_filters_auth_records_and_stops_after_role_downgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_port = free_port();
+        let ui_port = loop {
+            let p = free_port();
+            if p != db_port {
+                break p;
+            }
+        };
+        let config = config_for(dir.path(), db_port, ui_port);
+        let engine = Arc::new(StorageEngine::new(dir.path(), 1024 * 1024).unwrap());
+        let admin_rec = key_record("admin", "admin", ADMIN_KEY, Vec::new());
+        let operator_rec = key_record("operator", "write-delete", UNRESTRICTED_KEY, Vec::new());
+        for rec in [&admin_rec, &operator_rec] {
+            engine
+                .append(
+                    "auth_keys",
+                    &rec.key_id,
+                    DataValue::String(serde_json::to_string(rec).unwrap()),
+                    false,
+                )
+                .unwrap();
+        }
+        engine
+            .append("visible", "seed", DataValue::String("v".into()), false)
+            .unwrap();
+
+        let engine_clone = engine.clone();
+        let config_clone = config.clone();
+        tokio::spawn(async move {
+            let _ = run_server(engine_clone, config_clone, true).await;
+        });
+        for port in [db_port, ui_port] {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        let admin_session = login(ui_port, ADMIN_KEY).await;
+        let operator_session = login(ui_port, UNRESTRICTED_KEY).await;
+
+        // Non-admin wildcard tail must not receive auth_keys records.
+        let mut operator_ws = ws_connect(ui_port, &operator_session).await;
+        ws_send_text(
+            &mut operator_ws,
+            r#"{"type":"query","query":"tail(\"*\")"}"#,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        engine
+            .append(
+                "auth_keys",
+                "evil-auth",
+                DataValue::String("secret".into()),
+                false,
+            )
+            .unwrap();
+        engine
+            .append("visible", "live", DataValue::String("ok".into()), false)
+            .unwrap();
+        let operator_seen = tokio::time::timeout(Duration::from_secs(3), async {
+            let mut seen = Vec::new();
+            loop {
+                let Some(text) = ws_read_text(&mut operator_ws).await else {
+                    return seen;
+                };
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                if val["type"] == "query_result" {
+                    seen.push(val["data"]["key"].as_str().unwrap_or_default().to_string());
+                    if seen.iter().any(|k| k == "live") {
+                        return seen;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("operator tail timed out");
+        assert!(
+            operator_seen.iter().any(|k| k == "live"),
+            "operator missed allowed live record: {operator_seen:?}"
+        );
+        assert!(
+            !operator_seen.iter().any(|k| k == "evil-auth"),
+            "non-admin tail received auth record: {operator_seen:?}"
+        );
+
+        // Admin still receives auth records while admin.
+        let mut admin_ws = ws_connect(ui_port, &admin_session).await;
+        ws_send_text(&mut admin_ws, r#"{"type":"query","query":"tail(\"*\")"}"#).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        engine
+            .append(
+                "auth_keys",
+                "admin-live",
+                DataValue::String("x".into()),
+                false,
+            )
+            .unwrap();
+        let admin_saw_live = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let Some(text) = ws_read_text(&mut admin_ws).await else {
+                    return false;
+                };
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                if val["type"] == "query_result" && val["data"]["key"] == "admin-live" {
+                    return true;
+                }
+            }
+        })
+        .await
+        .expect("admin tail timed out");
+        assert!(admin_saw_live, "admin did not receive auth record");
+
+        // Downgrade the admin key; the active subscription must stop, and a
+        // later auth record must not reach the downgraded connection.
+        let downgraded = AuthKeyRecord {
+            role: "read-only".to_string(),
+            ..admin_rec.clone()
+        };
+        engine
+            .append(
+                "auth_keys",
+                "admin",
+                DataValue::String(serde_json::to_string(&downgraded).unwrap()),
+                false,
+            )
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        engine
+            .append(
+                "auth_keys",
+                "after-downgrade",
+                DataValue::String("x".into()),
+                false,
+            )
+            .unwrap();
+        let leaked = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let Some(text) = ws_read_text(&mut admin_ws).await else {
+                    return false;
+                };
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                if val["type"] == "query_result" && val["data"]["key"] == "after-downgrade" {
+                    return true;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(!leaked, "downgraded connection kept receiving auth records");
 
         let _ = fs::remove_dir_all(dir.path());
     }

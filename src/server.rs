@@ -1,7 +1,9 @@
 // Rebuild trigger for embedded static UI assets
 use crate::codec::{LivenCodec, LivenFrame};
 use crate::error::{LivenError, WireError};
-use crate::executor::{apply_pipeline_stages_to_vec, execute_query, execute_query_stream};
+use crate::executor::{
+    apply_pipeline_stages_to_vec, execute_query_for_access, execute_query_stream_for_access,
+};
 use crate::parser::{parse_pipeline, parse_query};
 use crate::security::{AccessPolicy, StreamRule};
 use crate::storage::StorageEngine;
@@ -1014,8 +1016,8 @@ pub async fn run_server(
                                                 break;
                                             }
                                         };
-                                        // Send historical snapshot first
-                                        if let Ok(records) = execute_query(&engine_client, &Query::Listen { pipeline: pipeline_stages.clone() }) {
+                                        // Send historical snapshot first (scoped to access)
+                                        if let Ok(records) = execute_query_for_access(&engine_client, &Query::Listen { pipeline: pipeline_stages.clone() }, &access) {
                                             let filtered: Vec<Record> = records.into_iter().filter(|rec| {
                                                 allowed_tags.is_empty() || allowed_tags.contains(&(rec.type_tag as u32))
                                             }).collect();
@@ -1030,6 +1032,9 @@ pub async fn run_server(
                                                 rec_res = rx.recv() => {
                                                     match rec_res {
                                                         Ok(record) => {
+                                                            if access.is_protected_stream(&record.stream_name) {
+                                                                continue;
+                                                            }
                                                             let mut vec = vec![record];
                                                             apply_pipeline_stages_to_vec(&mut vec, &engine_listen, &pipeline_stages);
                                                             if !vec.is_empty() {
@@ -1069,7 +1074,9 @@ pub async fn run_server(
                                                 rec_res = rx.recv() => {
                                                     match rec_res {
                                                         Ok(record) => {
-                                                            if record.stream_name == stream_name || stream_name == "*" {
+                                                            if (record.stream_name == stream_name || stream_name == "*")
+                                                                && !access.is_protected_stream(&record.stream_name)
+                                                            {
                                                                 let is_tag_allowed = allowed_tags.is_empty() || allowed_tags.contains(&(record.type_tag as u32));
                                                                 if is_tag_allowed
                                                                     && writer.send(crate::codec::LivenFrame::Records(vec![record])).await.is_err() {
@@ -1449,7 +1456,7 @@ async fn handle_socket(
     let (query_tx, mut query_rx) = tokio::sync::mpsc::channel::<(String, AccessPolicy)>(5);
     let engine_query = state.engine.clone();
 
-    tokio::spawn(async move {
+    let query_task = tokio::spawn(async move {
         while let Some((query_str, query_access)) = query_rx.recv().await {
             let query_trimmed = query_str.trim();
             let is_tail = (query_trimmed.starts_with("tail(\"") && query_trimmed.ends_with("\")"))
@@ -1466,7 +1473,9 @@ async fn handle_socket(
                 loop {
                     match rx.recv().await {
                         Ok(record) => {
-                            if record.stream_name == stream_name || stream_name == "*" {
+                            if (record.stream_name == stream_name || stream_name == "*")
+                                && !query_access.is_protected_stream(&record.stream_name)
+                            {
                                 let resp = WsResponse::QueryResult { data: record };
                                 if let Ok(msg_str) = serde_json::to_string(&resp) {
                                     let mut sender_guard = sender_for_query.lock().await;
@@ -1483,7 +1492,11 @@ async fn handle_socket(
             } else {
                 match parse_query(&query_str) {
                     Ok(Query::Listen { pipeline }) => {
-                        let stream = execute_query_stream(engine_query.clone(), pipeline);
+                        let stream = execute_query_stream_for_access(
+                            engine_query.clone(),
+                            pipeline,
+                            query_access.clone(),
+                        );
                         let mut stream = Box::pin(stream);
                         while let Some(record) = stream.next().await {
                             let resp = WsResponse::QueryResult { data: record };
@@ -1525,7 +1538,11 @@ async fn handle_socket(
                     },
                     Ok(_) => match parse_pipeline(&query_str) {
                         Ok(stages) => {
-                            let stream = execute_query_stream(engine_query.clone(), stages);
+                            let stream = execute_query_stream_for_access(
+                                engine_query.clone(),
+                                stages,
+                                query_access.clone(),
+                            );
                             let mut stream = Box::pin(stream);
                             while let Some(record) = stream.next().await {
                                 let resp = WsResponse::QueryResult { data: record };
@@ -1633,6 +1650,10 @@ async fn handle_socket(
     }
 
     let _ = stats_cancel_tx.send(());
+    // Stop the detached subscription task so it cannot keep the socket alive
+    // and continue delivering records after this connection is closed/evicted.
+    query_task.abort();
+    let _ = query_task.await;
     // Remove from active_connections on close. Match on the session id so
     // closing one dashboard tab does not unregister other sessions that share
     // the same auth key.

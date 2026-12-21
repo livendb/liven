@@ -130,6 +130,13 @@ pub fn inspect_permissions(data_dir: &Path, extra_keys: &[PathBuf]) -> Vec<Permi
     issues
 }
 
+/// Internal stream that stores server authentication records.
+///
+/// Access through the query/ingest surface is restricted to administrators,
+/// regardless of stream rules. The server's key-management handlers use the
+/// storage engine directly and are already admin-only.
+pub(crate) const AUTH_SYSTEM_STREAM: &str = "auth_keys";
+
 /// Single source of truth for role-string → capability bitmask.
 pub fn capabilities_for_role(role: &str) -> u8 {
     match role {
@@ -288,9 +295,18 @@ impl AccessPolicy {
         self.capabilities == CAP_ROOT
     }
 
+    /// True when `stream` is the protected authentication system stream and
+    /// this policy is not an administrator.
+    pub(crate) fn is_protected_stream(&self, stream: &str) -> bool {
+        !self.is_admin() && stream == AUTH_SYSTEM_STREAM
+    }
+
     pub fn effective_for_stream(&self, stream: &str) -> u8 {
         if self.is_admin() {
             return CAP_ROOT;
+        }
+        if self.is_protected_stream(stream) {
+            return CAP_NONE;
         }
         if self.stream_rules.is_empty() {
             return self.capabilities;
@@ -305,6 +321,8 @@ impl AccessPolicy {
     }
 
     pub fn allows_stream(&self, stream: &str, required: u8) -> bool {
-        self.is_admin() || (self.effective_for_stream(stream) & required) == required
+        self.is_admin()
+            || (!self.is_protected_stream(stream)
+                && (self.effective_for_stream(stream) & required) == required)
     }
 }
