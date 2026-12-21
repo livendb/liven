@@ -2,6 +2,8 @@
 //!
 //! Run with:
 //!   cargo bench --bench load_bench -- --records 100000 --reads 100000 --mode embedded --threads 1,4,8,16
+//!   cargo bench --features full --bench load_bench -- --records 50000 --reads 100000 \
+//!     --mode tcp --auth-key --threads 1,4,8,16 --clients 1,4,8,16
 //!
 //! This is deliberately not a Criterion benchmark. It uses HdrHistogram and
 //! separates insert, reopen/recovery, and point-read phases.
@@ -20,6 +22,10 @@ use std::time::Duration;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const STREAM: &str = "bench";
+
+/// Raw admin key used by the benchmark server when `--auth-key` is set.
+#[cfg(feature = "server")]
+const BENCH_AUTH_RAW_KEY: &str = "liven-bench-auth-key-0123456789abcdef0123456789abcdef";
 
 // ── CLI ──────────────────────────────────────────────────────────────────────
 
@@ -62,6 +68,7 @@ struct Args {
     data_dir: Option<PathBuf>,
     skip_insert: bool,
     keep_data: bool,
+    auth_key: bool,
     tag: String,
 }
 
@@ -86,6 +93,7 @@ impl Default for Args {
             data_dir: None,
             skip_insert: false,
             keep_data: false,
+            auth_key: false,
             tag: String::new(),
         }
     }
@@ -165,6 +173,7 @@ fn parse_args() -> Result<Args, String> {
             "--tag" => a.tag = next("--tag")?,
             "--skip-insert" => a.skip_insert = true,
             "--keep-data" => a.keep_data = true,
+            "--auth-key" => a.auth_key = true,
             "--mixed" => a.mixed = true,
             // Cargo appends this for `cargo bench`; harness=false does not consume it.
             "--bench" => {}
@@ -226,6 +235,7 @@ fn print_help() {
          --tag NAME             suffix for output filenames\n\
          --skip-insert          skip insert/recover, use --data-dir\n\
          --keep-data            keep the temporary data dir\n\
+         --auth-key             use security.mode=auth_key on the TCP benchmark server\n\
          --help                 show this help\n"
     );
 }
@@ -760,6 +770,26 @@ fn start_tcp_server(
 ) -> (u16, std::thread::JoinHandle<()>) {
     use liven::config::{AppConfig, LimitsConfig, SecurityConfig, ServerConfig, StorageConfig};
     let port = free_port();
+    let security = if args.auth_key {
+        SecurityConfig {
+            mode: "auth_key".to_string(),
+            auth_key: Some(liven::config::AuthKeyConfig {
+                system_stream: "auth_keys".to_string(),
+                allow_local_auto_generation: false,
+            }),
+            master_key: Some(BENCH_AUTH_RAW_KEY.to_string()),
+            encryption: Default::default(),
+            ztna: None,
+        }
+    } else {
+        SecurityConfig {
+            mode: "none".to_string(),
+            auth_key: None,
+            master_key: None,
+            encryption: Default::default(),
+            ztna: None,
+        }
+    };
     let config = AppConfig {
         version: env!("CARGO_PKG_VERSION").to_string(),
         server: ServerConfig {
@@ -797,13 +827,7 @@ fn start_tcp_server(
             index_high_water_percent: 90,
             scan_threads: 0,
         },
-        security: SecurityConfig {
-            mode: "none".to_string(),
-            auth_key: None,
-            master_key: None,
-            encryption: Default::default(),
-            ztna: None,
-        },
+        security,
 
         retention: Default::default(),
         integrity: Default::default(),
@@ -839,9 +863,14 @@ async fn run_tcp_reads_once(
     use futures_util::future::join_all;
     use liven::client::LivenClient;
 
+    let (auth_mode, auth_token) = if args.auth_key {
+        ("auth_key", BENCH_AUTH_RAW_KEY)
+    } else {
+        ("none", "bench")
+    };
     let mut connected = Vec::with_capacity(clients);
     for _ in 0..clients {
-        let client = LivenClient::connect_with_auth_mode(addr, "bench", "none")
+        let client = LivenClient::connect_with_auth_mode(addr, auth_token, auth_mode)
             .await
             .expect("connect client");
         connected.push(client);
@@ -1074,10 +1103,15 @@ async fn run_tcp_mixed(
     use futures_util::future::join_all;
     use liven::client::LivenClient;
 
+    let (auth_mode, auth_token) = if args.auth_key {
+        ("auth_key", BENCH_AUTH_RAW_KEY)
+    } else {
+        ("none", "bench")
+    };
     let mut connected = Vec::with_capacity(clients);
     for _ in 0..clients {
         connected.push(
-            LivenClient::connect_with_auth_mode(addr, "bench", "none")
+            LivenClient::connect_with_auth_mode(addr, auth_token, auth_mode)
                 .await
                 .expect("connect client"),
         );

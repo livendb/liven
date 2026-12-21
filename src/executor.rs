@@ -1088,24 +1088,38 @@ pub fn enrich_record(
     }
 }
 
-fn extract_unique_key_from_pipeline(stages: &[PipelineStage]) -> Option<String> {
-    for stage in stages {
+fn extract_unique_key_from_pipeline(stages: &[PipelineStage]) -> Option<&str> {
+    extract_key_source(stages).map(|(key, _)| key)
+}
+
+/// Returns a key-equality constraint and the stage it came from. The key can
+/// only be pushed down to a point lookup before any stage whose result depends
+/// on the whole record set or that can synthesize records with different keys.
+fn extract_key_source(stages: &[PipelineStage]) -> Option<(&str, usize)> {
+    for (idx, stage) in stages.iter().enumerate() {
         match stage {
-            PipelineStage::Get { key } => {
-                return Some(key.clone());
-            }
+            PipelineStage::Get { key } => return Some((key.as_str(), idx)),
             PipelineStage::Filter { expr } => {
                 if let Some(key) = extract_key_from_filter(expr) {
-                    return Some(key);
+                    return Some((key, idx));
                 }
             }
+            PipelineStage::Count
+            | PipelineStage::Group { .. }
+            | PipelineStage::Window { .. }
+            | PipelineStage::Sequence { .. }
+            | PipelineStage::Limit { .. }
+            | PipelineStage::Page { .. }
+            | PipelineStage::PageCursor { .. }
+            | PipelineStage::Distinct { .. }
+            | PipelineStage::VectorSearch { .. } => return None,
             _ => {}
         }
     }
     None
 }
 
-fn extract_key_from_filter(expr: &FilterExpr) -> Option<String> {
+fn extract_key_from_filter(expr: &FilterExpr) -> Option<&str> {
     match expr {
         FilterExpr::Simple {
             field,
@@ -1116,7 +1130,7 @@ fn extract_key_from_filter(expr: &FilterExpr) -> Option<String> {
                 && *operator == Op::Eq
                 && let DataValue::String(k) = value
             {
-                return Some(k.clone());
+                return Some(k.as_str());
             }
             None
         }
@@ -1772,6 +1786,17 @@ fn is_key_equality_filter(expr: &FilterExpr) -> bool {
     }
 }
 
+fn is_exact_key_equality_filter(expr: &FilterExpr) -> bool {
+    matches!(
+        expr,
+        FilterExpr::Simple {
+            field,
+            operator,
+            value,
+        } if field == "key" && *operator == Op::Eq && matches!(value, DataValue::String(_))
+    )
+}
+
 /// Check if a filter expression is a time-range comparison on the `timestamp` field.
 /// Returns Some((start_ms, end_ms)) if the filter is a simple time range.
 fn extract_time_range_filter(expr: &FilterExpr) -> Option<(i64, i64)> {
@@ -1861,7 +1886,7 @@ fn execute_query_visible(
                 return Ok(Vec::new());
             }
             if let Some(PipelineStage::From { stream_name }) = stages.first()
-                && !engine.list_streams().contains(stream_name)
+                && !engine.stream_exists_ns(&[], stream_name)
             {
                 return Err(LivenError::Query(format!(
                     "Stream '{}' does not exist",
@@ -1930,7 +1955,7 @@ fn execute_query_visible(
             if history && let Some(PipelineStage::From { stream_name }) = stages.first() {
                 if let Some(key) = extract_unique_key_from_pipeline(stages) {
                     let mut records =
-                        engine.scan_history_stream_key(stream_name, &key, usize::MAX)?;
+                        engine.scan_history_stream_key(stream_name, key, usize::MAX)?;
                     try_apply_pipeline_stages_to_vec_inner(&mut records, engine, stages, cancel)?;
                     return if cancel_requested(cancel) {
                         Ok(Vec::new())
@@ -1953,7 +1978,7 @@ fn execute_query_visible(
                     };
                 }
             }
-            if !history && let Some(key) = extract_unique_key_from_pipeline(stages) {
+            if !history && let Some((key, key_stage)) = extract_key_source(stages) {
                 let stream_name =
                     if let Some(PipelineStage::From { stream_name: sn }) = stages.first() {
                         sn
@@ -1962,26 +1987,28 @@ fn execute_query_visible(
                             "Pipeline must start with from()".to_string(),
                         ));
                     };
-                let mut records = match engine.get(stream_name, &key)? {
+                let mut records = match engine.get(stream_name, key)? {
                     Some(record) => vec![record],
                     None => vec![],
                 };
-                // Skip the From and Get/key-filter stages since they are already satisfied.
-                // Apply only the remaining stages (Limit, Map, Sort, Count, etc.)
-                let remaining: Vec<&PipelineStage> = stages
-                    .iter()
-                    .filter(|s| {
-                        !matches!(s, PipelineStage::From { .. })
-                            && !matches!(s, PipelineStage::Get { .. })
-                    })
-                    .collect();
-                let remaining_refs: Vec<PipelineStage> = remaining.into_iter().cloned().collect();
-                try_apply_pipeline_stages_to_vec_inner(
-                    &mut records,
-                    engine,
-                    &remaining_refs,
-                    cancel,
-                )?;
+                // Only the leading From and the exact key restriction that drove
+                // the point lookup are redundant. Compound filters, later Get or
+                // key filters, and all transformations must still run in order.
+                let skip_key_stage = matches!(&stages[key_stage], PipelineStage::Get { .. })
+                    || matches!(
+                        &stages[key_stage],
+                        PipelineStage::Filter { expr } if is_exact_key_equality_filter(expr)
+                    );
+                let remaining = stages.iter().enumerate().filter_map(|(idx, s)| {
+                    if idx == 0 && matches!(s, PipelineStage::From { .. }) {
+                        return None;
+                    }
+                    if idx == key_stage && skip_key_stage {
+                        return None;
+                    }
+                    Some(s)
+                });
+                try_apply_pipeline_stages_iter(&mut records, engine, remaining, cancel)?;
                 return if cancel_requested(cancel) {
                     Ok(Vec::new())
                 } else {
@@ -2155,7 +2182,7 @@ fn execute_query_visible(
             // Validate key length at parse layer
             validate_key_length(key, engine.max_key_bytes)?;
 
-            if !engine.list_streams().contains(stream_name) {
+            if !engine.stream_exists_ns(&[], stream_name) {
                 return Err(LivenError::Query(format!(
                     "Stream '{}' does not exist",
                     stream_name
@@ -2265,7 +2292,7 @@ fn execute_query_visible(
             // Validate key length at parse layer
             validate_key_length(key, engine.max_key_bytes)?;
 
-            if !engine.list_streams().contains(stream_name) {
+            if !engine.stream_exists_ns(&[], stream_name) {
                 return Err(LivenError::Query(format!(
                     "Stream '{}' does not exist",
                     stream_name
@@ -2301,7 +2328,7 @@ fn execute_query_visible(
         }
         Query::Empty { stream_name } => {
             let _guard = engine.lock_stream_writes(&[], stream_name);
-            if !engine.list_streams().contains(stream_name) {
+            if !engine.stream_exists_ns(&[], stream_name) {
                 return Err(LivenError::Query(format!(
                     "Stream '{}' does not exist",
                     stream_name
@@ -2332,7 +2359,7 @@ fn execute_query_visible(
         }
         Query::Drop { stream_name } => {
             let _guard = engine.lock_stream_writes(&[], stream_name);
-            if !engine.list_streams().contains(stream_name) {
+            if !engine.stream_exists_ns(&[], stream_name) {
                 return Err(LivenError::Query(format!(
                     "Stream '{}' does not exist",
                     stream_name
@@ -2380,7 +2407,7 @@ fn execute_query_visible(
                     "Pipeline query must start with a from() stage".to_string(),
                 ));
             };
-            if !engine.list_streams().contains(&stream_name) {
+            if !engine.stream_exists_ns(&[], &stream_name) {
                 return Err(LivenError::Query(format!(
                     "Stream '{}' does not exist",
                     stream_name
@@ -2437,7 +2464,7 @@ fn execute_query_visible(
                     "Pipeline query must start with a from() stage".to_string(),
                 ));
             };
-            if !engine.list_streams().contains(&stream_name) {
+            if !engine.stream_exists_ns(&[], &stream_name) {
                 return Err(LivenError::Query(format!(
                     "Stream '{}' does not exist",
                     stream_name
@@ -2448,11 +2475,12 @@ fn execute_query_visible(
 
             // Check if there is an index-assisted unique key constraint
             if let Some(key) = extract_unique_key_from_pipeline(pipeline) {
-                if let Some(record) = engine.get(&stream_name, &key)? {
+                if let Some(record) = engine.get(&stream_name, key)? {
                     let mut single_rec_vec = vec![record];
                     try_apply_pipeline_stages_to_vec(&mut single_rec_vec, engine, pipeline)?;
                     if !single_rec_vec.is_empty() {
-                        let _ = engine.append_tombstone_batch(&stream_name, &[key])?;
+                        let keys = [key.to_string()];
+                        let _ = engine.append_tombstone_batch(&stream_name, &keys)?;
                         affected_rows = 1;
                     }
                 }
@@ -2620,7 +2648,7 @@ fn execute_query_visible(
                 return Ok(Vec::new());
             }
             if let Some(PipelineStage::From { stream_name }) = pipeline.first()
-                && !engine.list_streams().contains(stream_name)
+                && !engine.stream_exists_ns(&[], stream_name)
             {
                 return Err(LivenError::Query(format!(
                     "Stream '{}' does not exist",
@@ -2736,6 +2764,18 @@ fn try_apply_pipeline_stages_to_vec_inner(
     stages: &[PipelineStage],
     cancel: Option<&AtomicBool>,
 ) -> crate::error::Result<()> {
+    try_apply_pipeline_stages_iter(records, engine, stages.iter(), cancel)
+}
+
+fn try_apply_pipeline_stages_iter<'a, I>(
+    records: &mut Vec<Record>,
+    engine: &StorageEngine,
+    stages: I,
+    cancel: Option<&AtomicBool>,
+) -> crate::error::Result<()>
+where
+    I: IntoIterator<Item = &'a PipelineStage>,
+{
     for stage in stages {
         if cancel_requested(cancel) {
             records.clear();
@@ -3593,6 +3633,50 @@ mod cancel_tests {
         }));
         assert!(!query_is_mutation(&parse(r#"from("s") | get("k")"#)));
         assert!(!query_is_mutation(&Query::ListStreams));
+    }
+
+    #[test]
+    fn point_lookup_fast_path_preserves_multiple_keys_and_stage_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            StorageOptions::new(dir.path())
+                .max_index_ram_bytes(64 * 1024 * 1024)
+                .snapshot_interval_secs(0)
+                .open()
+                .unwrap(),
+        );
+        engine
+            .append("s", "a", DataValue::String(r#"{"n":1}"#.to_string()), false)
+            .unwrap();
+        engine
+            .append("s", "b", DataValue::String(r#"{"n":2}"#.to_string()), false)
+            .unwrap();
+
+        let run = |q: &str| execute_query(&engine, &parse_query(q).unwrap()).unwrap();
+
+        assert!(run(r#"from("s") | get("a") | get("b")"#).is_empty());
+        assert!(run(r#"from("s") | filter(key == "a") | filter(key == "b")"#).is_empty());
+        assert!(run(r#"from("s") | get("a") | get("a")"#).len() == 1);
+        assert!(run(r#"from("s") | filter(key == "a") | get("a")"#).len() == 1);
+        assert!(run(r#"from("s") | filter(n == 1) | filter(key == "a")"#).len() == 1);
+
+        let count = run(r#"from("s") | count() | get("count")"#);
+        assert_eq!(count.len(), 1);
+        assert_eq!(count[0].key.as_str(), "count");
+        assert_eq!(count[0].value, DataValue::UInt(2));
+
+        assert!(run(r#"from("s") | limit(1) | get("b")"#).is_empty());
+        let first = run(r#"from("s") | limit(1) | get("a")"#);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].key.as_str(), "a");
+
+        let counted = run(r#"from("s") | get("a") | count()"#);
+        assert_eq!(counted.len(), 1);
+        assert_eq!(counted[0].value, DataValue::UInt(1));
+
+        assert!(run(r#"from("s") | get("missing")"#).is_empty());
+        assert!(run(r#"from("s") | filter(key == "missing")"#).is_empty());
+        assert!(parse_query(r#"from("s") | get("a") | get("b")"#).is_ok());
     }
 
     #[test]

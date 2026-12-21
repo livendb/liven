@@ -998,7 +998,7 @@ pub struct StorageEngine {
     active_size: Arc<Mutex<u64>>,
     pub(crate) skipmap: Arc<SkipMap<IndexKey, LogPointer>>,
     broadcast_tx: broadcast::Sender<Record>,
-    file_handles: Arc<Mutex<HashMap<u64, Arc<File>>>>,
+    file_handles: Arc<RwLock<HashMap<u64, Arc<File>>>>,
     ring_buffer: ring_buffer::LogRingBuffer,
     #[allow(dead_code)]
     sync_mode: String,
@@ -2171,7 +2171,7 @@ impl StorageEngine {
         let active_file = Arc::new(Mutex::new(None));
         let active_size = Arc::new(Mutex::new(0));
         let skipmap = Arc::new(SkipMap::new());
-        let file_handles = Arc::new(Mutex::new(HashMap::new()));
+        let file_handles = Arc::new(RwLock::new(HashMap::new()));
         let is_running = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
@@ -2644,7 +2644,7 @@ impl StorageEngine {
         let skipmap = Arc::new(SkipMap::new());
         let index_ram_bytes = Arc::new(AtomicU64::new(0));
         let streams_set = Arc::new(Mutex::new(HashSet::new()));
-        let file_handles = Arc::new(Mutex::new(HashMap::new()));
+        let file_handles = Arc::new(RwLock::new(HashMap::new()));
         let timestamp_indexes = Arc::new(Mutex::new(HashMap::new()));
         let history_segments = Arc::new(RwLock::new(HashMap::new()));
         let derived_watermark = Arc::new(AtomicU64::new(0));
@@ -2794,7 +2794,11 @@ impl StorageEngine {
     }
 
     fn get_or_load_file_handle(&self, segment_id: u64) -> crate::error::Result<Arc<File>> {
-        let mut handles_guard = self.file_handles.lock().unwrap();
+        if let Some(file_ref) = self.file_handles.read().unwrap().get(&segment_id).cloned() {
+            return Ok(file_ref);
+        }
+
+        let mut handles_guard = self.file_handles.write().unwrap();
         if let Some(file_ref) = handles_guard.get(&segment_id) {
             return Ok(file_ref.clone());
         }
@@ -6036,6 +6040,15 @@ impl StorageEngine {
         self.list_streams_ns(&[])
     }
 
+    /// True when `stream_name` exists in `namespace`, without materializing
+    /// the stream-name list.
+    pub(crate) fn stream_exists_ns(&self, namespace: &[String], stream_name: &str) -> bool {
+        let Ok(prefix) = IndexKey::stream_prefix(namespace, stream_name) else {
+            return false;
+        };
+        self.streams_set.lock().unwrap().contains(&prefix)
+    }
+
     /// Lists all streams in `namespace`, decoding them from the stream-prefix set.
     pub(crate) fn list_streams_ns(&self, namespace: &[String]) -> Vec<String> {
         let Ok(ns_prefix) = IndexKey::namespace_prefix(namespace) else {
@@ -7751,7 +7764,7 @@ impl StorageEngine {
 
         // Remove inactive file handles from the cache first to prevent Windows sharing violations!
         {
-            let mut handles_guard = self.file_handles.lock().unwrap();
+            let mut handles_guard = self.file_handles.write().unwrap();
             for (segment_id, _) in &inactive_segments {
                 handles_guard.remove(segment_id);
             }
@@ -8922,7 +8935,7 @@ fn run_flusher_loop(
     active_size: Arc<Mutex<u64>>,
     skipmap: Arc<SkipMap<IndexKey, LogPointer>>,
     broadcast_tx: broadcast::Sender<Record>,
-    file_handles: Arc<Mutex<HashMap<u64, Arc<File>>>>,
+    file_handles: Arc<RwLock<HashMap<u64, Arc<File>>>>,
     sync_mode: String,
     is_running: Arc<std::sync::atomic::AtomicBool>,
     failed: Arc<std::sync::atomic::AtomicBool>,
@@ -9085,7 +9098,7 @@ fn execute_batch_append(
     active_size: &Arc<Mutex<u64>>,
     skipmap: &Arc<SkipMap<IndexKey, LogPointer>>,
     broadcast_tx: &broadcast::Sender<Record>,
-    file_handles: &Arc<Mutex<HashMap<u64, Arc<File>>>>,
+    file_handles: &Arc<RwLock<HashMap<u64, Arc<File>>>>,
     sync_mode: &str,
     failed: &Arc<std::sync::atomic::AtomicBool>,
     index_ram_bytes: &Arc<AtomicU64>,
@@ -10337,7 +10350,7 @@ fn execute_batch_append(
     }
     current_sequence_id.store(current_seq, Ordering::SeqCst);
 
-    let mut handles_guard = file_handles.lock().unwrap();
+    let mut handles_guard = file_handles.write().unwrap();
     handles_guard.remove(&segment_id);
 
     // Return the pre-allocated frame buffer to the thread-local for reuse
@@ -10787,7 +10800,7 @@ impl StorageEngine {
     }
 
     pub fn active_handles_count(&self) -> usize {
-        self.file_handles.lock().unwrap().len()
+        self.file_handles.read().unwrap().len()
     }
 
     /// Sets the fallback max-age for streams without an explicit policy.
@@ -10945,7 +10958,7 @@ impl StorageEngine {
                 report.deleted_keys += 1;
             }
 
-            self.file_handles.lock().unwrap().remove(&segment_id);
+            self.file_handles.write().unwrap().remove(&segment_id);
             pl_unlink(&path);
             fs::remove_file(&path).map_err(LivenError::Io)?;
             self.remove_history_metas(&[segment_id]);
@@ -11409,7 +11422,7 @@ mod ack_tests {
         let size = Arc::new(Mutex::new(0u64));
         let skipmap = Arc::new(SkipMap::new());
         let (broadcast_tx, _) = broadcast::channel(16);
-        let handles = Arc::new(Mutex::new(HashMap::new()));
+        let handles = Arc::new(RwLock::new(HashMap::new()));
         let failed = Arc::new(AtomicBool::new(false));
         let index_ram = Arc::new(AtomicU64::new(0));
         let high_water = Arc::new(AtomicBool::new(false));
@@ -12154,5 +12167,132 @@ mod snapshot_v3_tests {
         let engine = options(dir.path(), 1024 * 1024).open().unwrap();
         assert!(engine.loaded_snapshot_watermark().is_some());
         assert!(engine.get("s", "k1").unwrap().is_some());
+    }
+}
+
+#[cfg(test)]
+mod stream_registry_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn engine(dir: &Path) -> StorageEngine {
+        StorageOptions::new(dir)
+            .max_index_ram_bytes(64 * 1024 * 1024)
+            .snapshot_interval_secs(0)
+            .open()
+            .unwrap()
+    }
+
+    #[test]
+    fn stream_exists_ns_matches_namespace_listing() {
+        let dir = tempdir().unwrap();
+        let e = engine(dir.path());
+        let default: Vec<String> = Vec::new();
+        let nested = vec!["org".to_string(), "team".to_string()];
+        let other = vec!["other".to_string()];
+
+        assert!(!e.stream_exists_ns(&[], "s"));
+        assert!(e.list_streams_ns(&[]).is_empty());
+
+        e.append_ns(&[], "s", "k", DataValue::Null, false).unwrap();
+        e.append_ns(&nested, "s", "k", DataValue::Null, false)
+            .unwrap();
+        e.append_ns(&other, "s", "k", DataValue::Null, false)
+            .unwrap();
+        assert!(e.stream_exists_ns(&[], "s"));
+        assert!(e.stream_exists_ns(&nested, "s"));
+        assert!(e.stream_exists_ns(&other, "s"));
+        assert!(!e.stream_exists_ns(&[], "s2"));
+        assert!(!e.stream_exists_ns(&nested, "s2"));
+
+        // A stream existing only in a nested namespace is invisible elsewhere.
+        e.append_ns(&nested, "only_nested", "k", DataValue::Null, false)
+            .unwrap();
+        assert!(e.stream_exists_ns(&nested, "only_nested"));
+        assert!(!e.stream_exists_ns(&[], "only_nested"));
+        assert!(!e.stream_exists_ns(&other, "only_nested"));
+
+        // Empty (all-tombstone) streams remain registered.
+        e.append_ns(&[], "empty", "k", DataValue::Null, true)
+            .unwrap();
+        assert!(e.stream_exists_ns(&[], "empty"));
+
+        // Dropped streams vanish and recreated ones reappear.
+        e.remove_stream_ns(&[], "s");
+        assert!(!e.stream_exists_ns(&[], "s"));
+        e.append_ns(&[], "s", "k", DataValue::Null, false).unwrap();
+        assert!(e.stream_exists_ns(&[], "s"));
+
+        // Invalid input matches list_streams_ns (which returns empty).
+        let too_deep: Vec<String> = (0..=crate::storage::key::MAX_NAMESPACE_DEPTH)
+            .map(|i| format!("n{i}"))
+            .collect();
+        assert!(!e.stream_exists_ns(&too_deep, "s"));
+        assert!(e.list_streams_ns(&too_deep).is_empty());
+        let too_long = "x".repeat(crate::storage::key::MAX_ENCODED_COMPONENT_BYTES + 1);
+        assert!(!e.stream_exists_ns(&[], &too_long));
+        assert!(!e.stream_exists_ns(&nested, &too_long));
+
+        // The registered auth stream uses the same registry lookup; query-layer
+        // authorization remains the access-control gate.
+        let auth = crate::security::AUTH_SYSTEM_STREAM;
+        e.append_ns(&[], auth, "admin", DataValue::Null, false)
+            .unwrap();
+        assert!(e.stream_exists_ns(&[], auth));
+        assert!(e.list_streams_ns(&[]).contains(&auth.to_string()));
+
+        for ns in [default, nested, other] {
+            let listed = e.list_streams_ns(&ns);
+            for name in ["s", "s2", "only_nested", "empty", auth] {
+                assert_eq!(
+                    e.stream_exists_ns(&ns, name),
+                    listed.iter().any(|x| x == name),
+                    "mismatch for namespace {ns:?} stream {name:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stream_exists_ns_is_isolated_across_concurrent_namespaces() {
+        let dir = tempdir().unwrap();
+        let e = Arc::new(engine(dir.path()));
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let e = e.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let ns = vec![format!("ns{t}")];
+                barrier.wait();
+                for i in 0..50 {
+                    let stream = format!("s{i}");
+                    e.append_ns(&ns, &stream, "k", DataValue::Null, false)
+                        .unwrap();
+                    assert!(e.stream_exists_ns(&ns, &stream));
+                }
+                barrier.wait();
+                for i in 0..50 {
+                    let stream = format!("s{i}");
+                    e.remove_stream_ns(&ns, &stream);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        for t in 0..4 {
+            let ns = vec![format!("ns{t}")];
+            for i in 0..50 {
+                assert!(!e.stream_exists_ns(&ns, &format!("s{i}")));
+            }
+        }
+
+        let a = vec!["a".to_string()];
+        let b = vec!["b".to_string()];
+        e.append_ns(&a, "shared", "k", DataValue::Null, false)
+            .unwrap();
+        assert!(e.stream_exists_ns(&a, "shared"));
+        assert!(!e.stream_exists_ns(&b, "shared"));
     }
 }

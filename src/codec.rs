@@ -201,15 +201,25 @@ impl Encoder<LivenFrame> for LivenCodec {
                 }
             }
             other => {
-                let serialized = rmp_serde::to_vec(&other)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                let payload_len = 1 + serialized.len();
-                check_encodable(payload_len)?;
-                dst.reserve(5 + payload_len);
-                dst.extend_from_slice(&[0x01]);
-                dst.extend_from_slice(&(payload_len as u32).to_be_bytes());
-                dst.extend_from_slice(&[0x02]);
-                dst.extend_from_slice(&serialized);
+                let start = dst.len();
+                dst.reserve(6 + 256);
+                // Version byte + payload length placeholder + discriminator.
+                dst.extend_from_slice(&[0x01, 0, 0, 0, 0, 0x02]);
+                let result = {
+                    let mut writer = (&mut *dst).writer();
+                    rmp_serde::encode::write(&mut writer, &other)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+                };
+                if let Err(e) = result {
+                    dst.truncate(start);
+                    return Err(e);
+                }
+                let payload_len = dst.len() - start - 5;
+                if let Err(e) = check_encodable(payload_len) {
+                    dst.truncate(start);
+                    return Err(e);
+                }
+                dst[start + 1..start + 5].copy_from_slice(&(payload_len as u32).to_be_bytes());
             }
         }
         Ok(())
@@ -237,5 +247,72 @@ impl Encoder<&str> for LivenCodec {
 
     fn encode(&mut self, item: &str, dst: &mut BytesMut) -> Result<(), Self::Error> {
         self.encode(LivenFrame::Query(item.to_string()), dst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::DataValue;
+
+    #[test]
+    fn serde_frames_match_the_legacy_messagepack_wire_format() {
+        let record = Record {
+            sequence_id: 7,
+            timestamp: 123456789,
+            type_tag: 5,
+            flags: 1,
+            namespace: Vec::new(),
+            stream_name: "bench".to_string(),
+            key: crate::storage::key::StreamKey::from_str("k1").unwrap(),
+            value: DataValue::String("value".to_string()),
+        };
+        let frames = vec![
+            LivenFrame::Query("status()".to_string()),
+            LivenFrame::Records(vec![record]),
+            LivenFrame::Connect {
+                client_id: "client-1".to_string(),
+                protocol_version: Some(1),
+            },
+            LivenFrame::Ok,
+            LivenFrame::Err("boom".to_string()),
+        ];
+        let mut codec = LivenCodec::default();
+        let mut expected_all = Vec::new();
+        let mut actual_all = BytesMut::new();
+        for frame in frames {
+            let payload = rmp_serde::to_vec(&frame).unwrap();
+            let mut expected = Vec::new();
+            expected.push(PROTOCOL_V1);
+            expected.extend_from_slice(&((payload.len() + 1) as u32).to_be_bytes());
+            expected.push(0x02);
+            expected.extend_from_slice(&payload);
+
+            let mut buf = BytesMut::new();
+            codec.encode(frame.clone(), &mut buf).unwrap();
+            assert_eq!(&buf[..], &expected[..]);
+            codec.encode(frame, &mut actual_all).unwrap();
+            expected_all.extend_from_slice(&expected);
+        }
+        // Multiple frames appended to one buffer keep prior frames intact.
+        assert_eq!(&actual_all[..], &expected_all[..]);
+        let mut decoded = bytes::BytesMut::from(&actual_all[..]);
+        let mut decoded_frames = Vec::new();
+        let mut decoder = LivenCodec::default();
+        while !decoded.is_empty() {
+            let frame = decoder.decode(&mut decoded).unwrap().unwrap();
+            if let LivenFrame::Connect {
+                client_id,
+                protocol_version,
+            } = &frame
+            {
+                assert_eq!(client_id, "client-1");
+                assert_eq!(*protocol_version, Some(1));
+                decoded_frames.push("connect".to_string());
+                continue;
+            }
+            decoded_frames.push(format!("{frame:?}"));
+        }
+        assert_eq!(decoded_frames.len(), 5);
     }
 }
