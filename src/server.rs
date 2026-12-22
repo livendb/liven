@@ -2,10 +2,10 @@
 use crate::codec::{LivenCodec, LivenFrame};
 use crate::error::{LivenError, WireError};
 use crate::executor::{
-    EngineBlockingGuard, apply_pipeline_stages_to_vec, execute_query_for_access_cancellable,
-    execute_query_stream_for_access,
+    EngineBlockingGuard, execute_query_for_access_cancellable, execute_query_stream_for_access,
+    try_apply_pipeline_stages_to_vec, validate_live_pipeline,
 };
-use crate::parser::{parse_pipeline, parse_query};
+use crate::parser::parse_query;
 use crate::security::{AccessPolicy, StreamRule};
 use crate::storage::StorageEngine;
 use crate::types::{DataValue, ExportFormat, PipelineStage, Query, Record};
@@ -1334,33 +1334,23 @@ pub async fn run_server(
                                     }
 
                                     let query_trimmed = query_str.trim();
-                                    let is_listen = query_trimmed.ends_with(").listen()")
-                                        || query_trimmed.ends_with("').listen()");
-
-                                    if is_listen {
-                                        // Strip .listen() suffix to get the pipeline query
-                                        let pipeline_str =
-                                            &query_trimmed[..query_trimmed.len() - ".listen()".len()];
+                                    let parsed_query = parse_query(&query_str);
+                                    if let Ok(Query::Listen { pipeline: pipeline_stages }) = parsed_query {
+                                        if let Err(e) = validate_live_pipeline(&pipeline_stages) {
+                                            let err = WireError::from_liven(&e);
+                                            let _ = writer
+                                                .send(crate::codec::LivenFrame::Err(err.into_message()))
+                                                .await;
+                                            continue;
+                                        }
                                         let engine_listen = engine_client.clone();
-                                        let pipeline_stages = match parse_pipeline(pipeline_str) {
-                                            Ok(stages) => stages,
-                                            Err(e) => {
-                                                let err = WireError::new(
-                                                    "parse_error",
-                                                    format!("Listen query parse error: {}", e),
-                                                );
-                                                let _ = writer
-                                                    .send(crate::codec::LivenFrame::Err(err.into_message()))
-                                                    .await;
-                                                break;
-                                            }
-                                        };
                                         // Historical replay can be large; keep it
                                         // off the connection future and cancel the scan
                                         // cooperatively if the client disconnects.
                                         let replay_engine = engine_client.clone();
                                         let replay_pipeline = pipeline_stages.clone();
                                         let replay_access = access.clone();
+                                        let replay_tags = allowed_tags.clone();
                                         let query_permit = match state.query_gate.clone().try_acquire_owned() {
                                             Ok(permit) => permit,
                                             Err(tokio::sync::TryAcquireError::NoPermits) => {
@@ -1407,11 +1397,12 @@ pub async fn run_server(
                                             if cancel.load(Ordering::Relaxed) {
                                                 return Ok(Vec::new());
                                             }
-                                            execute_query_for_access_cancellable(
+                                            crate::executor::replay_live_pipeline(
                                                 &replay_engine,
-                                                &Query::Listen { pipeline: replay_pipeline },
-                                                &replay_access,
-                                                &cancel,
+                                                &replay_pipeline,
+                                                Some(&replay_access),
+                                                &replay_tags,
+                                                Some(&cancel),
                                             )
                                         });
                                         let replay = tokio::select! {
@@ -1440,14 +1431,11 @@ pub async fn run_server(
                                                 continue;
                                             }
                                         };
-                                        let filtered: Vec<Record> = records.into_iter().filter(|rec| {
-                                            allowed_tags.is_empty() || allowed_tags.contains(&(rec.type_tag as u32))
-                                        }).collect();
-                                        if !filtered.is_empty() {
+                                        if !records.is_empty() {
                                             let sent = tokio::select! {
                                                 biased;
                                                 _ = &mut close_rx_fused => false,
-                                                res = writer.send(crate::codec::LivenFrame::Records(filtered)) => res.is_ok(),
+                                                res = writer.send(crate::codec::LivenFrame::Records(records)) => res.is_ok(),
                                             };
                                             if !sent {
                                                 break;
@@ -1468,14 +1456,20 @@ pub async fn run_server(
                                                 rec_res = rx.recv() => {
                                                     match rec_res {
                                                         Ok(record) => {
-                                                            if access.is_protected_stream(&record.stream_name) {
+                                                            if !record.namespace.is_empty()
+                                                                || !access.allows_stream(&record.stream_name, crate::security::CAP_READ)
+                                                                || (!allowed_tags.is_empty() && !allowed_tags.contains(&(record.type_tag as u32)))
+                                                            {
                                                                 continue;
                                                             }
                                                             let mut vec = vec![record];
-                                                            apply_pipeline_stages_to_vec(&mut vec, &engine_listen, &pipeline_stages);
-                                                            if !vec.is_empty() {
-                                                                let is_tag_allowed = allowed_tags.is_empty() || allowed_tags.contains(&(vec[0].type_tag as u32));
-                                                                if is_tag_allowed {
+                                                            match try_apply_pipeline_stages_to_vec(
+                                                                &mut vec,
+                                                                &engine_listen,
+                                                                &pipeline_stages,
+                                                            ) {
+                                                                Ok(()) if vec.is_empty() => continue,
+                                                                Ok(()) => {
                                                                     let sent = tokio::select! {
                                                                         biased;
                                                                         _ = &mut close_rx_fused => false,
@@ -1484,6 +1478,16 @@ pub async fn run_server(
                                                                     if !sent {
                                                                         break 'listen;
                                                                     }
+                                                                }
+                                                                Err(e) => {
+                                                                    drop(rx);
+                                                                    let err = WireError::from_liven(&e);
+                                                                    tokio::select! {
+                                                                        biased;
+                                                                        _ = &mut close_rx_fused => {},
+                                                                        _ = writer.send(crate::codec::LivenFrame::Err(err.into_message())) => {},
+                                                                    }
+                                                                    break 'listen;
                                                                 }
                                                             }
                                                         }
@@ -1520,7 +1524,8 @@ pub async fn run_server(
                                                 rec_res = rx.recv() => {
                                                     match rec_res {
                                                         Ok(record) => {
-                                                            if (record.stream_name == stream_name || stream_name == "*")
+                                                            if record.namespace.is_empty()
+                                                                && (record.stream_name == stream_name || stream_name == "*")
                                                                 && !access.is_protected_stream(&record.stream_name)
                                                             {
                                                                 let is_tag_allowed = allowed_tags.is_empty() || allowed_tags.contains(&(record.type_tag as u32));
@@ -1544,7 +1549,7 @@ pub async fn run_server(
                                         }
                                         break;
                                     } else {
-                                        let query = match parse_query(&query_str) {
+                                        let query = match parsed_query {
                                             Ok(query) => query,
                                             Err(e) => {
                                                 let err =
@@ -2136,7 +2141,8 @@ async fn handle_socket(
                 loop {
                     match rx.recv().await {
                         Ok(record) => {
-                            if (record.stream_name == stream_name || stream_name == "*")
+                            if record.namespace.is_empty()
+                                && (record.stream_name == stream_name || stream_name == "*")
                                 && !query_access.is_protected_stream(&record.stream_name)
                             {
                                 let resp = WsResponse::QueryResult { data: record };
@@ -2154,23 +2160,23 @@ async fn handle_socket(
                 }
             } else {
                 match parse_query(&query_str) {
-                    Ok(Query::Listen { pipeline }) => {
-                        let Ok((permits, _waited)) =
-                            acquire_blocking_permits(&blocking_gate, Some(&query_gate)).await
-                        else {
-                            continue;
-                        };
-                        let cancel = Arc::new(AtomicBool::new(false));
-                        let cancel_guard = CancelGuard::new(cancel.clone());
-                        let stream = execute_query_stream_for_access(
-                            engine_query.clone(),
-                            pipeline,
-                            query_access.clone(),
-                            permits.into_vec(),
-                            cancel,
-                        )
+                    Ok(Query::Listen { pipeline } | Query::Pipeline(pipeline)) => {
+                        let stream = async {
+                            validate_live_pipeline(&pipeline)?;
+                            let (permits, _) =
+                                acquire_blocking_permits(&blocking_gate, Some(&query_gate)).await?;
+                            let cancel = Arc::new(AtomicBool::new(false));
+                            let _cancel_guard = CancelGuard::new(cancel.clone());
+                            execute_query_stream_for_access(
+                                engine_query.clone(),
+                                pipeline,
+                                query_access,
+                                permits.into_vec(),
+                                cancel,
+                            )
+                            .await
+                        }
                         .await;
-                        drop(cancel_guard);
                         let stream = match stream {
                             Ok(stream) => stream,
                             Err(e) => {
@@ -2187,11 +2193,28 @@ async fn handle_socket(
                             }
                         };
                         let mut stream = Box::pin(stream);
-                        while let Some(record) = stream.next().await {
-                            let resp = WsResponse::QueryResult { data: record };
-                            if let Ok(msg_str) = serde_json::to_string(&resp) {
-                                let mut sender_guard = sender_for_query.lock().await;
-                                if sender_guard.send(Message::Text(msg_str)).await.is_err() {
+                        while let Some(item) = stream.next().await {
+                            match item {
+                                Ok(record) => {
+                                    let resp = WsResponse::QueryResult { data: record };
+                                    if let Ok(msg_str) = serde_json::to_string(&resp) {
+                                        let mut sender_guard = sender_for_query.lock().await;
+                                        if sender_guard.send(Message::Text(msg_str)).await.is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    let wire_err = WireError::from_liven(&e);
+                                    let resp = WsResponse::Error {
+                                        code: Some(wire_err.code),
+                                        message: wire_err.message,
+                                    };
+                                    if let Ok(msg_str) = serde_json::to_string(&resp) {
+                                        let mut sender_guard = sender_for_query.lock().await;
+                                        let _ = sender_guard.send(Message::Text(msg_str)).await;
+                                    }
                                     break;
                                 }
                             }
@@ -2225,61 +2248,16 @@ async fn handle_socket(
                             }
                         }
                     },
-                    Ok(_) => match parse_pipeline(&query_str) {
-                        Ok(stages) => {
-                            let Ok((permits, _waited)) =
-                                acquire_blocking_permits(&blocking_gate, Some(&query_gate)).await
-                            else {
-                                continue;
-                            };
-                            let cancel = Arc::new(AtomicBool::new(false));
-                            let cancel_guard = CancelGuard::new(cancel.clone());
-                            let stream = execute_query_stream_for_access(
-                                engine_query.clone(),
-                                stages,
-                                query_access.clone(),
-                                permits.into_vec(),
-                                cancel,
-                            )
-                            .await;
-                            drop(cancel_guard);
-                            let stream = match stream {
-                                Ok(stream) => stream,
-                                Err(e) => {
-                                    let wire_err = WireError::from_liven(&e);
-                                    let resp = WsResponse::Error {
-                                        code: Some(wire_err.code),
-                                        message: wire_err.message,
-                                    };
-                                    if let Ok(msg_str) = serde_json::to_string(&resp) {
-                                        let mut sender_guard = sender_for_query.lock().await;
-                                        let _ = sender_guard.send(Message::Text(msg_str)).await;
-                                    }
-                                    continue;
-                                }
-                            };
-                            let mut stream = Box::pin(stream);
-                            while let Some(record) = stream.next().await {
-                                let resp = WsResponse::QueryResult { data: record };
-                                if let Ok(msg_str) = serde_json::to_string(&resp) {
-                                    let mut sender_guard = sender_for_query.lock().await;
-                                    if sender_guard.send(Message::Text(msg_str)).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
+                    Ok(_) => {
+                        let resp = WsResponse::Error {
+                            code: Some("parse_error".to_string()),
+                            message: "Expected a subscription pipeline".to_string(),
+                        };
+                        if let Ok(msg_str) = serde_json::to_string(&resp) {
+                            let mut sender_guard = sender_for_query.lock().await;
+                            let _ = sender_guard.send(Message::Text(msg_str)).await;
                         }
-                        Err(e) => {
-                            let resp = WsResponse::Error {
-                                code: Some("parse_error".to_string()),
-                                message: e,
-                            };
-                            if let Ok(msg_str) = serde_json::to_string(&resp) {
-                                let mut sender_guard = sender_for_query.lock().await;
-                                let _ = sender_guard.send(Message::Text(msg_str)).await;
-                            }
-                        }
-                    },
+                    }
                     Err(e) => {
                         let resp = WsResponse::Error {
                             code: Some("parse_error".to_string()),

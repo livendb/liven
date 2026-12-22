@@ -100,6 +100,10 @@ struct TestServer {
 }
 
 async fn start_server() -> TestServer {
+    start_server_with_max_scan(100_000).await
+}
+
+async fn start_server_with_max_scan(max_scan_results: usize) -> TestServer {
     let dir = tempfile::tempdir().unwrap();
     let db_port = free_port();
     let ui_port = loop {
@@ -109,7 +113,9 @@ async fn start_server() -> TestServer {
         }
     };
     let config = config_for(dir.path(), db_port, ui_port);
-    let engine = Arc::new(StorageEngine::new(dir.path(), 1024 * 1024).unwrap());
+    let mut engine = StorageEngine::new(dir.path(), 1024 * 1024).unwrap();
+    engine.set_max_scan_results(max_scan_results);
+    let engine = Arc::new(engine);
     for rec in [
         key_record("admin", "admin", ADMIN_KEY),
         key_record("operator", "write-delete", OPERATOR_KEY),
@@ -714,6 +720,285 @@ async fn websocket_same_session_tab_close_keeps_other_tab_registered() {
         .await,
         "tab B subscription leaked after revocation"
     );
+}
+
+#[tokio::test]
+async fn native_listen_rejects_unsupported_live_stages_before_replay_or_subscription() {
+    let server = start_server().await;
+    server
+        .engine
+        .append(
+            "events",
+            "h1",
+            DataValue::String(r#"{"keep":true,"n":1}"#.into()),
+            false,
+        )
+        .unwrap();
+    let baseline = server.engine.broadcast_subscriber_count();
+    let mut conn = native_connect(server.db_port, ADMIN_KEY).await;
+
+    for (query, needle) in [
+        (r#"from("events") | count().listen()"#, "count"),
+        (r#"from("events") | limit(1) .listen()"#, "limit"),
+        (r#"from("events") | sort(n) .listen()"#, "sort"),
+        (r#"from("events") | page(1, 2).listen()"#, "page"),
+        (
+            r#"from("events") | vector_filter(n, [1, 2], 0.5).listen()"#,
+            "vector_filter",
+        ),
+        (
+            r#"from("events") | vector_search(n, [1, 2], 1).listen()"#,
+            "vector_search",
+        ),
+        (
+            r#"from("events") | recall([1.0, 2.0], 1).listen()"#,
+            "recall",
+        ),
+    ] {
+        conn.send(LivenFrame::Query(query.to_string()))
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(3), conn.next())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for error for {query}"))
+            .expect("connection closed")
+            .expect("decode error");
+        match frame {
+            LivenFrame::Err(msg) => {
+                assert!(msg.contains("not supported"), "{query}: {msg}");
+                assert!(msg.contains(needle), "{query}: {msg}");
+            }
+            other => panic!("expected unsupported-stage error for {query}, got {other:?}"),
+        }
+        assert_eq!(
+            server.engine.broadcast_subscriber_count(),
+            baseline,
+            "unsupported subscription must not register a subscriber"
+        );
+    }
+
+    // A setup error must leave the connection usable for other queries.
+    conn.send(LivenFrame::Query("status()".to_string()))
+        .await
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(3), conn.next())
+        .await
+        .expect("status timed out")
+        .expect("connection closed")
+        .expect("decode error");
+    assert!(
+        matches!(frame, LivenFrame::Records(_)),
+        "unexpected frame: {frame:?}"
+    );
+    assert_eq!(server.engine.broadcast_subscriber_count(), baseline);
+}
+
+#[tokio::test]
+async fn websocket_listen_rejects_unsupported_live_stages_before_replay_or_subscription() {
+    let server = start_server().await;
+    server
+        .engine
+        .append(
+            "events",
+            "h1",
+            DataValue::String(r#"{"keep":true,"n":1}"#.into()),
+            false,
+        )
+        .unwrap();
+    let baseline = server.engine.broadcast_subscriber_count();
+    let session = login(server.ui_port, ADMIN_KEY).await;
+    let mut ws = ws_connect(server.ui_port, &session).await;
+
+    for (query, needle) in [
+        (r#"from("events") | count().listen()"#, "count"),
+        (r#"from("events") | group(keep, count()).listen()"#, "group"),
+        (
+            r#"from("events") | sequence(keep == true, then: keep == true, within: 1000).listen()"#,
+            "sequence",
+        ),
+        (r#"from("events") | limit(1).listen()"#, "limit"),
+        (r#"from("events") | distinct(n).listen()"#, "distinct"),
+    ] {
+        let msg = serde_json::json!({"type": "query", "query": query}).to_string();
+        ws_send_text(&mut ws, &msg).await;
+        let text = ws_read_until(&mut ws, "\"error\"").await;
+        assert!(text.contains("not supported"), "{query}: {text}");
+        assert!(text.contains(needle), "{query}: {text}");
+        assert_eq!(
+            server.engine.broadcast_subscriber_count(),
+            baseline,
+            "unsupported subscription must not register a subscriber"
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_supported_pipeline_replays_history_and_filters_live_events() {
+    let server = start_server().await;
+    for (key, value) in [
+        ("h1", r#"{"type":"click","amount":10,"note":"hist"}"#),
+        ("h2", r#"{"type":"other","amount":20}"#),
+    ] {
+        server
+            .engine
+            .append("events", key, DataValue::String(value.into()), false)
+            .unwrap();
+    }
+    let baseline = server.engine.broadcast_subscriber_count();
+    let query = r#"from("events") | filter(type == "click") | map(type, amount) .listen()"#;
+
+    let mut conn = native_connect(server.db_port, ADMIN_KEY).await;
+    conn.send(LivenFrame::Query(query.to_string()))
+        .await
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(3), conn.next())
+        .await
+        .expect("historical replay timed out")
+        .expect("connection closed")
+        .expect("decode error");
+    let LivenFrame::Records(records) = frame else {
+        panic!("expected historical records, got {frame:?}");
+    };
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key.as_str(), "h1");
+    let value = liven::executor::datavalue_to_json(&records[0].value);
+    assert_eq!(value["type"], "click");
+    assert_eq!(value["amount"], 10);
+    assert!(value.get("note").is_none());
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.broadcast_subscriber_count() == baseline + 1
+        })
+        .await
+    );
+    server
+        .engine
+        .namespace(&["tenant"])
+        .insert(
+            "events",
+            "private",
+            DataValue::String(r#"{"type":"click","amount":99}"#.into()),
+        )
+        .unwrap();
+
+    server
+        .engine
+        .append(
+            "events",
+            "l1",
+            DataValue::String(r#"{"type":"click","amount":30}"#.into()),
+            false,
+        )
+        .unwrap();
+    server
+        .engine
+        .append(
+            "events",
+            "l2",
+            DataValue::String(r#"{"type":"other","amount":40}"#.into()),
+            false,
+        )
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(3), conn.next())
+        .await
+        .expect("live event timed out")
+        .expect("connection closed")
+        .expect("decode error");
+    let LivenFrame::Records(records) = frame else {
+        panic!("expected live records, got {frame:?}");
+    };
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key.as_str(), "l1");
+    assert_eq!(
+        liven::executor::datavalue_to_json(&records[0].value)["amount"],
+        30
+    );
+    drop(conn);
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.broadcast_subscriber_count() == baseline
+        })
+        .await,
+        "native listen subscription leaked after disconnect"
+    );
+
+    let session = login(server.ui_port, ADMIN_KEY).await;
+    let mut ws = ws_connect(server.ui_port, &session).await;
+    let msg = serde_json::json!({"type": "query", "query": query}).to_string();
+    ws_send_text(&mut ws, &msg).await;
+    let historical = ws_read_until(&mut ws, "\"h1\"").await;
+    assert!(historical.contains("click"), "{historical}");
+    assert!(!historical.contains("note"), "{historical}");
+    server
+        .engine
+        .append(
+            "events",
+            "l3",
+            DataValue::String(r#"{"type":"click","amount":50}"#.into()),
+            false,
+        )
+        .unwrap();
+    let live = ws_read_until(&mut ws, "\"l3\"").await;
+    assert!(live.contains("50"), "{live}");
+    drop(ws);
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.broadcast_subscriber_count() == baseline
+        })
+        .await,
+        "websocket listen subscription leaked after disconnect"
+    );
+}
+
+#[tokio::test]
+async fn subscription_historical_replay_errors_are_reported_without_registration() {
+    let server = start_server_with_max_scan(2).await;
+    for i in 0..5 {
+        server
+            .engine
+            .append(
+                "events",
+                &format!("k{i}"),
+                DataValue::String(r#"{"type":"click"}"#.into()),
+                false,
+            )
+            .unwrap();
+    }
+    let baseline = server.engine.broadcast_subscriber_count();
+
+    let mut conn = native_connect(server.db_port, ADMIN_KEY).await;
+    for (query, needle) in [
+        (r#"from("events").listen()"#, "Scan result limit reached"),
+        (r#"from("missing").listen()"#, "does not exist"),
+    ] {
+        conn.send(LivenFrame::Query(query.to_string()))
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(3), conn.next())
+            .await
+            .expect("native replay error timed out")
+            .expect("connection closed")
+            .expect("decode error");
+        match frame {
+            LivenFrame::Err(msg) => assert!(msg.contains(needle), "{query}: {msg}"),
+            other => panic!("expected replay error for {query}, got {other:?}"),
+        }
+        assert_eq!(server.engine.broadcast_subscriber_count(), baseline);
+    }
+    drop(conn);
+
+    let session = login(server.ui_port, ADMIN_KEY).await;
+    let mut ws = ws_connect(server.ui_port, &session).await;
+    for (query, needle) in [
+        (r#"from("events").listen()"#, "Scan result limit reached"),
+        (r#"from("missing").listen()"#, "does not exist"),
+    ] {
+        let msg = serde_json::json!({"type": "query", "query": query}).to_string();
+        ws_send_text(&mut ws, &msg).await;
+        let text = ws_read_until(&mut ws, "\"error\"").await;
+        assert!(text.contains(needle), "{query}: {text}");
+        assert_eq!(server.engine.broadcast_subscriber_count(), baseline);
+    }
 }
 
 #[tokio::test]

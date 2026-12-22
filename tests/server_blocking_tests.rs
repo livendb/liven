@@ -1405,12 +1405,18 @@ async fn cursor_pagination_enforces_scan_limit_across_transports() {
     )
     .await;
     let ws_error = ws_read_until(&mut ws, "error", Duration::from_secs(2)).await;
-    assert!(ws_error.contains("Scan result limit reached"), "{ws_error}");
+    assert!(
+        ws_error.contains("not supported") && ws_error.contains("page_cursor"),
+        "{ws_error}"
+    );
     ws_send_text(
         &mut ws,
         r#"{"type":"query","query":"from(\"small\") | page(cursor(\"\"), 2)"}"#,
     )
     .await;
-    let ws_page = ws_read_until(&mut ws, "query_result", Duration::from_secs(2)).await;
-    assert!(ws_page.contains("k0"), "{ws_page}");
+    let ws_page = ws_read_until(&mut ws, "error", Duration::from_secs(2)).await;
+    assert!(
+        ws_page.contains("not supported") && ws_page.contains("page_cursor"),
+        "{ws_page}"
+    );
 }

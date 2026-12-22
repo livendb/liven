@@ -3,7 +3,7 @@ use crate::storage::StorageEngine;
 use crate::storage::key::IndexKey;
 use crate::types::Query;
 use crate::types::{AggregateStrategy, DataValue, FilterExpr, Op, PipelineStage, Record};
-use futures_util::stream::{self, Stream, StreamExt};
+use futures_util::stream::{self, Stream};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -541,16 +541,6 @@ pub fn merge_record_values(source: &Record, target: &Record, target_stream: &str
 
     merged.insert(target_stream.to_string(), target_json);
     DataValue::String(serde_json::Value::Object(merged).to_string())
-}
-
-/// Extracts the limit count from a slice of pipeline stages, if present.
-fn get_limit_from_stages(stages: &[PipelineStage]) -> Option<usize> {
-    for stage in stages {
-        if let PipelineStage::Limit { count } = stage {
-            return Some(*count);
-        }
-    }
-    None
 }
 
 /// Dynamic field extraction from DataValue (supports JSON in DataValue::String and MessagePack in DataValue::Binary).
@@ -2631,73 +2621,60 @@ fn execute_query_visible(
         }
         Query::Explain { inner_query } => Ok(execute_explain(engine, inner_query)),
         Query::Listen { pipeline } => {
-            if cancel_requested(cancel) {
-                return Ok(Vec::new());
-            }
-            if let Some(PipelineStage::From { stream_name }) = pipeline.first()
-                && !engine.stream_exists_ns(&[], stream_name)
-            {
-                return Err(LivenError::Query(format!(
-                    "Stream '{}' does not exist",
-                    stream_name
-                )));
-            }
-            // Scope the scan to the FROM stream so the scan limit applies per stream.
-            // Default is the live key index; history() opts into the full segment scan.
-            let limit = get_limit_from_stages(pipeline);
-            let history = has_history_stage(pipeline);
-            let mut records = match (pipeline.first(), limit) {
-                (Some(PipelineStage::From { stream_name }), l) if history => engine
-                    .scan_history_stream_with_cancel(
-                        stream_name,
-                        l.unwrap_or(usize::MAX),
-                        cancel,
-                    )?,
-                (Some(PipelineStage::From { stream_name }), Some(l)) => {
-                    engine.scan_live_stream_with_cancel(stream_name, l, cancel)?
-                }
-                (Some(PipelineStage::From { stream_name }), None) => {
-                    engine.scan_live_stream_with_cancel(stream_name, usize::MAX, cancel)?
-                }
-                (_, Some(l)) => engine.scan_historical_with_cancel(None, l, cancel)?,
-                (_, None) => engine.scan_historical_with_cancel(None, usize::MAX, cancel)?,
-            };
-            retain_visible_records(&mut records, visibility);
-            if cancel_requested(cancel) {
-                return Ok(Vec::new());
-            }
-            try_apply_pipeline_stages_to_vec_inner(&mut records, engine, pipeline, cancel)?;
-            if cancel_requested(cancel) {
-                return Ok(Vec::new());
-            }
-            Ok(records)
+            replay_live_pipeline(engine, pipeline, visibility, &[], cancel)
         }
     }
 }
 
 /// Executes a pipeline query on static historical database records.
 pub fn execute_query_historical(engine: &StorageEngine, stages: &[PipelineStage]) -> Vec<Record> {
-    execute_query_historical_visible(engine, stages, None, None)
+    try_execute_query_historical_visible(engine, stages, |_| true, None).unwrap_or_default()
 }
 
-fn execute_query_historical_visible(
+fn live_record_visible(record: &Record, access: Option<&crate::security::AccessPolicy>) -> bool {
+    record.namespace.is_empty()
+        && access.is_none_or(|a| a.allows_stream(&record.stream_name, crate::security::CAP_READ))
+}
+
+pub(crate) fn replay_live_pipeline(
     engine: &StorageEngine,
     stages: &[PipelineStage],
-    visibility: Option<&crate::security::AccessPolicy>,
+    access: Option<&crate::security::AccessPolicy>,
+    allowed_tags: &[u32],
     cancel: Option<&AtomicBool>,
-) -> Vec<Record> {
-    try_execute_query_historical_visible(engine, stages, visibility, cancel).unwrap_or_default()
+) -> crate::error::Result<Vec<Record>> {
+    validate_live_pipeline(stages)?;
+    if let Some(access) = access {
+        authorize_pipeline(stages, crate::security::CAP_READ, access)?;
+    }
+    if cancel_requested(cancel) {
+        return Ok(Vec::new());
+    }
+    if let Some(PipelineStage::From { stream_name }) = stages.first()
+        && !engine.stream_exists_ns(&[], stream_name)
+    {
+        return Err(LivenError::Query(format!(
+            "Stream '{}' does not exist",
+            stream_name
+        )));
+    }
+    try_execute_query_historical_visible(
+        engine,
+        stages,
+        |record| {
+            live_record_visible(record, access)
+                && (allowed_tags.is_empty() || allowed_tags.contains(&(record.type_tag as u32)))
+        },
+        cancel,
+    )
 }
 
 fn try_execute_query_historical_visible(
     engine: &StorageEngine,
     stages: &[PipelineStage],
-    visibility: Option<&crate::security::AccessPolicy>,
+    visible: impl Fn(&Record) -> bool,
     cancel: Option<&AtomicBool>,
 ) -> crate::error::Result<Vec<Record>> {
-    if cancel_requested(cancel) {
-        return Ok(Vec::new());
-    }
     let history = has_history_stage(stages);
     let mut records = match stages.first() {
         Some(PipelineStage::From { stream_name }) if history => {
@@ -2709,7 +2686,7 @@ fn try_execute_query_historical_visible(
         _ if history => engine.scan_history_all_with_cancel(usize::MAX, cancel)?,
         _ => engine.scan_historical_with_cancel(None, usize::MAX, cancel)?,
     };
-    retain_visible_records(&mut records, visibility);
+    records.retain(visible);
     if cancel_requested(cancel) {
         return Ok(Vec::new());
     }
@@ -3389,12 +3366,73 @@ where
     Ok(())
 }
 
-/// Executes a pipeline query as a continuous live-streaming channel.
+fn live_stage_name(stage: &PipelineStage) -> &'static str {
+    match stage {
+        PipelineStage::From { .. } => "from",
+        PipelineStage::Filter { .. } => "filter",
+        PipelineStage::VectorFilter { .. } => "vector_filter",
+        PipelineStage::VectorSearch { .. } => "vector_search",
+        PipelineStage::Recall { .. } => "recall",
+        PipelineStage::Get { .. } => "get",
+        PipelineStage::Map { .. } => "map",
+        PipelineStage::Window { .. } => "window",
+        PipelineStage::Limit { .. } => "limit",
+        PipelineStage::Export { .. } => "export",
+        PipelineStage::Enrich { .. } => "enrich",
+        PipelineStage::Delete => "delete",
+        PipelineStage::Trash => "trash",
+        PipelineStage::Count => "count",
+        PipelineStage::Sort { .. } => "sort",
+        PipelineStage::Page { .. } => "page",
+        PipelineStage::PageCursor { .. } => "page_cursor",
+        PipelineStage::Group { .. } => "group",
+        PipelineStage::Correlate { .. } => "correlate",
+        PipelineStage::Sequence { .. } => "sequence",
+        PipelineStage::Chain { .. } => "chain",
+        PipelineStage::Distinct { .. } => "distinct",
+        PipelineStage::History => "history",
+    }
+}
+
+/// Validate that a pipeline only uses stages with correct per-record live
+/// subscription semantics.
+///
+/// Supported live stages are intentionally limited to stateless, per-record
+/// operations whose historical and live behaviour are identical. Stateful or
+/// global stages, and stages that perform extra storage I/O or fallible work
+/// per event, are rejected at subscription setup.
+pub(crate) fn validate_live_pipeline(stages: &[PipelineStage]) -> crate::error::Result<()> {
+    if stages.is_empty() {
+        return Err(LivenError::Query("Empty live subscription pipeline".into()));
+    }
+    for stage in stages {
+        if !matches!(
+            stage,
+            PipelineStage::From { .. }
+                | PipelineStage::Filter { .. }
+                | PipelineStage::Get { .. }
+                | PipelineStage::Map { .. }
+        ) {
+            return Err(LivenError::Query(format!(
+                "Stage '{}' is not supported in live subscriptions; supported stages are from, filter, get, and map",
+                live_stage_name(stage)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Subscribe to a default-namespace pipeline of `from`, `filter`, `get` and `map`.
+/// Setup and synchronous historical replay fail before receiver registration.
+/// A live execution error is the final item and releases the receiver immediately.
+/// Replay and registration are not atomic; lagged broadcast events can be missed.
 pub fn execute_query_stream(
     engine: Arc<StorageEngine>,
     stages: Vec<PipelineStage>,
-) -> impl Stream<Item = Record> {
-    execute_query_stream_visible(engine, stages, None)
+) -> crate::error::Result<impl Stream<Item = crate::error::Result<Record>>> {
+    let historical = replay_live_pipeline(&engine, &stages, None, &[], None)?;
+    let rx = engine.subscribe();
+    Ok(build_query_stream(engine, stages, None, historical, rx))
 }
 
 /// Live-streaming pipeline query scoped to the caller's access policy.
@@ -3408,7 +3446,8 @@ pub(crate) async fn execute_query_stream_for_access(
     access: crate::security::AccessPolicy,
     permits: Vec<tokio::sync::OwnedSemaphorePermit>,
     cancel: Arc<AtomicBool>,
-) -> crate::error::Result<impl Stream<Item = Record>> {
+) -> crate::error::Result<impl Stream<Item = crate::error::Result<Record>>> {
+    validate_live_pipeline(&stages)?;
     let history_engine = engine.clone();
     let history_stages = stages.clone();
     let history_access = access.clone();
@@ -3416,10 +3455,11 @@ pub(crate) async fn execute_query_stream_for_access(
         let _permits = permits;
         let _probe = BlockingProbeGuard::new();
         let _ctx = EngineBlockingGuard::enter();
-        try_execute_query_historical_visible(
+        replay_live_pipeline(
             &history_engine,
             &history_stages,
             Some(&history_access),
+            &[],
             Some(cancel.as_ref()),
         )
     })
@@ -3435,63 +3475,39 @@ pub(crate) async fn execute_query_stream_for_access(
     ))
 }
 
-fn execute_query_stream_visible(
-    engine: Arc<StorageEngine>,
-    stages: Vec<PipelineStage>,
-    visibility: Option<crate::security::AccessPolicy>,
-) -> impl Stream<Item = Record> {
-    // Stream historical records first
-    let historical = execute_query_historical_visible(&engine, &stages, visibility.as_ref(), None);
-
-    // Setup active subscription for real-time live events
-    let rx = engine.subscribe();
-    build_query_stream(engine, stages, visibility, historical, rx)
-}
-
 fn build_query_stream(
     engine: Arc<StorageEngine>,
     stages: Vec<PipelineStage>,
     visibility: Option<crate::security::AccessPolicy>,
     historical: Vec<Record>,
     rx: tokio::sync::broadcast::Receiver<Record>,
-) -> impl Stream<Item = Record> {
-    let live_stream = stream::unfold(rx, |mut rx| async move {
+) -> impl Stream<Item = crate::error::Result<Record>> {
+    // Keep the receiver in the continuation, not the closure: returning None
+    // as the next state drops it before the caller observes the terminal error.
+    let state = (rx, historical.into_iter(), engine, stages, visibility);
+    stream::unfold(Some(state), |state| async move {
+        let (mut rx, mut pending, engine, stages, visibility) = state?;
         loop {
-            match rx.recv().await {
-                Ok(rec) => return Some((rec, rx)),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue, // Keep up
-                Err(_) => return None,
+            if let Some(record) = pending.next() {
+                return Some((Ok(record), Some((rx, pending, engine, stages, visibility))));
             }
-        }
-    });
-
-    let engine_filter = engine.clone();
-    let stages_filter = stages.clone();
-    let visibility_filter = visibility;
-    let engine_map = engine;
-    let stages_map = stages;
-
-    // Create continuous stream of processed entries
-    stream::iter(historical).chain(
-        live_stream
-            .filter(move |r| {
-                let visible = visibility_filter
-                    .as_ref()
-                    .is_none_or(|access| !access.is_protected_stream(&r.stream_name));
-                // Evaluate dynamic pipe stages on incoming live records
-                let mut vec = vec![r.clone()];
-                if visible {
-                    apply_pipeline_stages_to_vec(&mut vec, &engine_filter, &stages_filter);
+            drop(pending);
+            let record = loop {
+                match rx.recv().await {
+                    Ok(record) if live_record_visible(&record, visibility.as_ref()) => {
+                        break record;
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return None,
                 }
-                let passes = visible && !vec.is_empty();
-                async move { passes }
-            })
-            .map(move |r| {
-                let mut vec = vec![r];
-                apply_pipeline_stages_to_vec(&mut vec, &engine_map, &stages_map);
-                vec[0].clone()
-            }),
-    )
+            };
+            let mut records = vec![record];
+            if let Err(error) = try_apply_pipeline_stages_to_vec(&mut records, &engine, &stages) {
+                return Some((Err(error), None));
+            }
+            pending = records.into_iter();
+        }
+    })
 }
 
 /// Run long, blocking work from a query without stalling an async worker:
@@ -3868,5 +3884,130 @@ mod cancel_tests {
             .unwrap();
         assert_eq!(reopened.list_keys("s").len(), 500);
         assert!(reopened.get("after", "new").unwrap().is_some());
+    }
+}
+
+#[cfg(all(test, feature = "test-hooks"))]
+mod live_stream_tests {
+    use super::*;
+    use crate::storage::StorageOptions;
+    use futures_util::StreamExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn arm_read_counter(counter: Arc<AtomicUsize>) {
+        crate::storage::set_read_test_hook(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            arm_read_counter(counter);
+        });
+    }
+
+    #[tokio::test]
+    async fn live_stream_applies_stages_once_per_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            StorageOptions::new(dir.path())
+                .max_index_ram_bytes(64 * 1024 * 1024)
+                .snapshot_interval_secs(0)
+                .open()
+                .unwrap(),
+        );
+        engine
+            .append(
+                "lookup",
+                "id1",
+                DataValue::String(r#"{"x":1}"#.to_string()),
+                false,
+            )
+            .unwrap();
+        let stages = vec![
+            PipelineStage::From {
+                stream_name: "events".to_string(),
+            },
+            PipelineStage::Enrich {
+                source_stream: "lookup".to_string(),
+                join_key: "id".to_string(),
+            },
+        ];
+        let rx = engine.subscribe();
+        let mut stream = Box::pin(build_query_stream(
+            engine.clone(),
+            stages,
+            None,
+            Vec::new(),
+            rx,
+        ));
+        let counter = Arc::new(AtomicUsize::new(0));
+        arm_read_counter(counter.clone());
+        engine
+            .append(
+                "events",
+                "k1",
+                DataValue::String(r#"{"id":"id1"}"#.to_string()),
+                false,
+            )
+            .unwrap();
+        let item = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .expect("timeout")
+            .expect("missing")
+            .expect("live stage error");
+        assert_eq!(item.key.as_str(), "k1");
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            1,
+            "live pipeline must execute each stage once per event"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_stage_error_is_reported_without_emitting_raw_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            StorageOptions::new(dir.path())
+                .max_index_ram_bytes(64 * 1024 * 1024)
+                .snapshot_interval_secs(0)
+                .open()
+                .unwrap(),
+        );
+        let stages = vec![
+            PipelineStage::From {
+                stream_name: "events".to_string(),
+            },
+            PipelineStage::VectorFilter {
+                field: "v".to_string(),
+                query_vector: vec![1, 2],
+                threshold: ordered_float::OrderedFloat(0.5),
+            },
+        ];
+        // Bypass setup validation only here to inject a genuinely fallible stage.
+        let mut unaffected = engine.subscribe();
+        let rx = engine.subscribe();
+        let mut stream = Box::pin(build_query_stream(
+            engine.clone(),
+            stages,
+            None,
+            Vec::new(),
+            rx,
+        ));
+        engine
+            .append(
+                "events",
+                "k1",
+                DataValue::String(r#"{"v":"not-a-vector"}"#.to_string()),
+                false,
+            )
+            .unwrap();
+        let item = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .expect("timeout")
+            .expect("missing");
+        assert!(item.is_err(), "stage failure must be reported, not emitted");
+        assert_eq!(engine.broadcast_subscriber_count(), 1);
+        assert_eq!(unaffected.try_recv().unwrap().key.as_str(), "k1");
+        engine
+            .append("events", "later", DataValue::UInt(1), false)
+            .unwrap();
+        assert!(stream.next().await.is_none());
+        assert_eq!(unaffected.try_recv().unwrap().key.as_str(), "later");
     }
 }

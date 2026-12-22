@@ -854,7 +854,7 @@ fn creates_sample_data_for_all_query_console_use_cases() {
     assert!(
         !run(
             &engine,
-            r#"from("embeddings") | vector_filter(value, [12, -45, 98], 0.85) .listen()"#
+            r#"from("orders") | filter(amount > 100) | map(amount) .listen()"#
         )
         .is_empty()
     );

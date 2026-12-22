@@ -1340,7 +1340,15 @@ pub fn parse_query(input: &str) -> Result<Query, String> {
 
         // .listen() is a subscription qualifier. Parse as Query::Listen.
         // The remaining pipeline before .listen() is the subscription query.
-        if action_part.starts_with(".listen") {
+        if let Some(args) = action_part.strip_prefix(".listen") {
+            if !args
+                .trim()
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .is_some_and(|s| s.trim().is_empty())
+            {
+                return Err("Expected .listen() without arguments or trailing input".into());
+            }
             let pipeline = parse_pipeline(pipeline_part)?;
             return Ok(Query::Listen { pipeline });
         }

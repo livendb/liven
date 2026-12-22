@@ -68,7 +68,7 @@ Databases today make you choose: batch or stream? Historical or real-time? Key-v
 **One query language, two modes:**
 
 - Historical queries against stored data
-- Real-time subscriptions on the same pipeline — just add `.listen()`
+- Real-time `.listen()` pipelines support `from`, `filter`, `get` and `map` only
 
 **One engine, three deployment models:**
 
