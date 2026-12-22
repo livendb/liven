@@ -1023,7 +1023,7 @@ pub struct StorageEngine {
     max_index_ram_bytes: u64,
     /// Estimated memory of the in-memory index structures: primary skipmap
     /// entries, timestamp-index entries, the derived authentication lookup
-    /// index, and per-segment history summaries. Bounded globally by
+    /// index, history summaries and retained or reserved memory graphs. Bounded globally by
     /// `max_index_ram_bytes` and per namespace by `namespace_index_ram_bytes`.
     pub index_ram_bytes: Arc<AtomicU64>,
     /// Percentage of `max_index_ram_bytes` at which the high-water metric flips.
@@ -1272,14 +1272,19 @@ fn adjust_history_charge(index_ram_bytes: &Arc<AtomicU64>, delta: i64) {
 /// missing so the first history query builds it from the whole segment, never
 /// from a partial tail.
 fn record_summary_frame(
+    headroom: &mut u64,
     history_segments: &Arc<RwLock<HashMap<u64, SegmentHistoryMeta>>>,
     index_ram_bytes: &Arc<AtomicU64>,
-    segment_id: u64,
+    pointer: LogPointer,
     index_key: &IndexKey,
     stream_prefix: &IndexKey,
-    timestamp: i64,
-    seq_id: u64,
 ) {
+    let LogPointer {
+        segment_id,
+        timestamp,
+        seq_id,
+        ..
+    } = pointer;
     let mut map = history_segments.write().unwrap();
     let entry = map
         .entry(segment_id)
@@ -1299,8 +1304,17 @@ fn record_summary_frame(
     } else {
         0
     };
-    if delta != 0 {
-        adjust_history_charge(index_ram_bytes, delta);
+    if delta > 0 {
+        // An optional Bloom layer must not consume a reservation or space
+        // already promised to the rest of the batch. Never keep a partial
+        // summary: a missing one means the segment must be scanned.
+        if delta as u64 > *headroom {
+            let previous = entry.take_summary() - delta as u64;
+            adjust_history_charge(index_ram_bytes, -(previous as i64));
+        } else {
+            *headroom -= delta as u64;
+            adjust_history_charge(index_ram_bytes, delta);
+        }
     }
 }
 
@@ -5549,6 +5563,41 @@ impl StorageEngine {
         )
     }
 
+    /// The flusher holds this barrier from batch projection to publication.
+    /// Reserve under it so a vector allocation cannot spend headroom already
+    /// promised to a batch. Never retain the barrier during construction or I/O.
+    pub(crate) fn reserve_index_bytes(
+        &self,
+        namespace: &[String],
+        bytes: u64,
+    ) -> crate::error::Result<IndexCharge> {
+        let ns = self.namespace_counter(namespace);
+        let _barrier = self.active_file.lock().unwrap();
+        let limit = self.max_index_ram_bytes;
+        let reserve = |counter: &AtomicU64, max| {
+            counter.try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+                used.checked_add(bytes)
+                    .filter(|&next| next <= max && next <= i64::MAX as u64)
+            })
+        };
+        reserve(&self.index_ram_bytes, limit)
+            .map_err(|used| create_index_ram_limit_error(limit, used.saturating_add(bytes)))?;
+        let quota = self.namespace_index_ram_bytes.unwrap_or(u64::MAX);
+        if let Err(used) = reserve(&ns, quota) {
+            self.index_ram_bytes.fetch_sub(bytes, Ordering::SeqCst);
+            return Err(LivenError::NamespaceIndexRamLimitExceeded {
+                namespace: namespace_label(namespace),
+                max_bytes: quota,
+                current_bytes: used.saturating_add(bytes),
+            });
+        }
+        Ok(IndexCharge {
+            global: self.index_ram_bytes.clone(),
+            ns,
+            bytes,
+        })
+    }
+
     /// Exact per-namespace index-RAM counter, created on first use.
     pub(crate) fn namespace_counter(&self, namespace: &[String]) -> Arc<AtomicU64> {
         let mut map = self.namespace_ram.lock().unwrap();
@@ -5658,7 +5707,14 @@ impl StorageEngine {
         {
             let mut map = self.namespace_ram.lock().unwrap();
             for namespace in namespaces_to_drop {
-                map.remove(&namespace);
+                // An outstanding memory-index handle can outlive invalidation.
+                // Keep its counter shared until the retained bytes are released.
+                if map
+                    .get(&namespace)
+                    .is_some_and(|ram| ram.load(Ordering::SeqCst) == 0)
+                {
+                    map.remove(&namespace);
+                }
             }
         }
 
@@ -6358,7 +6414,8 @@ impl StorageEngine {
         self.adjust_summary_charge(delta);
     }
 
-    fn install_history_summary(&self, segment_id: u64, meta: SegmentHistoryMeta) {
+    // Caller holds the flusher barrier during admission and publication only.
+    fn install_history_summary(&self, segment_id: u64, mut meta: SegmentHistoryMeta) {
         let mut delta = 0i64;
         {
             let mut map = self.history_segments.write().unwrap();
@@ -6366,6 +6423,14 @@ impl StorageEngine {
                 .get_mut(&segment_id)
                 .map(|existing| existing.take_summary())
                 .unwrap_or(0);
+            let available = self.max_index_ram_bytes.saturating_sub(
+                self.index_ram_bytes
+                    .load(Ordering::SeqCst)
+                    .saturating_sub(old),
+            );
+            if meta.charged_bytes > available {
+                meta.take_summary();
+            }
             let new_charge = meta.charged_bytes;
             map.insert(segment_id, meta);
             delta += new_charge as i64 - old as i64;
@@ -6449,6 +6514,7 @@ impl StorageEngine {
                     .get(&segment_id)
                     .is_some_and(|existing| existing.summary.is_some() && existing.file_len == len);
                 if !already_built {
+                    let _admission = self.active_file.lock().unwrap();
                     self.install_history_summary(segment_id, meta);
                 }
             }
@@ -6473,7 +6539,7 @@ impl StorageEngine {
     ) -> Vec<(u64, PathBuf)> {
         let map = self.history_segments.read().unwrap();
         map.iter()
-            .filter(|(_, meta)| meta.summary.as_ref().is_some_and(&predicate))
+            .filter(|(_, meta)| meta.summary.as_ref().is_none_or(&predicate))
             .map(|(id, _)| (*id, self.segment_path(*id)))
             .collect()
     }
@@ -6997,7 +7063,7 @@ impl StorageEngine {
         &self,
         namespace: &[String],
         stream_name: &str,
-        mut visit: impl FnMut(Record),
+        mut visit: impl FnMut(Record) -> crate::error::Result<()>,
     ) -> crate::error::Result<()> {
         let Ok(prefix) = IndexKey::stream_prefix(namespace, stream_name) else {
             return Ok(());
@@ -7015,7 +7081,7 @@ impl StorageEngine {
                 if let Some(record) = self
                     .read_record_following_relocation(pointer, || self.stable_live_pointer(&key))?
                 {
-                    visit(record);
+                    visit(record)?;
                 }
             }
             if count < 4096 {
@@ -8722,6 +8788,56 @@ fn primary_charge(index_key: &IndexKey) -> u64 {
     index_key.len() as u64 + PRIMARY_INDEX_NODE_BYTES
 }
 
+/// A reservation uses the same counters as committed index bytes. Ownership
+/// follows the allocation, including when the registry drops its last handle.
+pub(crate) struct IndexCharge {
+    global: Arc<AtomicU64>,
+    ns: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl IndexCharge {
+    /// Transfer part of an admitted allocation without reopening admission.
+    pub(crate) fn split(&mut self, bytes: u64) -> Self {
+        self.bytes = self.bytes.checked_sub(bytes).expect("pre-reserved charge");
+        Self {
+            global: self.global.clone(),
+            ns: self.ns.clone(),
+            bytes,
+        }
+    }
+
+    pub(crate) fn commit(&mut self, mut extra: Self, retained: u64) {
+        debug_assert!(Arc::ptr_eq(&self.ns, &extra.ns));
+        let total = self
+            .bytes
+            .checked_add(extra.bytes)
+            .expect("reserved index bytes");
+        extra.bytes = total
+            .checked_sub(retained)
+            .expect("index growth must be reserved");
+        self.bytes = retained;
+    }
+
+    pub(crate) fn shrink_to(&mut self, bytes: u64) {
+        let release = self.bytes.checked_sub(bytes).expect("charge must shrink");
+        self.ns.fetch_sub(release, Ordering::SeqCst);
+        self.global.fetch_sub(release, Ordering::SeqCst);
+        self.bytes = bytes;
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl Drop for IndexCharge {
+    fn drop(&mut self) {
+        self.ns.fetch_sub(self.bytes, Ordering::SeqCst);
+        self.global.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
 /// Human label for a namespace (`org/user/agent`, or `""` for default).
 fn namespace_label(namespace: &[String]) -> String {
     namespace.join("/")
@@ -10127,6 +10243,10 @@ fn execute_batch_append(
     }
 
     let mut offset_acc = current_offset;
+    let mut summary_headroom = max_index_ram_bytes
+        .saturating_sub(index_ram_bytes.load(Ordering::SeqCst))
+        .saturating_sub(projected_new_bytes)
+        .saturating_sub(projected_auth_bytes.max(0) as u64);
     let mut records_iter = batch_records_to_add.into_iter();
 
     for comp in pending_completes {
@@ -10162,13 +10282,12 @@ fn execute_batch_append(
                             derived.on_tombstone(&index_key, &stream_prefix, prev);
                         }
                         record_summary_frame(
+                            &mut summary_headroom,
                             history_segments,
                             index_ram_bytes,
-                            segment_id,
+                            pointer,
                             &index_key,
                             &stream_prefix,
-                            pointer.timestamp,
-                            pointer.seq_id,
                         );
                     } else {
                         skipmap.insert(index_key.clone(), pointer);
@@ -10178,13 +10297,12 @@ fn execute_batch_append(
                         }
                         derived.on_append(&index_key, &stream_prefix, previous, pointer);
                         record_summary_frame(
+                            &mut summary_headroom,
                             history_segments,
                             index_ram_bytes,
-                            segment_id,
+                            pointer,
                             &index_key,
                             &stream_prefix,
-                            pointer.timestamp,
-                            pointer.seq_id,
                         );
                     }
                     if record.namespace.is_empty()
@@ -10236,13 +10354,12 @@ fn execute_batch_append(
                     }
                     derived.on_append(&index_key, &stream_prefix, previous, pointer);
                     record_summary_frame(
+                        &mut summary_headroom,
                         history_segments,
                         index_ram_bytes,
-                        segment_id,
+                        pointer,
                         &index_key,
                         &stream_prefix,
-                        pointer.timestamp,
-                        pointer.seq_id,
                     );
                     if record.namespace.is_empty()
                         && record.stream_name == crate::security::AUTH_SYSTEM_STREAM
@@ -10297,13 +10414,12 @@ fn execute_batch_append(
                                 derived.on_tombstone(&index_key, &stream_prefix, prev);
                             }
                             record_summary_frame(
+                                &mut summary_headroom,
                                 history_segments,
                                 index_ram_bytes,
-                                segment_id,
+                                pointer,
                                 &index_key,
                                 &stream_prefix,
-                                pointer.timestamp,
-                                pointer.seq_id,
                             );
                         } else {
                             skipmap.insert(index_key.clone(), pointer);
@@ -10313,13 +10429,12 @@ fn execute_batch_append(
                             }
                             derived.on_append(&index_key, &stream_prefix, previous, pointer);
                             record_summary_frame(
+                                &mut summary_headroom,
                                 history_segments,
                                 index_ram_bytes,
-                                segment_id,
+                                pointer,
                                 &index_key,
                                 &stream_prefix,
-                                pointer.timestamp,
-                                pointer.seq_id,
                             );
                         }
                         if record.namespace.is_empty()

@@ -45,6 +45,19 @@ fn fsync_failure_fails_the_ack_and_marks_the_engine_failed() {
         "pending insert leaked or wrong error: {retry}"
     );
 
+    // A vector reservation precedes durable replacement, but a failed ack
+    // must publish neither a new index nor a committed memory charge.
+    let dir3 = tempfile::tempdir().unwrap();
+    let db = liven::Liven::open(dir3.path()).unwrap();
+    let engine = db.engine();
+    let before = engine.index_usage().used_bytes;
+    let memory = db.memory(&["tenant"]);
+    let result = memory.remember(liven::memory::NewMemory::new("note", vec![1.; 384]).id("key"));
+    assert!(result.is_err());
+    assert!(engine.is_failed());
+    assert_eq!(engine.index_usage().used_bytes, before);
+    assert_eq!(engine.namespace(&["tenant"]).index_ram_bytes(), 0);
+
     unsafe {
         std::env::remove_var("LIVEN_TEST_FAIL_SYNC");
     }

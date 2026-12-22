@@ -17,16 +17,28 @@
 //! added to the stream by other means are not indexed until the index is
 //! rebuilt ([`MemoryStore::rebuild_index`]). Records deleted by other means
 //! (retention, shredding, deletes) are detected at recall time and skipped.
+//!
+//! A mutation rebuilds its graph in memory when at least 32 nodes and at
+//! least half the graph are tombstones. Under successful maintenance this
+//! leaves fewer than `max(32, live)` tombstones. The triggering caller builds
+//! outside both write locks. Up to 16 mutations can overlap construction;
+//! later writers wait without holding the stripe. Graphs, live positions,
+//! bounded replay and construction scratch share the existing
+//! global and namespace index budgets. If both graphs cannot fit, growth
+//! requiring cleanup fails before persistence. Forget can defer cleanup;
+//! tombstones stay charged until a later rebuild or the last deletion.
+//! Reopening reconstructs lazily; insufficient budget returns a limit error,
+//! never a partial index. These conservative estimates are not process RSS.
 
 pub(crate) mod hnsw;
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{LivenError, Result};
-use crate::storage::StorageEngine;
 use crate::storage::key::IndexKey;
+use crate::storage::{IndexCharge, StorageEngine};
 use crate::types::{DataValue, Record};
 
 use hnsw::Hnsw;
@@ -60,27 +72,182 @@ pub fn quantize(embedding: &[f32]) -> Vec<i8> {
         .collect()
 }
 
+// Drop the graph before releasing its charge. The Arc owns both, so a
+// concurrent reader can safely outlive a registry replacement or invalidation.
+struct MemoryIndex {
+    graph: Hnsw,
+    // Appends and tombstones preserve positions. Reset, swap and singleton
+    // overwrite invalidate scores kept by an in-flight recall.
+    layout: u64,
+    charge: IndexCharge,
+    metadata: u64,
+    compact: u64,
+    rebuilding: Option<Rebuild>,
+}
+
+// Count operations, not just distinct keys: repeated writes to one hot key
+// also append physical nodes. Keep replay below the minimum cleanup threshold.
+const MAX_CHANGES: usize = 16;
+struct Gate {
+    done: OnceLock<()>,
+    _charge: IndexCharge,
+}
+const GATE_BYTES: u64 = (size_of::<Gate>() + 32) as u64;
+
+struct Rebuild {
+    gate: Arc<Gate>,
+    changes: [u32; MAX_CHANGES],
+    count: usize,
+    reservation: IndexCharge,
+}
+
+struct Candidate {
+    graph: Hnsw,
+    positions: Vec<u32>,
+    retained: u64,
+}
+
+impl MemoryIndex {
+    fn plan(&self, core: &MemoryCore<'_>, id: &str, dim: usize) -> Result<hnsw::Plan> {
+        if let Some(d) = self.graph.dimensions()
+            && d != dim
+        {
+            return Err(LivenError::Query(format!(
+                "embedding has {dim} dimensions; this memory store uses {d}"
+            )));
+        }
+        self.mutation_plan(id, Some(dim))
+            .ok_or_else(|| core.overflow())
+    }
+
+    fn mutation_plan(&self, id: &str, dim: Option<usize>) -> Option<hnsw::Plan> {
+        let mut plan = self.graph.plan(id, dim, self.compact)?;
+        if self.rebuilding.is_some() {
+            if plan.rebuild {
+                plan.reserve = plan.reserve.checked_sub(plan.compact)?;
+            }
+            plan.rebuild = false;
+            if let Some(d) = dim {
+                plan.reserve = plan.reserve.checked_add(self.graph.replay_bytes(id, d)?)?;
+            } else {
+                plan.reserve = 0;
+            }
+        } else if plan.rebuild {
+            // Upper bound on live positions after the mutation, plus the gate.
+            let capture = (self.graph.len() as u64)
+                .checked_add(1)?
+                .checked_mul(4)?
+                .checked_add(GATE_BYTES)?;
+            plan.reserve = plan.reserve.checked_add(capture)?;
+        }
+        Some(plan)
+    }
+
+    fn insert(
+        &mut self,
+        id: &str,
+        vector: Vec<i8>,
+        sequence: u64,
+        (plan, mut reservation): (hnsw::Plan, IndexCharge),
+    ) -> Result<Option<Candidate>> {
+        let dim = vector.len();
+        self.graph
+            .append(id, vector, sequence)
+            .map_err(LivenError::Query)?;
+        if plan.growth == 0 {
+            self.layout += 1;
+        }
+        self.compact = plan.compact;
+        let retained = self
+            .charge
+            .bytes()
+            .checked_add(plan.growth)
+            .expect("admitted graph growth");
+        self.charge.commit(reservation.split(plan.growth), retained);
+        if let Some(owner) = &mut self.rebuilding {
+            let replay = self.graph.replay_bytes(id, dim).expect("admitted replay");
+            let total = owner
+                .reservation
+                .bytes()
+                .checked_add(replay)
+                .expect("admitted replay");
+            owner.reservation.commit(reservation.split(replay), total);
+            owner.changes[owner.count] = self.graph.position(id).unwrap();
+            owner.count += 1;
+        } else if plan.rebuild {
+            return Ok(self.begin(reservation));
+        }
+        Ok(None)
+    }
+
+    fn begin(&mut self, mut reservation: IndexCharge) -> Option<Candidate> {
+        let (graph, positions) = self.graph.capture()?;
+        self.rebuilding = Some(Rebuild {
+            gate: Arc::new(Gate {
+                done: OnceLock::new(),
+                _charge: reservation.split(GATE_BYTES),
+            }),
+            changes: [0; MAX_CHANGES],
+            count: 0,
+            reservation,
+        });
+        Some(Candidate {
+            graph,
+            positions,
+            retained: self.compact,
+        })
+    }
+
+    fn remove(&mut self, core: &MemoryCore<'_>, id: &str) -> Option<Candidate> {
+        let pos = self.graph.position(id)?;
+        let plan = self.mutation_plan(id, None)?;
+        self.compact = plan.compact;
+        self.graph.mark_deleted(id);
+        if self.graph.len() == 0 {
+            self.graph.reset_empty();
+            self.layout += 1;
+            self.charge.shrink_to(self.metadata);
+        } else if let Some(owner) = &mut self.rebuilding {
+            owner.changes[owner.count] = pos;
+            owner.count += 1;
+        } else if plan.rebuild {
+            // Deletion can defer maintenance without uncharging tombstones.
+            let reservation = core
+                .engine
+                .reserve_index_bytes(core.namespace, plan.reserve)
+                .ok()?;
+            return self.begin(reservation);
+        }
+        None
+    }
+}
+
 /// Per-engine registry of memory indexes, keyed by namespace + stream.
 #[derive(Default)]
 pub(crate) struct IndexRegistry {
-    indexes: Mutex<HashMap<IndexKey, Arc<RwLock<Hnsw>>>>,
+    indexes: Mutex<HashMap<IndexKey, Arc<RwLock<MemoryIndex>>>>,
 }
 
 impl IndexRegistry {
     /// Drop every index under `tenant` (the first namespace component).
     pub(crate) fn forget_tenant(&self, tenant: &str) {
-        self.indexes.lock().unwrap().retain(|key, _| {
+        let mut indexes = self.indexes.lock().unwrap();
+        indexes.retain(|key, _| {
             key.decode_stream()
                 .and_then(|(ns, _)| ns.first().cloned())
                 .as_deref()
                 != Some(tenant)
         });
+        indexes.shrink_to_fit();
     }
 
     /// Remove one stream's entry from the registry (used by stream drop).
     pub(crate) fn forget_stream(&self, namespace: &[String], stream: &str) {
         if let Ok(key) = IndexKey::stream_prefix(namespace, stream) {
-            self.indexes.lock().unwrap().remove(&key);
+            let mut indexes = self.indexes.lock().unwrap();
+            if indexes.remove(&key).is_some() && indexes.len() <= indexes.capacity() / 4 {
+                indexes.shrink_to_fit();
+            }
         }
     }
 
@@ -190,7 +357,7 @@ fn new_id() -> String {
 }
 
 /// Decode a memory record; `None` for records that are not memories.
-fn decode(record: &Record) -> Option<(MemoryRecord, Vec<i8>)> {
+fn decode(record: &Record) -> Option<(MemoryRecord, &[i8])> {
     let DataValue::Object(obj) = &record.value else {
         return None;
     };
@@ -199,7 +366,7 @@ fn decode(record: &Record) -> Option<(MemoryRecord, Vec<i8>)> {
         _ => return None,
     };
     let embedding = match obj.get("embedding") {
-        Some(DataValue::Vector(v)) => v.clone(),
+        Some(DataValue::Vector(v)) => v.as_slice(),
         _ => return None,
     };
     let int = |name: &str| match obj.get(name) {
@@ -265,35 +432,160 @@ impl<'a> MemoryCore<'a> {
             .map_err(|e| LivenError::Config(format!("memory namespace: {e}")))
     }
 
-    fn index(&self) -> Result<Arc<RwLock<Hnsw>>> {
-        let key = self.registry_key()?;
-        if let Some(index) = self.engine.memory_indexes.indexes.lock().unwrap().get(&key) {
-            return Ok(index.clone());
-        }
-        let built = Arc::new(RwLock::new(self.build()?));
-        let mut map = self.engine.memory_indexes.indexes.lock().unwrap();
-        Ok(map.entry(key).or_insert(built).clone())
+    fn cached(&self, key: &IndexKey) -> Option<Arc<RwLock<MemoryIndex>>> {
+        self.engine
+            .memory_indexes
+            .indexes
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
     }
 
-    fn build(&self) -> Result<Hnsw> {
-        let mut index = Hnsw::new(self.params);
+    fn publish(&self, key: IndexKey, index: Arc<RwLock<MemoryIndex>>) {
+        self.engine
+            .memory_indexes
+            .indexes
+            .lock()
+            .unwrap()
+            .insert(key, index);
+    }
+
+    fn index(&self) -> Result<Arc<RwLock<MemoryIndex>>> {
+        let key = self.registry_key()?;
+        if let Some(index) = self.cached(&key) {
+            return Ok(index);
+        }
+        let _writer = self.engine.lock_stream_writes(self.namespace, self.stream);
+        if let Some(index) = self.cached(&key) {
+            return Ok(index);
+        }
+        let built = self.build(&key)?;
+        self.publish(key, built.clone());
+        Ok(built)
+    }
+
+    fn overflow(&self) -> LivenError {
+        LivenError::IndexRamLimitExceeded {
+            max_bytes: self.engine.index_usage().limit_bytes,
+            current_bytes: u64::MAX,
+        }
+    }
+
+    fn build(&self, key: &IndexKey) -> Result<Arc<RwLock<MemoryIndex>>> {
+        // Include Arc/RwLock, registry key, bucket slack and allocation headers.
+        let metadata = key
+            .as_bytes()
+            .len()
+            .checked_add(size_of::<RwLock<MemoryIndex>>() + 192)
+            .ok_or_else(|| self.overflow())? as u64;
+        let mut index = MemoryIndex {
+            graph: Hnsw::new(self.params),
+            layout: 0,
+            charge: self.engine.reserve_index_bytes(self.namespace, metadata)?,
+            metadata,
+            compact: 0,
+            rebuilding: None,
+        };
         let now = now_ms();
-        let mut failure = None;
         self.engine
             .for_each_live_ns(self.namespace, self.stream, |record| {
                 if let Some((memory, vector)) = decode(&record)
                     && !is_expired(&memory, now)
-                    && let Err(e) = index.insert(&memory.id, vector)
                 {
-                    failure.get_or_insert(e);
+                    let plan = index.plan(self, &memory.id, vector.len())?;
+                    let reservation = self
+                        .engine
+                        .reserve_index_bytes(self.namespace, plan.reserve)?;
+                    index.insert(
+                        &memory.id,
+                        vector.to_vec(),
+                        record.sequence_id,
+                        (plan, reservation),
+                    )?;
                 }
+                Ok(())
             })?;
-        if let Some(e) = failure {
-            return Err(LivenError::Query(format!(
-                "memory stream has vectors of different dimensions: {e}"
-            )));
+        Ok(Arc::new(RwLock::new(index)))
+    }
+
+    // Never wait for the owner with the stripe held: it needs the stripe to
+    // publish. A reset invalidates every captured position, so no reinsertion
+    // is admitted until the old candidate has observed the empty graph.
+    fn writer(&self, key: &IndexKey, manual: bool) -> Result<std::sync::MutexGuard<'_, ()>> {
+        let mut stripe = self.engine.lock_stream_writes(self.namespace, self.stream);
+        let Some(index) = self.cached(key) else {
+            return Ok(stripe);
+        };
+        loop {
+            let gate = {
+                let guard = index.read().unwrap();
+                guard
+                    .rebuilding
+                    .as_ref()
+                    .filter(|r| manual || r.count == MAX_CHANGES || guard.graph.len() == 0)
+                    .map(|r| r.gate.clone())
+            };
+            let Some(gate) = gate else { return Ok(stripe) };
+            drop(stripe);
+            #[cfg(test)]
+            budget_tests::notify_wait();
+            gate.done.wait();
+            stripe = self.engine.lock_stream_writes(self.namespace, self.stream);
+            if !self.cached(key).is_some_and(|i| Arc::ptr_eq(&i, &index)) {
+                return Err(LivenError::Query(
+                    "memory index invalidated during reconstruction".into(),
+                ));
+            }
         }
-        Ok(index)
+    }
+
+    fn finish(&self, key: &IndexKey, index: &Arc<RwLock<MemoryIndex>>, mut candidate: Candidate) {
+        #[cfg(test)]
+        budget_tests::pause_rebuild(&mut candidate);
+        // Appended nodes never change payloads. Clone one under a short read
+        // guard, then do all link construction without either write lock.
+        let built = candidate.positions.iter().all(|&pos| {
+            let payload = index.read().unwrap().graph.payload(pos);
+            payload.is_some_and(|(id, v, seq)| candidate.graph.append(id, v, seq).is_ok())
+        });
+        let stripe = self.engine.lock_stream_writes(self.namespace, self.stream);
+        let current = self.cached(key).is_some_and(|i| Arc::ptr_eq(&i, index));
+        let valid = {
+            let active = index.read().unwrap();
+            let owner = active.rebuilding.as_ref().unwrap();
+            built
+                && current
+                && active.graph.len() != 0
+                && owner.changes[..owner.count].iter().all(|&pos| {
+                    candidate
+                        .graph
+                        .replay(&active.graph, pos, &mut candidate.retained)
+                        .is_some()
+                })
+                && candidate.graph.len() == active.graph.len()
+                && candidate.retained <= owner.reservation.bytes()
+        };
+        let mut active = index.write().unwrap();
+        let mut owner = active.rebuilding.take().unwrap();
+        let mut superseded = None;
+        if valid {
+            std::mem::swap(&mut active.graph, &mut candidate.graph);
+            active.layout += 1;
+            // Keep the superseded charge until its graph has been destroyed.
+            let old_bytes = active.charge.bytes() - active.metadata;
+            superseded = Some(active.charge.split(old_bytes));
+            let retained = active.metadata + candidate.retained;
+            active
+                .charge
+                .commit(owner.reservation.split(candidate.retained), retained);
+        }
+        drop(active);
+        drop(stripe);
+        drop(candidate);
+        drop(superseded);
+        drop(owner.reservation);
+        let _ = owner.gate.done.set(());
     }
 
     fn remember(&self, memory: NewMemory) -> Result<String> {
@@ -302,17 +594,26 @@ impl<'a> MemoryCore<'a> {
                 "a memory needs a non-empty embedding".to_string(),
             ));
         }
-        let vector = quantize(&memory.embedding);
-        let index = self.index()?;
-        if let Some(d) = index.read().unwrap().dimensions()
-            && d != vector.len()
-        {
-            return Err(LivenError::Query(format!(
-                "embedding has {} dimensions; this memory store uses {d}",
-                vector.len()
-            )));
-        }
         let id = memory.id.unwrap_or_else(new_id);
+        self.engine.index_key_ns(self.namespace, self.stream, &id)?;
+        // Serialize plans with writers, rebuild and stream/tenant removal.
+        // No graph guard is held while waiting for the durable acknowledgement.
+        let key = self.registry_key()?;
+        let writer = self.writer(&key, false)?;
+        let cached = self.cached(&key);
+        let publish = cached.is_none();
+        let index = match cached {
+            Some(index) => index,
+            None => self.build(&key)?,
+        };
+        let plan = index
+            .read()
+            .unwrap()
+            .plan(self, &id, memory.embedding.len())?;
+        let reservation = self
+            .engine
+            .reserve_index_bytes(self.namespace, plan.reserve)?;
+        let vector = quantize(&memory.embedding);
         let now = now_ms();
         let mut obj = BTreeMap::new();
         obj.insert("text".to_string(), DataValue::String(memory.text));
@@ -327,14 +628,42 @@ impl<'a> MemoryCore<'a> {
         if let Some(meta) = memory.metadata {
             obj.insert("metadata".to_string(), DataValue::String(meta.to_string()));
         }
-        self.engine
-            .replace_ns(self.namespace, self.stream, &id, DataValue::Object(obj))?;
-        index
-            .write()
-            .unwrap()
-            .insert(&id, vector)
-            .map_err(LivenError::Query)?;
+        let record =
+            self.engine
+                .replace_ns(self.namespace, self.stream, &id, DataValue::Object(obj))?;
+        let mut guard = index.write().unwrap();
+        let candidate = if self.current_sequence(&id) == Some(record.sequence_id) {
+            guard.insert(&id, vector, record.sequence_id, (plan, reservation))?
+        } else {
+            None
+        };
+        drop(guard);
+        if publish {
+            self.publish(key.clone(), index.clone());
+        }
+        drop(writer);
+        if let Some(candidate) = candidate {
+            self.finish(&key, &index, candidate);
+        }
         Ok(id)
+    }
+
+    fn current_sequence(&self, id: &str) -> Option<u64> {
+        self.engine
+            .pointer_ns(self.namespace, self.stream, id)
+            .map(|p| p.seq_id)
+    }
+
+    // A filter may itself write. Recheck all selected versions after the
+    // callbacks; this is not a transactional snapshot of concurrent writes.
+    fn discard_changed(&self, hits: &mut Vec<Recalled>) -> bool {
+        let before = hits.len();
+        let now = now_ms();
+        hits.retain(|hit| {
+            !is_expired(&hit.memory, now)
+                && self.current_sequence(&hit.memory.id) == Some(hit.memory.sequence_id)
+        });
+        hits.len() != before
     }
 
     fn recall_filtered(
@@ -347,56 +676,139 @@ impl<'a> MemoryCore<'a> {
             return Ok(Vec::new());
         }
         let q = quantize(query);
-        let index = self.index()?;
-        let now = now_ms();
+        let key = self.registry_key()?;
+        let mut index = self.index()?;
+        let mut width = k;
+        let mut retried = false;
+        let mut hits = Vec::new();
         let mut stale = Vec::new();
-        let mut found: HashMap<String, MemoryRecord> = HashMap::new();
-        let hits = {
-            let guard = index.read().unwrap();
-            if guard.dimensions().is_some_and(|d| d != q.len()) {
-                return Err(LivenError::Query(format!(
-                    "query has {} dimensions; this memory store uses {}",
-                    q.len(),
-                    guard.dimensions().unwrap_or_default()
-                )));
-            }
-            guard.search(&q, k, |id| {
-                // Confirm against the record: it may have been deleted,
-                // replaced or shredded by another path, or have expired.
-                match self.engine.get_ns(self.namespace, self.stream, id) {
-                    Ok(Some(record)) => match decode(&record) {
-                        Some((memory, _)) if !is_expired(&memory, now) => {
-                            let accept = keep(&memory);
-                            if accept {
-                                found.insert(id.to_string(), memory);
+        // Keep the existing ordered beam, but own only a small batch of keys
+        // at once. Never carry a reference into the graph across a read.
+        const BATCH: usize = 16;
+        let mut keys = Vec::with_capacity(BATCH);
+        loop {
+            hits.clear();
+            stale.clear();
+            let (mut beam, layout) = {
+                let guard = index.read().unwrap();
+                if let Some(d) = guard.graph.dimensions()
+                    && d != q.len()
+                {
+                    return Err(LivenError::Query(format!(
+                        "query has {} dimensions; this memory store uses {d}",
+                        q.len()
+                    )));
+                }
+                let mut beam = guard.graph.beam(&q, width);
+                keys.extend(std::iter::from_fn(|| beam.pop(&guard.graph)).take(BATCH));
+                (beam, guard.layout)
+            };
+            let mut changed = false;
+            loop {
+                let exhausted = keys.len() < BATCH;
+                for (id, sequence, score) in keys.drain(..) {
+                    let record = match self.engine.get_ns(self.namespace, self.stream, &id) {
+                        Ok(Some(record)) => record,
+                        Ok(None) => {
+                            stale.push((id, sequence, None));
+                            continue;
+                        }
+                        Err(_) => continue, // A read error is not proof of deletion.
+                    };
+                    if self.current_sequence(&id) != Some(record.sequence_id) {
+                        changed = true;
+                        continue;
+                    }
+                    if let Some((memory, vector)) = decode(&record)
+                        && !is_expired(&memory, now_ms())
+                    {
+                        // A direct durable write can restore exactly the indexed
+                        // vector with a newer sequence. Never reuse the score for
+                        // a different payload, even when the key is unchanged.
+                        if record.sequence_id != sequence
+                            && !index.read().unwrap().graph.matches(&id, sequence, vector)
+                        {
+                            changed = true;
+                            continue;
+                        }
+                        if keep(&memory) {
+                            hits.push(Recalled { memory, score });
+                            if hits.len() == k {
+                                // Keep consuming this beam if a callback changed
+                                // a selected record, even on the last attempt.
+                                if !self.discard_changed(&mut hits) {
+                                    break;
+                                }
+                                changed = true;
                             }
-                            accept
                         }
-                        _ => {
-                            stale.push(id.to_string());
-                            false
-                        }
-                    },
-                    _ => {
-                        stale.push(id.to_string());
-                        false
+                    } else {
+                        stale.push((id, sequence, Some(record.sequence_id)));
                     }
                 }
-            })
-        };
-        if !stale.is_empty() {
-            let mut guard = index.write().unwrap();
-            for id in &stale {
-                guard.remove(id);
+                if exhausted || hits.len() == k {
+                    break;
+                }
+                let guard = index.read().unwrap();
+                if guard.layout != layout {
+                    changed = true;
+                    break;
+                }
+                keys.extend(std::iter::from_fn(|| beam.pop(&guard.graph)).take(BATCH));
+            }
+            if hits.len() < k {
+                changed |= self.discard_changed(&mut hits);
+            }
+            let Some(current) = self.cached(&key) else {
+                return Ok(Vec::new());
+            };
+            if !Arc::ptr_eq(&current, &index) {
+                if retried {
+                    return Ok(Vec::new());
+                }
+                index = current;
+                retried = true;
+                continue;
+            }
+            if changed && !retried {
+                retried = true;
+                continue;
+            }
+            if hits.len() < k
+                && let Some(next) = beam.next
+            {
+                width = next;
+                continue;
+            }
+            break;
+        }
+        for (id, sequence, observed) in stale {
+            let writer = self.writer(&key, false)?;
+            if !self
+                .cached(&key)
+                .is_some_and(|current| Arc::ptr_eq(&index, &current))
+            {
+                break;
+            }
+            if self.current_sequence(&id) == observed {
+                let mut guard = index.write().unwrap();
+                if guard.graph.sequence(&id) != Some(sequence) {
+                    continue;
+                }
+                let candidate = guard.remove(self, &id);
+                drop(guard);
+                drop(writer);
+                if let Some(candidate) = candidate {
+                    self.finish(&key, &index, candidate);
+                }
             }
         }
-        Ok(hits
-            .into_iter()
-            .filter_map(|(id, score)| found.remove(&id).map(|memory| Recalled { memory, score }))
-            .collect())
+        Ok(hits)
     }
 
     fn forget(&self, id: &str) -> Result<bool> {
+        let key = self.registry_key()?;
+        let writer = self.writer(&key, false)?;
         let existed = self
             .engine
             .get_ns(self.namespace, self.stream, id)?
@@ -405,7 +817,15 @@ impl<'a> MemoryCore<'a> {
             self.engine
                 .append_ns(self.namespace, self.stream, id, DataValue::Null, true)?;
         }
-        self.index()?.write().unwrap().remove(id);
+        if let Some(index) = self.cached(&self.registry_key()?)
+            && self.current_sequence(id).is_none()
+        {
+            let candidate = index.write().unwrap().remove(self, id);
+            drop(writer);
+            if let Some(candidate) = candidate {
+                self.finish(&key, &index, candidate);
+            }
+        }
         Ok(existed)
     }
 
@@ -419,6 +839,7 @@ impl<'a> MemoryCore<'a> {
                 {
                     expired.push(memory.id);
                 }
+                Ok(())
             })?;
         for id in &expired {
             self.forget(id)?;
@@ -511,21 +932,21 @@ impl MemoryStore {
     }
 
     /// The index for this store, built from the records on first use.
-    fn index(&self) -> Result<Arc<RwLock<Hnsw>>> {
+    fn index(&self) -> Result<Arc<RwLock<MemoryIndex>>> {
         self.core().index()
     }
 
     /// Rebuild the vector index from the records (after writing the memory
     /// stream by other means, or to drop accumulated tombstones).
+    /// Waits for automatic cleanup and serializes memory API writers. Direct
+    /// storage writes are not a transactional snapshot: quiesce them during
+    /// the scan, or rebuild again after they have completed.
     pub fn rebuild_index(&self) -> Result<()> {
         let key = self.registry_key()?;
-        let built = Arc::new(RwLock::new(self.core().build()?));
-        self.engine
-            .memory_indexes
-            .indexes
-            .lock()
-            .unwrap()
-            .insert(key, built);
+        let core = self.core();
+        let _writer = core.writer(&key, true)?;
+        let built = core.build(&key)?;
+        core.publish(key, built);
         Ok(())
     }
 
@@ -551,8 +972,9 @@ impl MemoryStore {
     }
 
     /// Like [`MemoryStore::recall`], keeping only memories for which `keep`
-    /// returns true. The filter runs inside the index search, so filtered-out
-    /// memories do not reduce the number of results.
+    /// returns true. Filters run outside the graph lock and may run again
+    /// when the search widens or retries a changed candidate. Recall is not
+    /// a transactional snapshot of concurrent writes.
     pub fn recall_filtered(
         &self,
         query: &[f32],
@@ -617,7 +1039,7 @@ impl MemoryStore {
         )?;
         for record in records {
             let id = record.key.to_string();
-            current.insert(id, decode(&record));
+            current.insert(id, decode(&record).map(|(m, v)| (m, v.to_vec())));
         }
         let mut scored: Vec<Recalled> = current
             .into_values()
@@ -640,7 +1062,7 @@ impl MemoryStore {
 
     /// Number of memories in the index (live, not expired at build time).
     pub fn len(&self) -> Result<usize> {
-        Ok(self.index()?.read().unwrap().len())
+        Ok(self.index()?.read().unwrap().graph.len())
     }
 
     pub fn is_empty(&self) -> Result<bool> {
@@ -660,3 +1082,6 @@ mod tests {
         assert_eq!(quantize(&[f32::NAN, 1.0]), vec![0, 127]);
     }
 }
+
+#[cfg(test)]
+mod budget_tests;

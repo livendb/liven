@@ -210,8 +210,147 @@ fn shredding_a_tenant_erases_its_memories() {
         .unwrap();
     assert_eq!(acme.recall(&embed(6, 3), 5).unwrap().len(), 1);
 
+    for i in 0..35 {
+        acme.remember(NewMemory::new("changing secret", embed(2, i)).id("hot"))
+            .unwrap();
+    }
+    assert_eq!(acme.recall(&embed(2, 0), 5).unwrap().len(), 2);
+    let engine = db.engine();
+    let tenant = engine.namespace(&["acme", "agent-1"]);
+    let isolated = engine.namespace(&["globex", "agent-1"]);
+    let other_charge = isolated.index_ram_bytes();
+    assert!(tenant.index_ram_bytes() > 0);
     db.shred_tenant("acme").unwrap();
+    assert_eq!(tenant.index_ram_bytes(), 0);
+    assert_eq!(isolated.index_ram_bytes(), other_charge);
     assert!(acme.recall(&embed(6, 3), 5).unwrap().is_empty());
     assert_eq!(acme.len().unwrap(), 0);
     assert_eq!(other.recall(&embed(6, 3), 5).unwrap().len(), 1);
+}
+
+#[test]
+fn churn_preserves_latest_vectors_across_namespaces_streams_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    for initial in [true, false] {
+        let db = Liven::open(dir.path()).unwrap();
+        let a = db.memory(&["org", "a"]);
+        let b = db.memory(&["org", "b"]);
+        let other = db.memory_in(&["org", "a"], "other");
+        if initial {
+            for store in [&b, &other] {
+                store
+                    .remember(NewMemory::new("isolated", embed(5, 0)).id("hot"))
+                    .unwrap();
+            }
+            a.remember(
+                NewMemory::new("expired", embed(3, 0))
+                    .id("expired")
+                    .ttl_ms(0),
+            )
+            .unwrap();
+            a.remember(NewMemory::new("anchor", embed(1, 0)).id("anchor"))
+                .unwrap();
+            a.remember(NewMemory::new("remove", embed(2, 0)).id("gone"))
+                .unwrap();
+            assert!(a.forget("gone").unwrap());
+            for i in 0..70 {
+                a.remember(NewMemory::new(format!("v{i}"), embed(i % 32, 0)).id("hot"))
+                    .unwrap();
+            }
+        }
+        let hits = a.recall(&embed(69 % 32, 0), 10).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].memory.text, "v69");
+        assert!(hits[0].score > 0.999);
+        assert_eq!(hits[1].memory.id, "anchor");
+        assert!(a.get("gone").unwrap().is_none());
+        for store in [&b, &other] {
+            assert_eq!(
+                store.recall(&embed(5, 0), 1).unwrap()[0].memory.text,
+                "isolated"
+            );
+        }
+    }
+}
+
+#[test]
+fn concurrent_memory_churn_agrees_with_durable_records() {
+    use std::sync::Barrier;
+    let (db, _dir) = db();
+    let store = db.memory(&["churn"]);
+    store
+        .remember(NewMemory::new("stable", embed(0, 0)).id("stable"))
+        .unwrap();
+    let barrier = Barrier::new(4);
+    std::thread::scope(|scope| {
+        for writer in 1..=3 {
+            let store = &store;
+            let barrier = &barrier;
+            scope.spawn(move || {
+                let private = format!("writer-{writer}");
+                for round in 0..36 {
+                    barrier.wait();
+                    let topic = (writer * 5 + round) % 32;
+                    store
+                        .remember(NewMemory::new(topic.to_string(), embed(topic, 0)).id(&private))
+                        .unwrap();
+                    if writer == 3 && round % 2 == 0 {
+                        store.forget("shared").unwrap();
+                    } else {
+                        store
+                            .remember(
+                                NewMemory::new(topic.to_string(), embed(topic, 0)).id("shared"),
+                            )
+                            .unwrap();
+                    }
+                }
+            });
+        }
+        let mut missing = Vec::new();
+        for round in 0..36 {
+            barrier.wait();
+            let hits = store.recall(&embed(0, 0), 10).unwrap();
+            if !hits.iter().any(|hit| hit.memory.id == "stable") {
+                missing.push(round);
+            }
+        }
+        // Complete every barrier round before asserting, or a failed read
+        // would strand the writers at the next rendezvous.
+        assert!(missing.is_empty(), "stable missing in rounds {missing:?}");
+    });
+    for key in ["writer-1", "writer-2", "writer-3", "shared"] {
+        let latest = store.get(key).unwrap().unwrap();
+        let topic = latest.text.parse().unwrap();
+        let hits = store
+            .recall_filtered(&embed(topic, 0), 1, |m| m.id == key)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].memory.sequence_id, latest.sequence_id);
+        assert!(hits[0].score > 0.999);
+    }
+    assert_eq!(store.len().unwrap(), 5);
+}
+
+#[test]
+fn dropping_a_churned_memory_stream_clears_only_its_index() {
+    let (db, _dir) = db();
+    let store = db.memory_in(&[], "notes");
+    let other = db.memory_in(&["org"], "notes");
+    other
+        .remember(NewMemory::new("other", embed(3, 0)).id("hot"))
+        .unwrap();
+    store
+        .remember(NewMemory::new("anchor", embed(0, 0)))
+        .unwrap();
+    for i in 0..35 {
+        store
+            .remember(NewMemory::new("old", embed(2, i)).id("hot"))
+            .unwrap();
+    }
+    db.drop_stream("notes").unwrap();
+    assert!(store.recall(&embed(2, 0), 5).unwrap().is_empty());
+    assert_eq!(
+        other.recall(&embed(3, 0), 1).unwrap()[0].memory.text,
+        "other"
+    );
 }
