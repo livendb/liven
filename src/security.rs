@@ -135,7 +135,7 @@ pub fn inspect_permissions(data_dir: &Path, extra_keys: &[PathBuf]) -> Vec<Permi
 /// Access through the query/ingest surface is restricted to administrators,
 /// regardless of stream rules. The server's key-management handlers use the
 /// storage engine directly and are already admin-only.
-pub(crate) const AUTH_SYSTEM_STREAM: &str = "auth_keys";
+pub const AUTH_SYSTEM_STREAM: &str = "auth_keys";
 
 /// Single source of truth for role-string → capability bitmask.
 pub fn capabilities_for_role(role: &str) -> u8 {

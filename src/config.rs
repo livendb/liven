@@ -201,9 +201,37 @@ fn default_index_high_water_percent() -> u8 {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub struct AuthKeyConfig {
+    /// Compatibility setting: authentication storage is always the reserved stream.
     pub system_stream: String,
+    /// Controls only automatic bootstrap secrets, not explicit administrative actions.
+    #[serde(deserialize_with = "deserialize_auth_generation")]
     pub allow_local_auto_generation: bool,
+}
+
+// config-rs coerces nonzero numbers to true. Only admit booleans and their
+// literal string forms (environment overrides arrive as strings).
+fn deserialize_auth_generation<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let invalid = || {
+        serde::de::Error::custom(
+            "security.auth_key.allow_local_auto_generation must be true or false",
+        )
+    };
+    match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Bool(value) => Ok(value),
+        serde_json::Value::String(value) => value.parse().map_err(|_| invalid()),
+        _ => Err(invalid()),
+    }
+}
+
+impl Default for AuthKeyConfig {
+    fn default() -> Self {
+        Self {
+            system_stream: crate::security::AUTH_SYSTEM_STREAM.to_owned(),
+            allow_local_auto_generation: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -228,6 +256,28 @@ pub struct SecurityConfig {
     #[serde(default)]
     pub encryption: EncryptionConfig,
     pub ztna: Option<ZtnaConfig>,
+}
+
+impl SecurityConfig {
+    fn validate_auth_stream(&self) -> Result<(), String> {
+        if self
+            .auth_key
+            .as_ref()
+            .is_some_and(|auth| auth.system_stream != crate::security::AUTH_SYSTEM_STREAM)
+        {
+            return Err(format!(
+                "security.auth_key.system_stream is fixed: omit it or set it to '{}'; custom authentication streams are not supported",
+                crate::security::AUTH_SYSTEM_STREAM
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn allow_auth_generation(&self) -> bool {
+        self.auth_key
+            .as_ref()
+            .is_none_or(|auth| auth.allow_local_auto_generation)
+    }
 }
 
 /// At-rest encryption settings (Phase 1). `off` keeps plaintext writes;
@@ -626,6 +676,11 @@ impl AppConfig {
             .add_source(Environment::with_prefix("LIVENDB").separator("__"));
 
         let mut config: Self = builder.build()?.try_deserialize()?;
+        // Key resolution below may create liven.key, even for offline CLI commands.
+        config
+            .security
+            .validate_auth_stream()
+            .map_err(ConfigError::Message)?;
         config.version = env!("CARGO_PKG_VERSION").to_string();
 
         // P12: Auto-switch security mode based on environment
@@ -776,7 +831,7 @@ impl AppConfig {
         // 2. security.master_key in the config file
         // 3. <data_directory>/liven.key
         // 4. legacy <CWD>/liven.key (migration warning)
-        // 5. generate a new key at <data_directory>/liven.key
+        // 5. generate a new key at <data_directory>/liven.key if permitted
         let data_dir = PathBuf::from(&config.storage.data_directory);
         let cwd = std::env::current_dir().ok();
         let env_key = std::env::var("LIVEN_SECURITY_MASTER_KEY").ok();
@@ -788,7 +843,7 @@ impl AppConfig {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        let (key, source) = {
+        let resolved = {
             let key_path = data_dir.join("liven.key");
             let mut legacy = Vec::new();
             if let Some(cwd) = cwd.as_deref() {
@@ -803,7 +858,18 @@ impl AppConfig {
             if root != key_path && !legacy.contains(&root) {
                 legacy.push(root);
             }
-            resolve_master_key(&data_dir, &legacy, env_key, configured_key)
+            existing_master_key(&data_dir, &legacy, env_key, configured_key)
+        };
+        let Some((key, source)) = resolved.or_else(|| {
+            config
+                .security
+                .allow_auth_generation()
+                .then(|| generate_local_master_key(&data_dir))
+        }) else {
+            // An existing admin needs no bootstrap secret. Only the server can
+            // decide that after recovery; never substitute unauthenticated mode.
+            config.security.master_key = None;
+            return Ok(config);
         };
         match source {
             MasterKeySource::Legacy(ref path) => tracing::warn!(
@@ -903,6 +969,7 @@ impl AppConfig {
     /// Testable security validation. `allow_insecure` is the explicit override
     /// (normally `LIVEN_ALLOW_INSECURE=1`).
     pub fn validate_security_with(&self, allow_insecure: bool) -> Result<(), String> {
+        self.security.validate_auth_stream()?;
         if !matches!(self.security.mode.as_str(), "auth_key" | "none") {
             return Err(format!(
                 "security.mode = '{}': use 'auth_key' or 'none'",
@@ -1166,25 +1233,40 @@ pub fn resolve_master_key(
     env_key: Option<String>,
     configured_key: Option<String>,
 ) -> (String, MasterKeySource) {
+    existing_master_key(data_dir, legacy_candidates, env_key, configured_key)
+        .unwrap_or_else(|| generate_local_master_key(data_dir))
+}
+
+fn existing_master_key(
+    data_dir: &Path,
+    legacy_candidates: &[PathBuf],
+    env_key: Option<String>,
+    configured_key: Option<String>,
+) -> Option<(String, MasterKeySource)> {
     if let Some(key) = env_key {
-        return (key, MasterKeySource::Env);
+        return Some((key, MasterKeySource::Env));
     }
     if let Some(key) = configured_key {
-        return (key, MasterKeySource::Config);
+        return Some((key, MasterKeySource::Config));
     }
 
     let key_path = data_dir.join("liven.key");
     if let Some(key) = read_key_file(&key_path) {
-        return (key, MasterKeySource::DataDir);
+        return Some((key, MasterKeySource::DataDir));
     }
     for candidate in legacy_candidates {
         if candidate == &key_path {
             continue;
         }
         if let Some(key) = read_key_file(candidate) {
-            return (key, MasterKeySource::Legacy(candidate.clone()));
+            return Some((key, MasterKeySource::Legacy(candidate.clone())));
         }
     }
+    None
+}
+
+fn generate_local_master_key(data_dir: &Path) -> (String, MasterKeySource) {
+    let key_path = data_dir.join("liven.key");
     let generated = generate_master_key();
     if let Err(e) = write_master_key_to_keyfile(&key_path, &generated) {
         tracing::error!(

@@ -6,7 +6,7 @@ use crate::executor::{
     try_apply_pipeline_stages_to_vec, validate_live_pipeline,
 };
 use crate::parser::parse_query;
-use crate::security::{AccessPolicy, StreamRule};
+use crate::security::{AUTH_SYSTEM_STREAM, AccessPolicy, StreamRule};
 use crate::storage::StorageEngine;
 use crate::types::{DataValue, ExportFormat, PipelineStage, Query, Record};
 use axum::{
@@ -472,7 +472,7 @@ fn read_auth_record_at_storage_key(
     engine: &StorageEngine,
     storage_key: &str,
 ) -> Option<AuthKeyRecord> {
-    let rec = engine.get("auth_keys", storage_key).ok()??;
+    let rec = engine.get(AUTH_SYSTEM_STREAM, storage_key).ok()??;
     let DataValue::String(json_str) = rec.value else {
         return None;
     };
@@ -552,11 +552,19 @@ pub fn bootstrap_auth_keys_table(
     engine: &StorageEngine,
     config_master_key: Option<&str>,
 ) -> crate::error::Result<()> {
-    let keys = engine.list_keys("auth_keys");
+    bootstrap_admin(engine, config_master_key, true)
+}
+
+fn bootstrap_admin(
+    engine: &StorageEngine,
+    config_master_key: Option<&str>,
+    allow_generation: bool,
+) -> crate::error::Result<()> {
+    let keys = engine.list_keys(AUTH_SYSTEM_STREAM);
     let mut root_admin_exists = false;
 
     for key_name in &keys {
-        if let Ok(Some(record)) = engine.get("auth_keys", key_name)
+        if let Ok(Some(record)) = engine.get(AUTH_SYSTEM_STREAM, key_name)
             && let DataValue::String(json_str) = record.value
             && let Ok(auth_rec) = serde_json::from_str::<AuthKeyRecord>(&json_str)
             && auth_rec.role == "admin"
@@ -573,7 +581,16 @@ pub fn bootstrap_auth_keys_table(
 
     // First-Time Initialization Only
     let raw_key = if let Some(mkey) = config_master_key {
+        if mkey.trim().is_empty() {
+            return Err(LivenError::Config(
+                "authentication bootstrap key must not be empty".into(),
+            ));
+        }
         mkey.to_string()
+    } else if !allow_generation {
+        return Err(LivenError::Config(
+            "security.auth_key.allow_local_auto_generation = false and no admin or bootstrap key exists; provision LIVEN_SECURITY_MASTER_KEY or a local liven.key".into(),
+        ));
     } else {
         let mut raw_key_bytes = [0u8; 32];
         rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut raw_key_bytes);
@@ -594,7 +611,7 @@ pub fn bootstrap_auth_keys_table(
 
     let json_val = serde_json::to_string(&auth_rec).map_err(|e| e.to_string())?;
     engine.append(
-        "auth_keys",
+        AUTH_SYSTEM_STREAM,
         "default-admin",
         DataValue::String(json_val),
         false,
@@ -714,7 +731,11 @@ pub async fn run_server(
         println!("\x1b[0m");
     } else {
         // Bootstrap default-admin key if necessary
-        bootstrap_auth_keys_table(&engine, config.security.master_key.as_deref())?;
+        bootstrap_admin(
+            &engine,
+            config.security.master_key.as_deref(),
+            config.security.allow_auth_generation(),
+        )?;
     }
 
     // P12: Development mode warning banner
@@ -731,10 +752,10 @@ pub async fn run_server(
 
     // Populate identity_cache on startup from database stream keys
     {
-        let keys = engine.list_keys("auth_keys");
+        let keys = engine.list_keys(AUTH_SYSTEM_STREAM);
         let mut identity_cache = state.identity_cache.write().unwrap();
         for k in keys {
-            if let Ok(Some(rec)) = engine.get("auth_keys", &k)
+            if let Ok(Some(rec)) = engine.get(AUTH_SYSTEM_STREAM, &k)
                 && let DataValue::String(json_str) = rec.value
                 && let Ok(auth_rec) = serde_json::from_str::<AuthKeyRecord>(&json_str)
                 && auth_rec.status == "active"
@@ -2825,10 +2846,10 @@ async fn system_auth_list_keys_handler(
     }
     let engine = state.engine.clone();
     let result = spawn_gated_wait(permits, move || {
-        let keys = engine.list_keys("auth_keys");
+        let keys = engine.list_keys(AUTH_SYSTEM_STREAM);
         let mut records = Vec::new();
         for k in keys {
-            if let Ok(Some(rec)) = engine.get("auth_keys", &k)
+            if let Ok(Some(rec)) = engine.get(AUTH_SYSTEM_STREAM, &k)
                 && let DataValue::String(json_str) = rec.value
                 && let Ok(auth_rec) = serde_json::from_str::<AuthKeyRecord>(&json_str)
             {
@@ -2920,7 +2941,7 @@ async fn system_auth_generate_key_handler(
     let write_rules = auth_rec.stream_rules.clone();
     let write_result = spawn_gated_wait(permits, move || {
         state_for_write.engine.append(
-            "auth_keys",
+            AUTH_SYSTEM_STREAM,
             &write_id,
             DataValue::String(json_val),
             false, // do not overwrite if exists
@@ -3001,7 +3022,7 @@ async fn system_auth_revoke_key_handler(
     let revoke_id = trimmed_id.to_string();
     let revoke_result = spawn_gated_wait(permits, move || {
         // Get current record
-        let opt_record = match state_for_revoke.engine.get("auth_keys", &revoke_id) {
+        let opt_record = match state_for_revoke.engine.get(AUTH_SYSTEM_STREAM, &revoke_id) {
             Ok(Some(rec)) => {
                 if let DataValue::String(json_str) = rec.value {
                     serde_json::from_str::<AuthKeyRecord>(&json_str).ok()
@@ -3023,7 +3044,7 @@ async fn system_auth_revoke_key_handler(
         state_for_revoke
             .engine
             .append(
-                "auth_keys",
+                AUTH_SYSTEM_STREAM,
                 &revoke_id,
                 DataValue::String(json_val),
                 false, // update existing key (do not delete as tombstone)
@@ -3110,7 +3131,7 @@ async fn system_auth_update_role_handler(
     let new_role_for_task = new_role.clone();
     let update_result = spawn_gated_wait(permits, move || {
         // Fetch existing record — same lookup pattern as revoke handler
-        let opt_record = match state_for_update.engine.get("auth_keys", &update_id) {
+        let opt_record = match state_for_update.engine.get(AUTH_SYSTEM_STREAM, &update_id) {
             Ok(Some(rec)) => {
                 if let DataValue::String(json_str) = rec.value {
                     serde_json::from_str::<AuthKeyRecord>(&json_str).ok()
@@ -3150,7 +3171,12 @@ async fn system_auth_update_role_handler(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         state_for_update
             .engine
-            .append("auth_keys", &update_id, DataValue::String(json_val), false)
+            .append(
+                AUTH_SYSTEM_STREAM,
+                &update_id,
+                DataValue::String(json_val),
+                false,
+            )
             .map_err(|e| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -3661,6 +3687,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bootstrap_policy_permits_supplied_secrets_and_existing_admins() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || StorageEngine::new(dir.path(), 1 << 20).unwrap();
+        let engine = open();
+        assert!(bootstrap_admin(&engine, Some("  "), false).is_err());
+        assert!(engine.list_keys(AUTH_SYSTEM_STREAM).is_empty());
+        let supplied = "isolated-bootstrap-test";
+        bootstrap_admin(&engine, Some(supplied), false).unwrap();
+        let hash = crate::security::hex_encode(blake3::hash(supplied.as_bytes()).as_bytes());
+        let before = engine
+            .get(AUTH_SYSTEM_STREAM, "default-admin")
+            .unwrap()
+            .unwrap();
+        drop(engine);
+        let engine = open();
+        bootstrap_admin(&engine, None, false).unwrap();
+        assert_eq!(
+            lookup_key_by_hash(&engine, &hash).unwrap().key_id,
+            "default-admin"
+        );
+        assert_eq!(
+            engine
+                .get(AUTH_SYSTEM_STREAM, "default-admin")
+                .unwrap()
+                .unwrap()
+                .sequence_id,
+            before.sequence_id
+        );
+    }
+
+    #[test]
     fn loopback_authority_validation_is_strict() {
         for valid in [
             "localhost",
@@ -3787,7 +3844,7 @@ mod tests {
         };
         engine
             .append(
-                "auth_keys",
+                AUTH_SYSTEM_STREAM,
                 "default-admin",
                 DataValue::String(serde_json::to_string(&record).unwrap()),
                 false,

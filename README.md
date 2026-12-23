@@ -491,7 +491,13 @@ WebSocket traffic on the web port is always plain HTTP.
 
 ### Master key
 
-Stored in `<data_directory>/liven.key` (mode 0600). Override with `LIVEN_SECURITY_MASTER_KEY` environment variable. Keys left at the pre-0.1.4 `./liven.key` location (including `/liven.key`) are still read with a migration warning.
+The first admin credential defaults to `<data_directory>/liven.key` (mode 0600). Override with `LIVEN_SECURITY_MASTER_KEY` environment variable. Keys left at the pre-0.1.4 `./liven.key` location (including `/liven.key`) are still read with a migration warning.
+
+Under `[security.auth_key]`, omit `system_stream` or use exactly `"auth_keys"`;
+custom names fail validation. `allow_local_auto_generation` defaults to `true`.
+Set it to `false` to prevent automatic key-file creation and random bootstrap.
+Authenticated startup then requires an existing admin or a supplied credential.
+Explicit admin key creation and `liven reset-key` are unaffected.
 
 ---
 

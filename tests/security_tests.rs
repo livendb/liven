@@ -136,7 +136,7 @@ async fn test_auth_key_handshake_lifecycle() {
         security: SecurityConfig {
             mode: "auth_key".to_string(),
             auth_key: Some(AuthKeyConfig {
-                system_stream: "test_keys".to_string(),
+                system_stream: "auth_keys".to_string(),
                 allow_local_auto_generation: true,
             }),
             master_key: Some(master_key_str.to_string()),
@@ -243,8 +243,6 @@ async fn test_rest_auth_key_challenge_login_lifecycle() {
 
     let port = 45134;
     let webui_port = port - 1;
-    let master_key_str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
     // Build configuration
     let config = AppConfig {
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -287,10 +285,10 @@ async fn test_rest_auth_key_challenge_login_lifecycle() {
         security: SecurityConfig {
             mode: "auth_key".to_string(),
             auth_key: Some(AuthKeyConfig {
-                system_stream: "test_keys".to_string(),
-                allow_local_auto_generation: true,
+                system_stream: "auth_keys".to_string(),
+                allow_local_auto_generation: false,
             }),
-            master_key: Some(master_key_str.to_string()),
+            master_key: None,
             encryption: Default::default(),
             ztna: None,
         },

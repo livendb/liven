@@ -374,3 +374,156 @@ fn new_folder_gets_a_master_key_path_next_to_the_config() {
     );
     assert!(config.validate().is_ok());
 }
+
+#[cfg(feature = "server")]
+fn run_auth_command(dir: &std::path::Path, command: &str, settings: &str) -> std::process::Output {
+    let path = dir.join("custom.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+[server]
+host = "127.0.0.1"
+db_port = 0
+webui_port = 0
+[storage]
+data_directory = "./isolated"
+[security]
+mode = "auth_key"
+[security.encryption]
+mode = "off"
+[security.auth_key]
+{settings}
+"#
+        ),
+    )
+    .unwrap();
+    std::process::Command::new(env!("CARGO_BIN_EXE_liven"))
+        .current_dir(dir)
+        .env_clear()
+        .args([command, "--config", "custom.toml"])
+        .output()
+        .unwrap()
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn auth_policy_rejects_custom_stream_before_reset() {
+    let dir = tempdir().unwrap();
+    let output = run_auth_command(
+        dir.path(),
+        "reset-key",
+        "system_stream = \"other\"\nallow_local_auto_generation = true",
+    );
+    assert!(
+        !output.status.success(),
+        "reset accepted a custom auth stream"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("security.auth_key.system_stream"));
+    assert!(!dir.path().join("isolated").exists());
+    assert!(!dir.path().join("data").exists());
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn auth_policy_explicit_reset_needs_no_automatic_key() {
+    let dir = tempdir().unwrap();
+    let output = run_auth_command(
+        dir.path(),
+        "reset-key",
+        "system_stream = \"auth_keys\"\nallow_local_auto_generation = false",
+    );
+    assert!(output.status.success());
+    let data = dir.path().join("isolated");
+    assert!(!data.join("liven.key").exists(), "unexpected automatic key");
+    assert!(!dir.path().join("data").exists());
+    let e = StorageEngine::new(&data, 1024 * 1024).unwrap();
+    assert_eq!(e.list_keys("auth_keys"), ["default-admin"]);
+}
+
+#[test]
+fn auth_policy_defaults_and_validation() {
+    use liven::config::SecurityConfig;
+    let parse = |settings: &str| {
+        config::Config::builder()
+            .add_source(config::File::from_str(settings, config::FileFormat::Toml))
+            .build()
+            .unwrap()
+            .try_deserialize::<SecurityConfig>()
+    };
+    let mut app = AppConfig::from_embedded("unused", 32, 16, 16, 64, 4096);
+    app.security = parse("mode = 'auth_key'").unwrap();
+    assert!(app.security.auth_key.is_none());
+    assert!(app.validate_security_with(false).is_ok());
+    for (settings, allowed) in [
+        ("", true),
+        ("system_stream = 'auth_keys'", true),
+        ("allow_local_auto_generation = false", false),
+        ("allow_local_auto_generation = true", true),
+    ] {
+        app.security = parse(&format!("mode='auth_key'\n[auth_key]\n{settings}")).unwrap();
+        let auth = app.security.auth_key.as_ref().unwrap();
+        assert_eq!(auth.system_stream, "auth_keys");
+        assert_eq!(auth.allow_local_auto_generation, allowed);
+        assert!(app.validate_security_with(false).is_ok());
+    }
+    for mode in ["auth_key", "none"] {
+        for stream in [
+            "",
+            "other",
+            "AUTH_KEYS",
+            "Auth_Keys",
+            " auth_keys",
+            "auth_keys ",
+        ] {
+            app.security.mode = mode.into();
+            app.security.auth_key.as_mut().unwrap().system_stream = stream.into();
+            assert!(
+                app.validate_security_with(true)
+                    .unwrap_err()
+                    .contains("security.auth_key.system_stream")
+            );
+        }
+    }
+    for setting in [
+        "system_stream = {}",
+        "allow_local_auto_generation = 'invalid'",
+        "allow_local_auto_generation = 2",
+    ] {
+        assert!(
+            parse(&format!("mode='auth_key'\n[auth_key]\n{setting}")).is_err(),
+            "accepted {setting}"
+        );
+    }
+}
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn auth_policy_server_fails_closed_before_bootstrap() {
+    use liven::config::AuthKeyConfig;
+    let dir = tempdir().unwrap();
+    let e = std::sync::Arc::new(StorageEngine::new(dir.path(), 1 << 20).unwrap());
+    let mut app = AppConfig::from_embedded(dir.path().to_str().unwrap(), 32, 16, 16, 64, 4096);
+    app.server.db_port = 0;
+    app.server.webui_port = 0;
+    app.security.mode = "auth_key".into();
+    app.security.encryption.mode = "off".into();
+    for (stream, allowed, field) in [
+        ("other", true, "system_stream"),
+        ("auth_keys", false, "allow_local_auto_generation"),
+    ] {
+        app.security.auth_key = Some(AuthKeyConfig {
+            system_stream: stream.into(),
+            allow_local_auto_generation: allowed,
+        });
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            liven::server::run_server(e.clone(), app.clone(), false),
+        )
+        .await
+        .expect("server should not start")
+        .unwrap_err();
+        assert!(err.to_string().contains(field), "{err}");
+        assert!(e.list_streams().is_empty());
+    }
+}

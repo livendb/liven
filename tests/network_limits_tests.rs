@@ -111,7 +111,7 @@ mod server {
             security: SecurityConfig {
                 mode: mode.to_string(),
                 auth_key: Some(AuthKeyConfig {
-                    system_stream: "test_keys".to_string(),
+                    system_stream: "auth_keys".to_string(),
                     allow_local_auto_generation: true,
                 }),
                 master_key: Some(
