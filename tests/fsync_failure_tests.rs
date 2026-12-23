@@ -30,6 +30,9 @@ fn fsync_failure_fails_the_ack_and_marks_the_engine_failed() {
         "failed registration must not create a snapshot"
     );
 
+    // The frame reached the file, but the committed scan boundary did not advance.
+    assert!(engine.scan_history_stream("s", 10).unwrap().is_empty());
+
     let second = engine.append("s", "k2", DataValue::String("v".to_string()), false);
     let err = second.expect_err("writes after a failed fsync must be rejected");
     assert!(

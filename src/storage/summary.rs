@@ -47,7 +47,7 @@ struct BloomLayer {
 }
 
 impl BloomLayer {
-    fn new(capacity: usize, target_fp: f64) -> Self {
+    fn layout(capacity: usize, target_fp: f64) -> (u64, u8) {
         let capacity = capacity.max(1);
         let bits_per_key = (-target_fp.ln() / (std::f64::consts::LN_2 * std::f64::consts::LN_2))
             .ceil()
@@ -56,6 +56,11 @@ impl BloomLayer {
         let hashes = ((num_bits as f64 / capacity as f64) * std::f64::consts::LN_2)
             .round()
             .clamp(1.0, 16.0) as u8;
+        (num_bits, hashes)
+    }
+
+    fn new(capacity: usize, target_fp: f64) -> Self {
+        let (num_bits, hashes) = Self::layout(capacity, target_fp);
         Self {
             bits: vec![0u8; num_bits.div_ceil(8) as usize],
             num_bits,
@@ -103,23 +108,26 @@ impl KeyBloom {
         Self::default()
     }
 
+    fn next_layer(&self) -> Option<(usize, f64)> {
+        if self.layers.last().is_some_and(|l| l.inserted < l.capacity) {
+            return None;
+        }
+        let capacity = self
+            .layers
+            .last()
+            .map_or(BLOOM_INITIAL_KEYS, |l| l.capacity.saturating_mul(2));
+        // Layer i targets FP / 2^(i+1); the geometric sum is FP.
+        let target = BLOOM_TARGET_FP / (1u64 << (self.layers.len() as u32 + 1)) as f64;
+        Some((capacity, target.max(1e-9)))
+    }
+
     /// Insert a key, returning the bytes added to the heap footprint.
     pub(crate) fn insert(&mut self, key: &[u8]) -> u64 {
         let h1 = hash_bytes(key);
         let h2 = splitmix64(h1 ^ 0xd6e8_feb8_6659_fd93);
         let mut added = 0u64;
-        let needs_layer = self
-            .layers
-            .last()
-            .is_none_or(|layer| layer.inserted >= layer.capacity);
-        if needs_layer {
-            let capacity = self
-                .layers
-                .last()
-                .map_or(BLOOM_INITIAL_KEYS, |l| l.capacity.saturating_mul(2));
-            // Layer i targets FP / 2^(i+1); the geometric sum is FP.
-            let target = BLOOM_TARGET_FP / (1u64 << (self.layers.len() as u32 + 1)) as f64;
-            let layer = BloomLayer::new(capacity, target.max(1e-9));
+        if let Some((capacity, target)) = self.next_layer() {
+            let layer = BloomLayer::new(capacity, target);
             added += layer.memory_bytes();
             self.layers.push(layer);
         }
@@ -229,6 +237,19 @@ impl SegmentSummary {
             bloom: KeyBloom::new(),
             charged_bytes: SUMMARY_OVERHEAD,
         }
+    }
+
+    /// Exact increase under the summary charge model, before allocating a layer.
+    pub(super) fn insertion_charge(&self, prefix: &IndexKey) -> u64 {
+        let stream = if self.streams.contains(prefix) {
+            0
+        } else {
+            prefix.len() as u64 + STREAM_ENTRY_OVERHEAD
+        };
+        stream
+            + self.bloom.next_layer().map_or(0, |(capacity, target)| {
+                BloomLayer::layout(capacity, target).0.div_ceil(8) + BLOOM_LAYER_OVERHEAD
+            })
     }
 
     /// Add one historical frame. Returns the bytes added to the footprint.

@@ -1101,6 +1101,8 @@ pub struct StorageEngine {
     /// tombstones), keyed by segment id. Rebuilt on startup/lazily when a segment
     /// file is new, changed or missing from the cache.
     history_segments: Arc<RwLock<HashMap<u64, SegmentHistoryMeta>>>,
+    // Only one temporary summary per engine. Other readers scan without pruning.
+    history_build: Mutex<()>,
     /// Highest log sequence applied to derived indexes.
     derived_watermark: Arc<AtomicU64>,
     /// Exact per-namespace index-RAM counters. Looked up once per handle/write so
@@ -1158,8 +1160,8 @@ pub struct StorageEngine {
     /// Used to seed the rollover counter without ever entering the reserved
     /// compaction range.
     max_normal_segment_id: u64,
-    /// Highest segment ID observed across both ranges. Used only to seed the
-    /// compaction counter so a leftover compacted file is never reused.
+    /// Highest segment ID observed at recovery. Seeds the compaction counter
+    /// and distinguishes new compaction outputs from recovered files.
     max_segment_id: u64,
     /// Phase 2 integrity manifest and anchors. `None` when disabled.
     integrity: Option<Arc<Integrity>>,
@@ -1279,6 +1281,47 @@ fn adjust_history_charge(index_ram_bytes: &Arc<AtomicU64>, delta: i64) {
         let _ = index_ram_bytes.try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
             Some(value.saturating_sub((-delta) as u64))
         });
+    }
+}
+
+// Like retained segment summaries, lazy candidates span namespaces and
+// charge only the global index counter. A failed or stale scan rolls back.
+struct SummaryReservation<'a> {
+    engine: &'a StorageEngine,
+    bytes: u64,
+}
+
+impl SummaryReservation<'_> {
+    fn grow(&mut self, added: u64) -> bool {
+        if added == 0 {
+            return true;
+        }
+        // Respect headroom promised to an in-flight batch. Optional growth
+        // must not queue the scan behind an fsync for every new Bloom layer.
+        let Ok(_barrier) = self.engine.active_file.try_lock() else {
+            return false;
+        };
+        let reserved =
+            self.engine
+                .index_ram_bytes
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+                    used.checked_add(added).filter(|&total| {
+                        total <= self.engine.max_index_ram_bytes && total <= i64::MAX as u64
+                    })
+                });
+        if reserved.is_err() {
+            return false;
+        }
+        self.bytes += added;
+        true
+    }
+}
+
+impl Drop for SummaryReservation<'_> {
+    fn drop(&mut self) {
+        self.engine
+            .index_ram_bytes
+            .fetch_sub(self.bytes, Ordering::SeqCst);
     }
 }
 
@@ -2301,6 +2344,7 @@ impl StorageEngine {
             timestamp_indexes: timestamp_indexes.clone(),
             auth_lookup_index: Arc::new(Mutex::new(AuthLookupIndex::default())),
             history_segments: history_segments.clone(),
+            history_build: Mutex::new(()),
             derived_watermark: derived_watermark.clone(),
             namespace_ram: namespace_ram.clone(),
             ns_high_water: ns_high_water.clone(),
@@ -2756,6 +2800,7 @@ impl StorageEngine {
             timestamp_indexes,
             auth_lookup_index: Arc::new(Mutex::new(AuthLookupIndex::default())),
             history_segments,
+            history_build: Mutex::new(()),
             derived_watermark,
             namespace_ram,
             ns_high_water,
@@ -6381,7 +6426,7 @@ impl StorageEngine {
                 && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
                 && let Ok(segment_id) = stem.parse::<u64>()
             {
-                let file_len = path.metadata().map(|m| m.len()).unwrap_or(0);
+                let file_len = path.metadata().map_err(LivenError::Io)?.len();
                 files.push((segment_id, path, file_len));
             }
         }
@@ -6389,28 +6434,37 @@ impl StorageEngine {
         Ok(files)
     }
 
-    /// Build a summary for one segment using the buffered log scanner. Never
-    /// called at open; only on the first history query that needs it (or from
-    /// recovery when a snapshot carries a summary).
+    /// The caller pins segment files with backup_lock, not the flusher barrier.
     fn build_history_summary(
         &self,
         segment_id: u64,
         path: &Path,
-        len_hint: Option<u64>,
-    ) -> crate::error::Result<SegmentHistoryMeta> {
+        file_len: u64,
+        reservation: &mut SummaryReservation<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> crate::error::Result<Option<SegmentHistoryMeta>> {
+        let mut summary = summary::SegmentSummary::new();
+        if !reservation.grow(summary.charged_bytes()) {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        if let Some(hook) = snapshot_v3_tests::SUMMARY_SCAN.take() {
+            hook();
+        }
         let file = File::open(path).map_err(LivenError::Io)?;
-        let actual_len = file.metadata().map_err(LivenError::Io)?.len();
-        let file_len = len_hint.map_or(actual_len, |l| l.min(actual_len));
+        if file.metadata().map_err(LivenError::Io)?.len() < file_len {
+            return Ok(None);
+        }
         let (format, frame_start) = detect_segment_format(&file, segment_id)?;
         let mut meta = SegmentHistoryMeta::new(file_len);
         if format == SegmentFormat::V2TornHeader || frame_start >= file_len {
-            meta.set_summary(summary::SegmentSummary::new());
-            return Ok(meta);
+            meta.set_summary(summary);
+            return Ok(Some(meta));
         }
         let mut scan_end = file_len;
         let mut has_footer = false;
         if format == SegmentFormat::V3
-            && let Some((_, start)) = read_segment_footer(&file, actual_len)?
+            && let Some((_, start)) = read_segment_footer(&file, file_len)?
         {
             scan_end = start.min(file_len);
             has_footer = true;
@@ -6426,8 +6480,10 @@ impl StorageEngine {
             allow_partial_footer,
             self.cipher.clone(),
         )?;
-        let mut summary = summary::SegmentSummary::new();
         while let Some(frame) = scanner.next_frame()? {
+            if scan_cancelled(cancel) {
+                return Ok(None);
+            }
             if frame.flags & FLAG_STREAM_DROP != 0 || frame.shredded {
                 continue;
             }
@@ -6440,15 +6496,21 @@ impl StorageEngine {
                 parsed.key.as_bytes(),
             )?;
             let stream_prefix = index_key.stream_prefix_of();
+            if !reservation.grow(summary.insertion_charge(&stream_prefix)) {
+                return Ok(None);
+            }
             summary.insert_frame(&index_key, &stream_prefix, frame.timestamp);
         }
         let (_file, outcome) = scanner.finish();
+        if outcome.tear.is_some() {
+            return Ok(None);
+        }
         if outcome.has_frame {
             meta.first_seq = Some(outcome.min_seq);
             meta.last_seq = Some(outcome.max_seq);
         }
         meta.set_summary(summary);
-        Ok(meta)
+        Ok(Some(meta))
     }
 
     fn remove_history_metas(&self, segment_ids: &[u64]) {
@@ -6485,123 +6547,110 @@ impl StorageEngine {
         self.adjust_summary_charge(delta);
     }
 
-    // Caller holds the flusher barrier during admission and publication only.
-    fn install_history_summary(&self, segment_id: u64, mut meta: SegmentHistoryMeta) {
-        let mut delta = 0i64;
-        {
-            let mut map = self.history_segments.write().unwrap();
-            let old = map
-                .get_mut(&segment_id)
-                .map(|existing| existing.take_summary())
-                .unwrap_or(0);
-            let available = self.max_index_ram_bytes.saturating_sub(
-                self.index_ram_bytes
-                    .load(Ordering::SeqCst)
-                    .saturating_sub(old),
-            );
-            if meta.charged_bytes > available {
-                meta.take_summary();
-            }
-            let new_charge = meta.charged_bytes;
-            map.insert(segment_id, meta);
-            delta += new_charge as i64 - old as i64;
-        }
-        self.adjust_summary_charge(delta);
-    }
-
-    /// Ensure every current segment has a summary. Summaries loaded from a v3
-    /// snapshot for sealed segments are already present; missing ones (no
-    /// snapshot, v2 snapshot, after compaction/retention, or the active segment)
-    /// are built here, lazily on the first history query.
-    fn ensure_history_summaries(&self) -> crate::error::Result<()> {
+    /// Callers hold backup_lock for this inventory and the subsequent scan.
+    /// Missing summaries are always candidates, including while another query builds.
+    fn ensure_history_summaries(&self, cancel: Option<&AtomicBool>) -> crate::error::Result<()> {
         let active_id = self.active_segment_id.load(Ordering::SeqCst);
         let files = self.list_segment_files()?;
         let present: HashSet<u64> = files.iter().map(|(id, _, _)| *id).collect();
-        let mut subtract = 0u64;
+        let mut missing = Vec::new();
         {
             let mut map = self.history_segments.write().unwrap();
+            // Rollover can publish a new active segment after directory enumeration.
             map.retain(|id, meta| {
-                if !present.contains(id) {
-                    subtract += meta.take_summary();
-                    false
-                } else {
-                    true
+                if present.contains(id) || (*id >= active_id && *id < COMPACTION_ID_BASE) {
+                    return true;
                 }
+                self.adjust_summary_charge(-(meta.take_summary() as i64));
+                false
             });
-            for (id, _, disk_len) in &files {
-                if *id == active_id {
+            for (id, path, len) in files {
+                // Compaction renames its output before taking backup_lock for
+                // the input/output swap. Do not scan both generations.
+                if id >= COMPACTION_ID_BASE && id > self.max_segment_id && !map.contains_key(&id) {
                     continue;
                 }
-                if let Some(meta) = map.get_mut(id)
-                    && meta.summary.is_some()
-                    && meta.file_len != *disk_len
-                {
-                    subtract += meta.take_summary();
-                    meta.file_len = *disk_len;
+                let meta = map
+                    .entry(id)
+                    .or_insert_with(|| SegmentHistoryMeta::new(len));
+                if id > active_id && id < COMPACTION_ID_BASE {
+                    continue;
+                }
+                if id != active_id && meta.file_len != len {
+                    self.adjust_summary_charge(-(meta.take_summary() as i64));
+                    meta.file_len = len;
+                }
+                if meta.summary.is_none() {
+                    missing.push((id, path, len));
                 }
             }
         }
-        if subtract > 0 {
-            self.adjust_summary_charge(-(subtract as i64));
+        if missing.is_empty() {
+            return Ok(());
         }
-
-        let missing: Vec<(u64, PathBuf, u64)> = {
-            let map = self.history_segments.read().unwrap();
-            files
-                .iter()
-                .filter(|(id, _, len)| {
-                    map.get(id).is_none_or(|meta| {
-                        meta.summary.is_none() || (*id != active_id && meta.file_len != *len)
-                    })
-                })
-                .cloned()
-                .collect()
+        let Ok(_builder) = self.history_build.try_lock() else {
+            return Ok(());
         };
-
-        for (segment_id, path, len) in missing {
-            if segment_id == active_id {
-                // Building the active segment's summary must not race the
-                // flusher appending new frames: hold its write barrier across
-                // the scan and install.
-                let _active = self.active_file.lock().unwrap();
-                let current_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(len);
-                if self
-                    .history_segments
-                    .read()
-                    .unwrap()
-                    .get(&segment_id)
-                    .is_some_and(|meta| meta.summary.is_some() && meta.file_len == current_len)
-                {
+        for (id, path, len) in missing {
+            if scan_cancelled(cancel) {
+                break;
+            }
+            if self
+                .history_segments
+                .read()
+                .unwrap()
+                .get(&id)
+                .is_some_and(|m| m.summary.is_some())
+            {
+                continue;
+            }
+            // active_size advances only after successful group publication.
+            // A disk stat can include bytes from an unacknowledged write.
+            let active = id == active_id;
+            let cut = if active {
+                let Some(size) = self.capture_active_len(id) else {
                     continue;
-                }
-                let meta = self.build_history_summary(segment_id, &path, Some(current_len))?;
-                self.install_history_summary(segment_id, meta);
+                };
+                size
             } else {
-                let meta = self.build_history_summary(segment_id, &path, Some(len))?;
-                let already_built = self
-                    .history_segments
-                    .read()
-                    .unwrap()
-                    .get(&segment_id)
-                    .is_some_and(|existing| existing.summary.is_some() && existing.file_len == len);
-                if !already_built {
-                    let _admission = self.active_file.lock().unwrap();
-                    self.install_history_summary(segment_id, meta);
-                }
+                len
+            };
+            let mut reservation = SummaryReservation {
+                engine: self,
+                bytes: 0,
+            };
+            let Some(candidate) =
+                self.build_history_summary(id, &path, cut, &mut reservation, cancel)?
+            else {
+                continue;
+            };
+            // No replay journal or retry: a changed prefix cannot safely prune.
+            // Leave it missing for the full scan and a later lazy build.
+            let _publish = self.active_file.lock().unwrap();
+            if scan_cancelled(cancel)
+                || (active
+                    && (self.active_segment_id() != id || *self.active_size.lock().unwrap() != cut))
+            {
+                continue;
+            }
+            let mut map = self.history_segments.write().unwrap();
+            if let Some(meta) = map.get_mut(&id)
+                && meta.summary.is_none()
+            {
+                debug_assert_eq!(candidate.charged_bytes, reservation.bytes);
+                *meta = candidate;
+                reservation.bytes = 0;
             }
         }
         Ok(())
     }
 
     fn capture_active_len(&self, segment_id: u64) -> Option<u64> {
-        if segment_id != self.active_segment_id.load(Ordering::SeqCst) {
+        if segment_id != self.active_segment_id() {
             return None;
         }
-        let guard = self.active_file.lock().unwrap();
-        guard
-            .as_ref()
-            .and_then(|file| file.metadata().ok())
-            .map(|m| m.len())
+        let _barrier = self.active_file.lock().unwrap();
+        (segment_id == self.active_segment_id()).then(|| *self.active_size.lock().unwrap())
     }
 
     fn history_candidates(
@@ -6642,7 +6691,7 @@ impl StorageEngine {
         let mut scan_end = file_len;
         let mut has_footer = false;
         if format == SegmentFormat::V3
-            && let Some((_, start)) = read_segment_footer(&file, actual_len)?
+            && let Some((_, start)) = read_segment_footer(&file, file_len)?
         {
             scan_end = start.min(file_len);
             has_footer = true;
@@ -6763,7 +6812,7 @@ impl StorageEngine {
         // Direct segment-file reader: keep compaction/retention from unlinking
         // inputs until the candidate snapshot has been scanned.
         let _backup = self.backup_lock.read().unwrap();
-        self.ensure_history_summaries()?;
+        self.ensure_history_summaries(cancel)?;
         let candidates = self.history_candidates(|summary| {
             summary.contains_stream(stream_name, namespace)
                 && time_range.is_none_or(|(start, end)| summary.timestamp_overlaps(start, end))
@@ -6812,7 +6861,7 @@ impl StorageEngine {
         max_records: usize,
     ) -> crate::error::Result<Vec<Record>> {
         let _backup = self.backup_lock.read().unwrap();
-        self.ensure_history_summaries()?;
+        self.ensure_history_summaries(None)?;
         let candidates = self.history_candidates(|summary| {
             summary.may_contain_stream_key(stream_name, namespace, key)
         });
@@ -6850,7 +6899,7 @@ impl StorageEngine {
         max_records: usize,
     ) -> crate::error::Result<Vec<Record>> {
         let _backup = self.backup_lock.read().unwrap();
-        self.ensure_history_summaries()?;
+        self.ensure_history_summaries(None)?;
         let candidates = self.history_candidates(|summary| {
             summary.contains_stream(stream_name, Some(namespace))
                 && summary.min_timestamp() <= at_ms
@@ -6998,7 +7047,7 @@ impl StorageEngine {
             return Ok(Vec::new());
         }
         let _backup = self.backup_lock.read().unwrap();
-        self.ensure_history_summaries()?;
+        self.ensure_history_summaries(cancel)?;
         let candidates: Vec<(u64, PathBuf)> = {
             let map = self.history_segments.read().unwrap();
             map.keys().map(|id| (*id, self.segment_path(*id))).collect()
@@ -11997,6 +12046,9 @@ mod snapshot_encryption_plan_tests {
 
 #[cfg(test)]
 mod snapshot_v3_tests {
+    thread_local! {
+        pub(super) static SUMMARY_SCAN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
     use super::*;
     use crate::integrity::IntegrityOptions;
     use tempfile::tempdir;
@@ -12035,6 +12087,254 @@ mod snapshot_v3_tests {
         }
         list.sort_by_key(|(id, _)| *id);
         list
+    }
+
+    #[test]
+    fn history_build_allows_tail_writes_and_concurrent_full_scan() {
+        let dir = tempdir().unwrap();
+        let open = || {
+            options(dir.path(), 1 << 20)
+                .shutdown_snapshot(false)
+                .open()
+                .unwrap()
+        };
+        open().append("s", "k", DataValue::Int(1), false).unwrap();
+        let e = Arc::new(open());
+        let id = e.active_segment_id();
+        let other = e.clone();
+        SUMMARY_SCAN.set(Some(Box::new(move || {
+            assert!(other.active_file.try_lock().is_ok());
+            assert!(other.history_build.try_lock().is_err());
+            std::thread::spawn(move || {
+                other.append("s", "k", DataValue::Int(2), false).unwrap();
+                other
+                    .append_batch(vec![("s".into(), "k".into(), DataValue::Int(3))])
+                    .unwrap();
+                other.replace("s", "k", DataValue::Int(4)).unwrap();
+                other.append_tombstone_batch("s", &["k".into()]).unwrap();
+                other.append_drop_marker_ns(&[], "s").unwrap();
+                other.append("s", "k", DataValue::Int(6), false).unwrap();
+                other
+                    .append_ns(&["other".into()], "s", "k", DataValue::Int(7), false)
+                    .unwrap();
+                other.append("tail", "x", DataValue::Int(8), false).unwrap();
+                assert_eq!(
+                    other
+                        .scan_history_stream_key_ns(&[], "s", "k", 10)
+                        .unwrap()
+                        .len(),
+                    6
+                );
+                assert!(
+                    other.history_segments.read().unwrap()[&id]
+                        .summary
+                        .is_none()
+                );
+            })
+            .join()
+            .unwrap();
+        })));
+        // A prefix-only filter would incorrectly prune this tail-only stream.
+        assert_eq!(e.scan_history_stream("tail", 10).unwrap().len(), 1);
+        assert!(e.history_segments.read().unwrap()[&id].summary.is_none());
+        let before = e.index_usage().used_bytes;
+        let records = e.scan_history_stream_key_ns(&[], "s", "k", 10).unwrap();
+        assert_eq!(
+            records.iter().map(|r| r.sequence_id).collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5, 7]
+        );
+        assert_eq!(
+            e.scan_history_stream_key_ns(&["other".into()], "s", "k", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        let charge = e.history_segments.read().unwrap()[&id].charged_bytes;
+        assert!(charge > 0);
+        assert_eq!(e.index_usage().used_bytes, before + charge);
+        e.append("later", "key", DataValue::Int(9), false).unwrap();
+        assert_eq!(
+            e.scan_history_stream_key("later", "key", 10).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn history_build_releases_cancelled_failed_and_rejected_candidates() {
+        let dir = tempdir().unwrap();
+        let open = || {
+            options(dir.path(), 1 << 20)
+                .shutdown_snapshot(false)
+                .open()
+                .unwrap()
+        };
+        let e = open();
+        e.append_batch(
+            (0..257)
+                .map(|i| ("s".into(), format!("k{i}"), DataValue::Int(i)))
+                .collect(),
+        )
+        .unwrap();
+        let id = e.active_segment_id();
+        let needed = e.history_segments.read().unwrap()[&id].charged_bytes;
+        drop(e);
+        let e = open();
+        let base = e.index_usage().used_bytes;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        SUMMARY_SCAN.set(Some(Box::new(move || flag.store(true, Ordering::SeqCst))));
+        assert!(
+            e.scan_history_stream_with_cancel("s", 300, Some(&cancelled))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(e.index_usage().used_bytes, base);
+        {
+            let mut reservation = SummaryReservation {
+                engine: &e,
+                bytes: 0,
+            };
+            assert!(
+                e.build_history_summary(id, &dir.path().join("absent"), 1, &mut reservation, None)
+                    .is_err()
+            );
+        }
+        assert_eq!(e.index_usage().used_bytes, base);
+        let mut hold = e
+            .reserve_index_bytes(&[], e.max_index_ram_bytes - base - needed + 1)
+            .unwrap();
+        let before = e.index_usage().used_bytes;
+        assert_eq!(e.scan_history_stream("s", 300).unwrap().len(), 257);
+        assert!(e.history_segments.read().unwrap()[&id].summary.is_none());
+        assert_eq!(e.index_usage().used_bytes, before);
+        hold.shrink_to(hold.bytes() - 1);
+        assert_eq!(e.scan_history_stream("s", 300).unwrap().len(), 257);
+        assert_eq!(e.index_usage().used_bytes, e.max_index_ram_bytes);
+        drop(hold);
+        assert_eq!(e.index_usage().used_bytes, base + needed);
+    }
+
+    #[test]
+    fn history_build_rollover_and_compaction_pin_the_input_generation() {
+        let dir = tempdir().unwrap();
+        let open = || {
+            options(dir.path(), 1 << 20)
+                .shutdown_snapshot(false)
+                .open()
+                .unwrap()
+        };
+        open()
+            .append("s", "first", DataValue::Int(1), false)
+            .unwrap();
+        let e = Arc::new(open());
+        let old = e.active_segment_id();
+        let worker = e.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        SUMMARY_SCAN.set(Some(Box::new(move || {
+            worker.force_rollover().unwrap();
+            worker
+                .append("s", "next", DataValue::Int(2), false)
+                .unwrap();
+            assert!(worker.backup_lock.try_write().is_err());
+            let output = worker.segment_path(worker.compaction_counter.load(Ordering::SeqCst));
+            tx.send(std::thread::spawn(move || worker.compact()))
+                .unwrap();
+            let start = std::time::Instant::now();
+            while !output.exists() {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::yield_now();
+            }
+        })));
+        let records = e.scan_history_stream("s", 10).unwrap();
+        assert_eq!(
+            records.iter().map(|r| r.sequence_id).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        rx.recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        assert!(!e.history_segments.read().unwrap().contains_key(&old));
+        assert_eq!(e.scan_history_stream("s", 10).unwrap().len(), 2);
+        let summaries: u64 = e
+            .history_segments
+            .read()
+            .unwrap()
+            .values()
+            .map(|m| m.charged_bytes)
+            .sum();
+        let live: u64 = e
+            .skipmap
+            .iter()
+            .map(|ent| primary_charge(ent.key()) + TIMESTAMP_INDEX_NODE_BYTES)
+            .sum();
+        assert_eq!(e.index_usage().used_bytes, live + summaries);
+    }
+
+    #[cfg(feature = "crypto")]
+    #[test]
+    fn encrypted_history_build_does_not_republish_shredded_segments() {
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let key = dir.path().join("master.key");
+        crate::crypto::MasterKey::generate().save(&key).unwrap();
+        let open = || {
+            let cipher = crate::crypto::open(
+                &data,
+                &crate::crypto::MasterKeyConfig {
+                    path: Some(key.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            options(&data, 1 << 20)
+                .encryption_mode(EncryptionMode::On)
+                .encrypt_metadata(true)
+                .cipher(Arc::new(cipher))
+                .shutdown_snapshot(false)
+                .open()
+                .unwrap()
+        };
+        let e = open();
+        for tenant in ["gone", "keep"] {
+            e.append_ns(&[tenant.into()], "s", "k", DataValue::Int(1), false)
+                .unwrap();
+        }
+        drop(e);
+        let e = Arc::new(open());
+        let old = e.active_segment_id();
+        let other = e.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        SUMMARY_SCAN.set(Some(Box::new(move || {
+            let worker = other.clone();
+            tx.send(std::thread::spawn(move || worker.shred_tenant("gone")))
+                .unwrap();
+            let start = std::time::Instant::now();
+            while other.active_segment_id() == old {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::yield_now();
+            }
+        })));
+        assert_eq!(
+            e.scan_history_stream_key_ns(&["keep".into()], "s", "k", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        rx.recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        assert!(!e.history_segments.read().unwrap().contains_key(&old));
+        assert!(
+            e.scan_history_stream_key_ns(&["gone".into()], "s", "k", 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(e.scan_history_stream("s", 10).unwrap().len(), 1);
     }
 
     #[test]
