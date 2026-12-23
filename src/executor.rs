@@ -2350,10 +2350,7 @@ fn execute_query_visible(
             // Persist the stream drop so recovery does not re-register the
             // stream from its historical frames.
             engine.append_drop_marker_ns(&[], stream_name)?;
-            // Remove the stream from the registry so it no longer appears in
-            // listings and no longer counts against the per-namespace cap,
-            // and clear any memory vector index for it.
-            engine.remove_stream(stream_name);
+            // The flusher removes the registration when the drop commits.
             engine.memory_indexes.forget_stream(&[], stream_name);
             let timestamp = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)

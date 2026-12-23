@@ -386,7 +386,7 @@ fn test_scan_excludes_tombstone_frames() {
 }
 
 #[test]
-fn test_recovery_excludes_fully_tombstoned_streams() {
+fn test_log_only_recovery_excludes_fully_tombstoned_streams() {
     let path = std::env::temp_dir().join(format!(
         "liven_recovery_tombstone_{}",
         std::time::SystemTime::now()
@@ -430,9 +430,13 @@ fn test_recovery_excludes_fully_tombstoned_streams() {
         engine.compact().unwrap();
     }
 
-    // Second engine instance (simulates server restart)
+    // Strict recovery skips snapshots. Once compaction removes the active
+    // frames, the log alone cannot establish this registration.
     {
-        let engine = StorageEngine::new(&path, 1024 * 1024).unwrap();
+        let engine =
+            StorageEngine::new_with_recovery_mode(&path, 1024 * 1024, RecoveryMode::Strict)
+                .unwrap();
+        assert!(engine.loaded_snapshot_watermark().is_none());
         let streams = engine.list_streams();
 
         assert!(
@@ -455,7 +459,7 @@ fn test_recovery_excludes_fully_tombstoned_streams() {
 }
 
 #[test]
-fn test_recovery_stream_limit_excludes_tombstoned_streams() {
+fn test_compaction_snapshot_preserves_empty_registrations_unlike_log_only_replay() {
     let path = std::env::temp_dir().join(format!(
         "liven_recovery_limit_{}",
         std::time::SystemTime::now()
@@ -481,9 +485,26 @@ fn test_recovery_stream_limit_excludes_tombstoned_streams() {
         engine.compact().unwrap();
     }
 
-    // Restart — should only see s1 as active
+    // Snapshot recovery retains the two empty registrations and their slots.
     {
-        let engine = StorageEngine::new(&path, 1024 * 1024).unwrap();
+        let engine = liven::storage::StorageOptions::new(&path)
+            .max_streams_per_namespace(3)
+            .open()
+            .unwrap();
+        assert!(engine.loaded_snapshot_watermark().is_some());
+        assert_eq!(engine.list_streams().len(), 3);
+        assert!(engine.list_keys("s2").is_empty());
+        assert!(engine.list_keys("s3").is_empty());
+        assert!(matches!(
+            engine.append("s4", "k", DataValue::Null, false),
+            Err(liven::error::LivenError::StreamLimitExceeded { .. })
+        ));
+    }
+    // Log-only recovery still has only s1's active frames.
+    {
+        let engine =
+            StorageEngine::new_with_recovery_mode(&path, 1024 * 1024, RecoveryMode::Strict)
+                .unwrap();
         let streams = engine.list_streams();
         assert!(!streams.contains(&"s2".to_string()));
         assert!(!streams.contains(&"s3".to_string()));

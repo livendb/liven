@@ -25,6 +25,11 @@ fn fsync_failure_fails_the_ack_and_marks_the_engine_failed() {
     );
     assert!(engine.is_failed(), "the engine must enter a failed state");
 
+    assert!(
+        engine.write_snapshot().unwrap().is_none(),
+        "failed registration must not create a snapshot"
+    );
+
     let second = engine.append("s", "k2", DataValue::String("v".to_string()), false);
     let err = second.expect_err("writes after a failed fsync must be rejected");
     assert!(
