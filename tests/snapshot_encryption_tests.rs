@@ -108,6 +108,30 @@ fn encrypted_snapshot_round_trip_and_skip_plan() {
 }
 
 #[test]
+fn encrypted_snapshot_falls_back_and_replays_the_tail() {
+    let (_root, data, key) = setup();
+    let newest = {
+        let engine = encrypted_options(&data, &key)
+            .segment_size(1 << 20)
+            .open()
+            .unwrap();
+        append_many(&engine, "before", 4);
+        engine.write_snapshot().unwrap().unwrap();
+        append_many(&engine, "after", 1);
+        engine.write_snapshot().unwrap().unwrap()
+    };
+    let mut bytes = fs::read(&newest).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(newest, bytes).unwrap();
+    let engine = encrypted_options(&data, &key)
+        .segment_size(1 << 20)
+        .open()
+        .unwrap();
+    assert_eq!(engine.loaded_snapshot_watermark(), Some(4));
+    assert!(engine.get("events", "after-0").unwrap().is_some());
+}
+
+#[test]
 fn tampered_encrypted_snapshot_is_discarded_and_full_replay_opens() {
     let (_root, data, key) = setup();
     {

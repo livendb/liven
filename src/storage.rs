@@ -1881,6 +1881,20 @@ fn build_snapshot_sealed_segments(
     Ok(out)
 }
 
+/// Discovery needs only the watermark. Recovery still validates the entire
+/// snapshot in `load_snapshot_file` before trusting any payload data.
+fn snapshot_candidate(entry: std::io::Result<fs::DirEntry>) -> Option<(u64, PathBuf)> {
+    let path = entry.ok()?.path();
+    if path.extension().and_then(|s| s.to_str()) != Some("snap") {
+        return None;
+    }
+    let file = File::open(&path).ok()?;
+    let mut header_buf = [0u8; snapshot::SNAPSHOT_HEADER_LEN];
+    file.read_exact_at(&mut header_buf, 0).ok()?;
+    let header = snapshot::SnapshotHeader::decode(&header_buf).ok()?;
+    Some((header.watermark, path))
+}
+
 impl SnapshotWriter {
     fn snapshots_dir(&self) -> PathBuf {
         self.data_dir.join("snapshots")
@@ -2048,20 +2062,7 @@ impl SnapshotWriter {
         let Ok(entries) = fs::read_dir(&dir) else {
             return;
         };
-        let mut snapshots: Vec<(u64, PathBuf)> = entries
-            .filter_map(|e| e.ok())
-            .filter_map(|e| {
-                let path = e.path();
-                if path.extension().and_then(|s| s.to_str()) != Some("snap") {
-                    return None;
-                }
-                let file = File::open(&path).ok()?;
-                let mut header_buf = [0u8; snapshot::SNAPSHOT_HEADER_LEN];
-                file.read_exact_at(&mut header_buf, 0).ok()?;
-                let header = snapshot::SnapshotHeader::decode(&header_buf).ok()?;
-                Some((header.watermark, path))
-            })
-            .collect();
+        let mut snapshots: Vec<_> = entries.filter_map(snapshot_candidate).collect();
         snapshots.sort_by_key(|(watermark, _)| std::cmp::Reverse(*watermark));
         for (_, path) in snapshots.into_iter().skip(2) {
             if path != keep {
@@ -4078,18 +4079,7 @@ impl StorageEngine {
     fn load_snapshot_with_deleted(&self, deleted: &HashSet<u64>) -> Option<snapshot::SnapshotData> {
         let dir = self.snapshots_dir();
         let entries = fs::read_dir(&dir).ok()?;
-        let mut snapshots: Vec<(u64, PathBuf)> = entries
-            .filter_map(|e| e.ok())
-            .filter_map(|e| {
-                let path = e.path();
-                if path.extension().and_then(|s| s.to_str()) != Some("snap") {
-                    return None;
-                }
-                let bytes = fs::read(&path).ok()?;
-                let header = snapshot::SnapshotHeader::decode(&bytes).ok()?;
-                Some((header.watermark, path))
-            })
-            .collect();
+        let mut snapshots: Vec<_> = entries.filter_map(snapshot_candidate).collect();
         snapshots.sort_by_key(|(watermark, _)| std::cmp::Reverse(*watermark));
         for (_, path) in snapshots {
             match self.load_snapshot_file(&path, deleted) {
@@ -11641,22 +11631,12 @@ impl StorageEngine {
         let dir = self.snapshots_dir();
         let entries = fs::read_dir(&dir).ok()?;
         let mut best: Option<(u64, PathBuf)> = None;
-        for entry in entries.filter_map(|e| e.ok()) {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("snap") {
+        for (watermark, path) in entries.filter_map(snapshot_candidate) {
+            if watermark > cut_seq {
                 continue;
             }
-            let Ok(bytes) = fs::read(&path) else {
-                continue;
-            };
-            let Ok(header) = snapshot::SnapshotHeader::decode(&bytes) else {
-                continue;
-            };
-            if header.watermark > cut_seq {
-                continue;
-            }
-            if best.as_ref().is_none_or(|(w, _)| header.watermark > *w) {
-                best = Some((header.watermark, path));
+            if best.as_ref().is_none_or(|(w, _)| watermark > *w) {
+                best = Some((watermark, path));
             }
         }
         best
@@ -12335,6 +12315,108 @@ mod snapshot_v3_tests {
                 .is_empty()
         );
         assert_eq!(e.scan_history_stream("s", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn snapshot_candidates_use_header_watermarks_and_inclusive_backup_cuts() {
+        let dir = tempdir().unwrap();
+        let e = options(dir.path(), 1 << 20)
+            .shutdown_snapshot(false)
+            .open()
+            .unwrap();
+        assert!(e.newest_snapshot_at_or_before(u64::MAX).is_none());
+        assert!(e.load_snapshot().is_none());
+        write_keys(&e, 2, 8);
+        let old = e.write_snapshot().unwrap().unwrap();
+        write_keys(&e, 2, 8);
+        let new = e.write_snapshot().unwrap().unwrap();
+        let snaps = e.snapshots_dir();
+        fs::rename(old, snaps.join("z.snap")).unwrap();
+        fs::rename(new, snaps.join("a.snap")).unwrap();
+        let old = snaps.join("z.snap");
+        let new = snaps.join("a.snap");
+        assert!(e.newest_snapshot_at_or_before(1).is_none());
+        for cut in [2, 3] {
+            assert_eq!(e.newest_snapshot_at_or_before(cut), Some((2, old.clone())));
+        }
+        for cut in [4, 5] {
+            assert_eq!(e.newest_snapshot_at_or_before(cut), Some((4, new.clone())));
+        }
+        assert_eq!(e.load_snapshot().unwrap().watermark, 4);
+
+        let mut header = snapshot::SnapshotHeader::decode(&fs::read(&new).unwrap()).unwrap();
+        header.watermark = 9;
+        let mut magic = header.encode();
+        magic[0] ^= 1;
+        fs::write(snaps.join("magic.snap"), magic).unwrap();
+        let mut crc = header.encode();
+        crc[20] ^= 1;
+        fs::write(snaps.join("crc.snap"), crc).unwrap();
+        fs::write(
+            snaps.join("short.snap"),
+            &header.encode()[..snapshot::SNAPSHOT_HEADER_LEN - 1],
+        )
+        .unwrap();
+        fs::write(snaps.join("ignored.tmp"), header.encode()).unwrap();
+        header.version = 99;
+        fs::write(snaps.join("future.snap"), header.encode()).unwrap();
+        let gone = snaps.join("gone.snap");
+        fs::copy(&new, &gone).unwrap();
+        let entry = fs::read_dir(&snaps)
+            .unwrap()
+            .flatten()
+            .find(|e| e.path() == gone)
+            .unwrap();
+        fs::remove_file(gone).unwrap();
+        assert!(snapshot_candidate(Ok(entry)).is_none());
+        assert_eq!(e.newest_snapshot_at_or_before(9), Some((4, new.clone())));
+
+        // Directory order is unspecified. Either tie can win, and recovery
+        // must still try its sibling before falling back to watermark 2.
+        let tie = snaps.join("tie.snap");
+        fs::copy(&new, &tie).unwrap();
+        let (watermark, selected) = e.newest_snapshot_at_or_before(9).unwrap();
+        assert_eq!(watermark, 4);
+        assert!(selected == new || selected == tie);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(selected)
+            .unwrap()
+            .set_len(snapshot::SNAPSHOT_HEADER_LEN as u64)
+            .unwrap();
+        assert_eq!(e.load_snapshot().unwrap().watermark, 4);
+        e.snapshot_writer().prune_snapshots(&new);
+        assert!(!old.exists());
+        assert!(new.exists() && tie.exists());
+    }
+
+    #[test]
+    fn snapshot_header_eligibility_does_not_bypass_payload_validation() {
+        let dir = tempdir().unwrap();
+        let open = || {
+            options(dir.path(), 1 << 20)
+                .shutdown_snapshot(false)
+                .open()
+                .unwrap()
+        };
+        let e = open();
+        e.append("empty", "k", DataValue::Int(1), false).unwrap();
+        e.append("empty", "k", DataValue::Null, true).unwrap();
+        e.write_snapshot().unwrap().unwrap();
+        e.append("tail", "k", DataValue::Int(2), false).unwrap();
+        let new = e.write_snapshot().unwrap().unwrap();
+        let mut bytes = fs::read(&new).unwrap();
+        fs::write(&new, &bytes[..snapshot::SNAPSHOT_HEADER_LEN]).unwrap();
+        // Backup selects by header alone; recovery must try the older payload.
+        assert_eq!(e.newest_snapshot_at_or_before(3), Some((3, new.clone())));
+        assert_eq!(e.load_snapshot().unwrap().watermark, 2);
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&new, bytes).unwrap();
+        drop(e);
+        let e = open();
+        assert_eq!(e.loaded_snapshot_watermark(), Some(2));
+        assert!(e.stream_exists_ns(&[], "empty"));
+        assert!(e.get("tail", "k").unwrap().is_some());
     }
 
     #[test]
