@@ -785,7 +785,7 @@ mod server_tests {
             .expect("session cookie")
     }
 
-    async fn ws_connect(ui_port: u16, session: &str) -> TcpStream {
+    async fn ws_upgrade(ui_port: u16, session: &str) -> (String, TcpStream) {
         let mut stream = TcpStream::connect(format!("127.0.0.1:{ui_port}"))
             .await
             .unwrap();
@@ -807,6 +807,11 @@ mod server_tests {
             }
         }
         let head = String::from_utf8(buf).unwrap();
+        (head, stream)
+    }
+
+    async fn ws_connect(ui_port: u16, session: &str) -> TcpStream {
+        let (head, stream) = ws_upgrade(ui_port, session).await;
         assert!(
             head.starts_with("HTTP/1.1 101"),
             "websocket handshake failed: {head}"
@@ -972,8 +977,36 @@ mod server_tests {
             "{native_msg}"
         );
 
+        // No dashboard feed without a session. Both authorized roles receive
+        // the same server-wide schema, without changing their query permissions.
+        let (head, _) = ws_upgrade(ui_port, "").await;
+        assert!(head.starts_with("HTTP/1.1 401"));
+        let (mut ws, mut admin_ws) = tokio::join!(
+            ws_connect(ui_port, &agent_session),
+            ws_connect(ui_port, &admin_session)
+        );
+        for socket in [&mut ws, &mut admin_ws] {
+            let text = tokio::time::timeout(Duration::from_secs(3), ws_read_text(socket))
+                .await
+                .unwrap()
+                .unwrap();
+            let sample: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(sample["type"], "metrics");
+            assert_eq!(sample.as_object().unwrap().len(), 7);
+            for field in [
+                "ram_usage",
+                "disk_size",
+                "segments",
+                "sequence_id",
+                "key_count",
+                "total_streams",
+            ] {
+                assert!(sample[field].is_u64(), "{field}");
+            }
+        }
+        drop(admin_ws);
+
         // 3. WebSocket denial uses the same code and message.
-        let mut ws = ws_connect(ui_port, &agent_session).await;
         ws_send_text(&mut ws, r#"{"type":"query","query":"from(\"secret\")"}"#).await;
         let error_json = tokio::time::timeout(Duration::from_secs(3), async {
             loop {

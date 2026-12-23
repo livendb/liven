@@ -430,6 +430,7 @@ async fn spawn_gated_wait<T: Send + 'static>(
 }
 
 pub struct ServerState {
+    dashboard: DashboardMetrics,
     pub engine: Arc<StorageEngine>,
     pub config: crate::config::AppConfig,
     pub sessions: Mutex<HashMap<String, SessionInfo>>,
@@ -715,6 +716,7 @@ pub async fn run_server(
     let state = Arc::new(ServerState {
         engine: engine.clone(),
         config: config.clone(),
+        dashboard: DashboardMetrics::new(),
         sessions: Mutex::new(HashMap::new()),
         active_connections: Mutex::new(Vec::new()),
         identity_cache: std::sync::RwLock::new(HashMap::new()),
@@ -1724,6 +1726,8 @@ pub async fn run_server(
         let ui_server = axum::serve(ui_listener, ui_app);
 
         tokio::select! {
+            // Scoped to this UI server: dropping run_server cancels the sampler.
+            _ = state.dashboard.run(move || dashboard_sample(&engine)) => unreachable!(),
             res = ui_server => {
                 if let Err(e) = res {
                     return Err(LivenError::Internal(format!("UI server error: {}", e)));
@@ -2066,6 +2070,63 @@ enum WsResponse {
     },
 }
 
+// Only server-wide values belong here. Session checks and delivery stay per socket.
+struct DashboardMetrics {
+    latest: tokio::sync::watch::Sender<Option<String>>,
+    demand: tokio::sync::Notify,
+}
+
+impl DashboardMetrics {
+    fn new() -> Self {
+        Self {
+            latest: tokio::sync::watch::channel(None).0,
+            demand: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<Option<String>> {
+        let mut rx = self.latest.subscribe();
+        rx.mark_changed(); // Deliver an already completed sample immediately.
+        self.demand.notify_one();
+        rx
+    }
+
+    async fn run(&self, collect: impl Fn() -> Option<String> + Clone + Send + 'static) {
+        loop {
+            if self.latest.receiver_count() == 0 {
+                self.latest.send_replace(None);
+                while self.latest.receiver_count() == 0 {
+                    self.demand.notified().await;
+                }
+            }
+            // One outstanding operation per server, independent of query permits.
+            let next = tokio::time::Instant::now() + Duration::from_secs(1);
+            match tokio::task::spawn_blocking(collect.clone()).await {
+                Ok(Some(sample)) => {
+                    self.latest.send_replace(Some(sample));
+                }
+                Ok(None) => (),
+                Err(err) => tracing::warn!("Dashboard metrics task failed: {err}"),
+            }
+            // No queued ticks or catch-up burst if collection was slow.
+            tokio::time::sleep_until(next).await;
+        }
+    }
+}
+
+fn dashboard_sample(engine: &StorageEngine) -> Option<String> {
+    let (ram_usage, disk_size, segments, total_streams) = engine.metrics().unwrap_or_default();
+    serde_json::to_string(&WsResponse::Metrics {
+        ram_usage,
+        disk_size,
+        segments,
+        sequence_id: engine.next_sequence_id(),
+        key_count: engine.live_key_count(),
+        total_streams,
+    })
+    .ok()
+}
+
 async fn handle_socket(
     socket: WebSocket,
     state: Arc<ServerState>,
@@ -2077,7 +2138,6 @@ async fn handle_socket(
     let sender = Arc::new(tokio::sync::Mutex::new(sender));
     let sender_for_stats = sender.clone();
     let sender_for_query = sender.clone();
-    let engine_metrics = state.engine.clone();
 
     // Register this WebSocket connection in active_connections so the background
     // checker can evict it if the key is revoked or role changes. The checker
@@ -2105,37 +2165,19 @@ async fn handle_socket(
         active_conn_guard.track(id);
     }
 
-    // Spawn stats broadcast loop
-    let mut stats_interval = tokio::time::interval(Duration::from_millis(1000));
-    let (stats_cancel_tx, mut stats_cancel_rx) = tokio::sync::oneshot::channel::<()>();
-
+    let mut samples = state.dashboard.subscribe();
     let mut stats_task = TaskGuard::new(tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = stats_interval.tick() => {
-                    let metrics = engine_metrics.metrics().unwrap_or((0, 0, 0, 0));
-                    let next_seq = engine_metrics.next_sequence_id();
-                    let keys = engine_metrics.live_key_count();
-
-                    let resp = WsResponse::Metrics {
-                        ram_usage: metrics.0,
-                        disk_size: metrics.1,
-                        segments: metrics.2,
-                        sequence_id: next_seq,
-                        key_count: keys,
-                        total_streams: metrics.3,
-                    };
-
-                    if let Ok(msg_str) = serde_json::to_string(&resp) {
-                        let mut sender_guard = sender_for_stats.lock().await;
-                        if sender_guard.send(Message::Text(msg_str)).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-                _ = &mut stats_cancel_rx => {
-                    break;
-                }
+        while samples.changed().await.is_ok() {
+            let sample = samples.borrow_and_update().clone();
+            if let Some(text) = sample
+                && sender_for_stats
+                    .lock()
+                    .await
+                    .send(Message::Text(text))
+                    .await
+                    .is_err()
+            {
+                break;
             }
         }
     }));
@@ -2413,7 +2455,6 @@ async fn handle_socket(
         }
     }
 
-    let _ = stats_cancel_tx.send(());
     // Stop background tasks so they cannot keep the socket alive or continue
     // delivering records after this connection is closed/evicted.
     stats_task.abort_and_join().await;
@@ -3686,6 +3727,85 @@ async fn system_config_handler(State(state): State<Arc<ServerState>>) -> impl In
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn dashboard_demand_is_shared_serial_and_scoped() {
+        let dashboard = DashboardMetrics::new();
+        let other = DashboardMetrics::new();
+        let calls = Arc::new(AtomicU64::new(0));
+        let counter = calls.clone();
+        let (release, wait) = std::sync::mpsc::channel();
+        let wait = Arc::new(Mutex::new(wait));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let started = entered.clone();
+        let worker = std::thread::current().id();
+        let collect = move || {
+            assert_ne!(std::thread::current().id(), worker);
+            let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                started.notify_one();
+                wait.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+            Some(n.to_string())
+        };
+        let exercise = async {
+            let mut fast = dashboard.subscribe();
+            entered.notified().await;
+            let mut slow = dashboard.subscribe();
+            // Hold a real blocking call past the next tick. No second job may start.
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            release.send(()).unwrap();
+            fast.wait_for(|s| s.as_deref() == Some("2")).await.unwrap();
+            assert!(other.latest.borrow().is_none());
+            assert_eq!(slow.borrow_and_update().as_deref(), Some("2"));
+            let mut late = dashboard.subscribe();
+            late.changed().await.unwrap();
+            assert_eq!(late.borrow().as_deref(), Some("2"));
+            drop((late, slow));
+            fast.changed().await.unwrap();
+            assert_eq!(fast.borrow().as_deref(), Some("3"));
+            drop(fast);
+            while dashboard.latest.borrow().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            let mut resumed = dashboard.subscribe();
+            resumed.wait_for(Option::is_some).await.unwrap();
+            assert_eq!(resumed.borrow().as_deref(), Some("4"));
+            resumed
+        };
+        let _connected = tokio::select! {
+            _ = dashboard.run(collect) => unreachable!(),
+            result = tokio::time::timeout(Duration::from_secs(10), exercise) => result.unwrap(),
+        };
+        // Dropping the server's select branch drops the collector, even with demand.
+        assert_eq!(Arc::strong_count(&calls), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dashboard_directory_error_preserves_sequence_and_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let moved = dir.path().join("moved");
+        let engine = StorageEngine::new(&path, 1 << 20).unwrap();
+        engine
+            .append("test", "k", DataValue::Int(1), false)
+            .unwrap();
+        std::fs::rename(&path, &moved).unwrap();
+        let sample = dashboard_sample(&engine).unwrap();
+        std::fs::rename(&moved, &path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&sample).unwrap();
+        for field in ["ram_usage", "disk_size", "segments", "total_streams"] {
+            assert_eq!(value[field], 0);
+        }
+        assert_eq!(value["sequence_id"], engine.next_sequence_id());
+        assert_eq!(value["key_count"], 1);
+    }
+
     #[test]
     fn bootstrap_policy_permits_supplied_secrets_and_existing_admins() {
         let dir = tempfile::tempdir().unwrap();
@@ -3861,6 +3981,7 @@ mod tests {
                 64,
                 4096,
             ),
+            dashboard: DashboardMetrics::new(),
             sessions: Mutex::new(HashMap::new()),
             active_connections: Mutex::new(Vec::new()),
             identity_cache: std::sync::RwLock::new(HashMap::new()),
