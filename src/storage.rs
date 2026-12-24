@@ -9470,6 +9470,20 @@ fn execute_batch_append(
         },
     }
 
+    enum PendingReply {
+        Record {
+            response_tx: std::sync::mpsc::SyncSender<Result<Record, ring_buffer::AckError>>,
+            record: Record,
+        },
+        Batch {
+            response_tx: std::sync::mpsc::SyncSender<Result<Vec<Record>, ring_buffer::AckError>>,
+            records: Vec<Record>,
+        },
+        DropStream {
+            response_tx: std::sync::mpsc::SyncSender<Result<(), ring_buffer::AckError>>,
+        },
+    }
+
     let batch_has_replace = batch
         .iter()
         .any(|entry| matches!(entry, ring_buffer::LogEntry::Replace { .. }));
@@ -10370,6 +10384,7 @@ fn execute_batch_append(
         }
     };
     let mut records_iter = batch_records_to_add.into_iter();
+    let mut replies = Vec::with_capacity(pending_completes.len());
 
     for comp in pending_completes {
         match comp {
@@ -10443,7 +10458,10 @@ fn execute_batch_append(
                     }
 
                     let _ = broadcast_tx.send(record.clone());
-                    let _ = response_tx.send(Ok(record));
+                    replies.push(PendingReply::Record {
+                        response_tx,
+                        record,
+                    });
                     offset_acc += frame_len;
                 }
             }
@@ -10500,7 +10518,10 @@ fn execute_batch_append(
                     }
 
                     let _ = broadcast_tx.send(record.clone());
-                    let _ = response_tx.send(Ok(record));
+                    replies.push(PendingReply::Record {
+                        response_tx,
+                        record,
+                    });
                     offset_acc += frame_len;
                 }
             }
@@ -10581,7 +10602,10 @@ fn execute_batch_append(
                         offset_acc += frame_len;
                     }
                 }
-                let _ = response_tx.send(Ok(added_records));
+                replies.push(PendingReply::Batch {
+                    response_tx,
+                    records: added_records,
+                });
             }
             PendingComplete::DropStream { response_tx } => {
                 if let Some((record, frame_len, _, _, ns_ram)) = records_iter.next() {
@@ -10598,7 +10622,7 @@ fn execute_batch_append(
                     }
                     offset_acc += frame_len;
                 }
-                let _ = response_tx.send(Ok(()));
+                replies.push(PendingReply::DropStream { response_tx });
             }
         }
     }
@@ -10611,6 +10635,25 @@ fn execute_batch_append(
         }
     }
     current_sequence_id.store(current_seq, Ordering::SeqCst);
+    for reply in replies {
+        match reply {
+            PendingReply::Record {
+                response_tx,
+                record,
+            } => {
+                let _ = response_tx.send(Ok(record));
+            }
+            PendingReply::Batch {
+                response_tx,
+                records,
+            } => {
+                let _ = response_tx.send(Ok(records));
+            }
+            PendingReply::DropStream { response_tx } => {
+                let _ = response_tx.send(Ok(()));
+            }
+        }
+    }
 
     let mut handles_guard = file_handles.write().unwrap();
     handles_guard.remove(&segment_id);
