@@ -25,6 +25,7 @@ include = [
     "/ui/dist/*.html",
     "/ui/dist/*.svg",
     "/ui/dist/assets/**",
+    "/ui/dist/fonts/**",
 ]
 
 [lib]

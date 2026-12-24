@@ -2096,8 +2096,8 @@ async fn http_guard(
         header::CONTENT_SECURITY_POLICY,
         header::HeaderValue::from_static(
             "default-src 'self'; script-src 'self'; \
-             style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; \
-             font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; \
+             style-src 'self' 'unsafe-inline'; \
+             font-src 'self'; img-src 'self' data: blob:; \
              connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; \
              form-action 'self'; frame-ancestors 'none'",
         ),

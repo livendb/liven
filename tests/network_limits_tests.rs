@@ -296,6 +296,33 @@ mod server {
         http_raw(port, &req).await
     }
 
+    /// Raw HTTP/1.1 GET; returns (status, lowercase headers, body).
+    async fn http_body(port: u16, path: &str) -> (u16, Vec<(String, String)>, Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req =
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("response head terminator");
+        let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+        let mut lines = head.split("\r\n");
+        let status = lines
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let headers = lines
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+            .collect();
+        (status, headers, raw[split + 4..].to_vec())
+    }
+
     fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         headers
             .iter()
@@ -311,10 +338,13 @@ mod server {
         assert_eq!(status, 200);
         assert_eq!(header(&headers, "x-content-type-options"), Some("nosniff"));
         assert_eq!(header(&headers, "x-frame-options"), Some("DENY"));
-        assert!(
-            header(&headers, "content-security-policy")
-                .is_some_and(|v| v.contains("frame-ancestors 'none'"))
-        );
+        let csp = header(&headers, "content-security-policy").expect("CSP header");
+        assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+        assert!(csp.contains("style-src 'self' 'unsafe-inline';"), "{csp}");
+        assert!(csp.contains("font-src 'self';"), "{csp}");
+        assert!(csp.contains("connect-src 'self' ws: wss:;"), "{csp}");
+        assert!(!csp.contains("fonts.googleapis.com"), "{csp}");
+        assert!(!csp.contains("fonts.gstatic.com"), "{csp}");
         // Same-origin browser request is fine and gets no CORS grant.
         let (status, headers) =
             http(ui, "/api/health", &[("Origin", "http://127.0.0.1:46210")]).await;
@@ -627,5 +657,56 @@ mod server {
             matches!(status, 400 | 403),
             "missing Host must not upgrade; got {status}"
         );
+    }
+
+    #[tokio::test]
+    async fn dashboard_fonts_are_served_locally_and_csp_allows_no_external_fonts() {
+        let _dir = start_with(46233, "none", true).await;
+        let ui = 46232;
+
+        let (status, headers, index_body) = http_body(ui, "/").await;
+        assert_eq!(status, 200);
+        let index = String::from_utf8_lossy(&index_body);
+        assert!(!index.contains("fonts.googleapis.com"), "{index}");
+        assert!(!index.contains("fonts.gstatic.com"), "{index}");
+        let csp = header(&headers, "content-security-policy").expect("CSP header");
+        assert!(csp.contains("font-src 'self';"), "{csp}");
+        assert!(csp.contains("style-src 'self' 'unsafe-inline';"), "{csp}");
+        assert!(!csp.contains("fonts.googleapis.com"), "{csp}");
+        assert!(!csp.contains("fonts.gstatic.com"), "{csp}");
+
+        for path in [
+            "/fonts/dm-sans-latin.woff2",
+            "/fonts/dm-sans-latin-ext.woff2",
+            "/fonts/dm-mono-400-latin.woff2",
+            "/fonts/dm-mono-400-latin-ext.woff2",
+            "/fonts/dm-mono-500-latin.woff2",
+            "/fonts/dm-mono-500-latin-ext.woff2",
+        ] {
+            let (status, headers, body) = http_body(ui, path).await;
+            assert_eq!(status, 200, "{path}");
+            assert_eq!(
+                header(&headers, "content-type"),
+                Some("font/woff2"),
+                "{path}"
+            );
+            assert!(body.starts_with(b"wOF2"), "{path}");
+            assert!(body.len() > 1000, "{path}");
+        }
+
+        for path in ["/fonts/OFL-DM-Sans.txt", "/fonts/OFL-DM-Mono.txt"] {
+            let (status, _, license) = http_body(ui, path).await;
+            assert_eq!(status, 200, "{path}");
+            assert!(
+                String::from_utf8_lossy(&license).contains("SIL OPEN FONT LICENSE"),
+                "{path}"
+            );
+        }
+
+        // REST remains available; existing WebSocket upgrade tests cover the
+        // same-origin `/ws` path allowed by `connect-src 'self' ws: wss:`.
+        let (status, _, health) = http_body(ui, "/api/health?type=live").await;
+        assert_eq!(status, 200);
+        assert!(String::from_utf8_lossy(&health).contains("healthy"));
     }
 }
