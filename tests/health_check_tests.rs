@@ -5,13 +5,13 @@
 use liven::config::{AppConfig, LimitsConfig, SecurityConfig, ServerConfig, StorageConfig};
 use liven::server::run_server;
 use liven::storage::StorageEngine;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct EnvGuard {
     key: &'static str,
@@ -137,7 +137,7 @@ async fn get_health(ui_port: u16) -> (u16, String) {
 
 #[tokio::test]
 async fn health_stays_healthy_under_sustained_concurrent_writes() {
-    let _serial = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let engine = Arc::new(StorageEngine::new(dir.path(), 1024 * 1024).unwrap());
     let ui_port = start_server(engine.clone(), dir.path()).await;
@@ -187,7 +187,7 @@ async fn health_stays_healthy_under_sustained_concurrent_writes() {
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn health_reports_unhealthy_when_flusher_is_stalled() {
-    let _serial = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let engine = Arc::new(StorageEngine::new(dir.path(), 1024 * 1024).unwrap());
     let ui_port = start_server(engine.clone(), dir.path()).await;
@@ -225,7 +225,7 @@ async fn health_reports_unhealthy_when_flusher_is_stalled() {
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn health_reports_unhealthy_when_flusher_is_stopped() {
-    let _serial = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = ENV_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let engine = Arc::new(StorageEngine::new(dir.path(), 1024 * 1024).unwrap());
     let ui_port = start_server(engine.clone(), dir.path()).await;

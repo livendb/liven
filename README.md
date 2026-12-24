@@ -55,9 +55,11 @@ docker pull ghcr.io/livendb/liven:latest
 docker run -p 43121:43121 -p 43120:43120 \
   -v liven-data:/var/lib/liven -v liven-anchor:/var/lib/liven-anchor ghcr.io/livendb/liven
 
-# Launch the server
+# Launch locally with integrity.external_anchor_path set outside the data directory
 liven start
 ```
+
+On Linux and macOS the installer verifies the release checksum and installs under `~/.liven` unless run as root. Pass `--env development` for a local cleartext install. Production installs require OpenSSL and preserve an existing configuration and certificate files on upgrade.
 
 ---
 
@@ -100,18 +102,18 @@ docker run -p 43121:43121 -p 43120:43120 \
 cargo build --release --features full
 ./target/release/liven start
 # → Open http://localhost:43120
-# → Admin auth key printed on first start — save it
+# → With local generation, read the initial admin key from data/liven.key (keep it private).
 
 # Insert and query via the embedded Web UI at http://localhost:43120
 
-# Or use the interactive TUI shell
-liven vibe
+# With the repository's auth_key configuration, supply a valid key
+liven vibe --auth-key "<key>"
 
 # Tail a stream in real time
-liven tail events
+liven tail events --auth-key "<key>"
 
 # List streams
-liven list
+liven list --auth-key "<key>"
 ```
 
 ### Embedded in Rust
@@ -120,23 +122,23 @@ Add the dependency with the features you need:
 
 ```toml
 [dependencies]
-liven = "0.3.0"                        # full build (server, TUI, TLS)
+liven = "0.4.0"                        # embedded + integrity; add features = ["full"] for the server bundle
 ```
 
 For a minimal embedded build with no server, TUI, or TLS:
 
 ```toml
 [dependencies]
-liven = { version = "0.3.0", default-features = false }      # core only
+liven = { version = "0.4.0", default-features = false }      # core only
 ```
 
-Select individual features:
+Select one of these alternatives:
 
 ```toml
 [dependencies]
-liven = { version = "0.3.0", default-features = false, features = ["tls"] }   # core + TLS
-liven = { version = "0.3.0", default-features = false, features = ["server", "tls"] }  # core + server + TLS
-liven = { version = "0.3.0", features = ["tui"] }  # full + TUI (already included)
+liven = { version = "0.4.0", default-features = false, features = ["tls"] }   # core + TLS
+liven = { version = "0.4.0", default-features = false, features = ["server", "tls"] }  # core + server + TLS
+liven = { version = "0.4.0", features = ["tui"] }  # embedded + integrity + TUI
 ```
 
 ---
@@ -314,7 +316,7 @@ tokio::spawn(async move {
     }
 });
 
-// Wire streaming (client)
+// Wire streaming (client.listen uses live-only tail, without replay)
 use futures_util::StreamExt;
 let mut stream = client.listen("events").await?;
 while let Some(Ok(record)) = stream.next().await {
@@ -468,7 +470,7 @@ Raw output of the latest run: [`bench-results/2026-10-23-3a6fea2-docker-bench.tx
 
 ## Security
 
-### Auth-key mode (default)
+### Auth-key mode (production default; explicit in the repository's `liven.toml`)
 
 Symmetric keys with BLAKE3 hashing. Four role levels:
 
@@ -505,7 +507,7 @@ Explicit admin key creation and `liven reset-key` are unaffected.
 
 Liven uses Cargo feature flags for modular builds.
 
-The `default` feature set is the pure-Rust embedded library (`integrity` only). The server binary needs `full`.
+The `default` feature set is the pure-Rust embedded library (`integrity` only). `liven start` requires `server`; `full` includes all release features.
 
 | Feature     | What's included                                                     |
 | ----------- | ------------------------------------------------------------------- |

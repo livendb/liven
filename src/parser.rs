@@ -19,7 +19,7 @@ use std::cell::Cell;
 pub const MAX_QUERY_NESTING_DEPTH: usize = 64;
 
 thread_local! {
-    static PARSE_DEPTH: Cell<usize> = Cell::new(0);
+    static PARSE_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
 struct ParseDepthGuard;

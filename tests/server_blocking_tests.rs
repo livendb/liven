@@ -21,10 +21,10 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-static TEST_SERIAL: Mutex<()> = Mutex::new(());
+static TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn serial() -> std::sync::MutexGuard<'static, ()> {
-    TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+    TEST_SERIAL.lock().await
 }
 
 fn free_port() -> u16 {
@@ -413,7 +413,7 @@ fn append_records(engine: &StorageEngine, stream: &str, count: usize) {
 
 #[tokio::test]
 async fn expensive_query_offload_keeps_runtime_and_cheap_requests_responsive() {
-    let _serial = serial();
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let engine = open_engine(dir.path());
     append_records(&engine, "f11_slow", 200);
@@ -514,7 +514,7 @@ impl Drop for EnvGuard {
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn rest_ingest_offloads_durability_wait_from_worker() {
-    let _serial = serial();
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let engine = open_engine(dir.path());
     let (_db_port, ui_port) = launch_server(engine.clone(), dir.path(), "none").await;
@@ -563,7 +563,7 @@ async fn rest_ingest_offloads_durability_wait_from_worker() {
 
 #[tokio::test]
 async fn historical_replay_cancellation_stops_scan_and_releases_permit_repeatedly() {
-    let _serial = serial();
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let engine = open_engine(dir.path());
     append_records(&engine, "f11_replay", 400);
@@ -614,7 +614,7 @@ async fn historical_replay_cancellation_stops_scan_and_releases_permit_repeatedl
 
 #[tokio::test]
 async fn blocking_gate_limits_concurrency_and_owns_permits_until_completion() {
-    let _serial = serial();
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let engine = open_engine(dir.path());
     append_records(&engine, "f11_gate", 50);
@@ -691,7 +691,7 @@ async fn blocking_gate_limits_concurrency_and_owns_permits_until_completion() {
 
 #[tokio::test]
 async fn cancelled_request_waiting_for_read_permit_does_not_execute() {
-    let _serial = serial();
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let engine = open_engine(dir.path());
     append_records(&engine, "f11_wait", 30);
@@ -741,7 +741,7 @@ async fn cancelled_request_waiting_for_read_permit_does_not_execute() {
 
 #[tokio::test]
 async fn write_progresses_while_all_read_permits_are_blocked() {
-    let _serial = serial();
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let engine = open_engine(dir.path());
     append_records(&engine, "f11_busy", 50);
@@ -925,7 +925,7 @@ async fn run_queued_rest_revalidation_scenario(action: &str) {
 
 #[tokio::test]
 async fn rest_queued_requests_revalidate_after_revocation_logout_and_role_change() {
-    let _serial = serial();
+    let _serial = serial().await;
     run_queued_rest_revalidation_scenario("revoke").await;
     run_queued_rest_revalidation_scenario("logout").await;
     run_queued_rest_revalidation_scenario("role").await;
@@ -933,7 +933,7 @@ async fn rest_queued_requests_revalidate_after_revocation_logout_and_role_change
 
 #[tokio::test]
 async fn auth_revocation_during_blocked_expensive_query_cancels_and_revokes() {
-    let _serial = serial();
+    let _serial = serial().await;
     const ADMIN_ONE: &str = "f11-admin-one-key-0123456789abcdef0123456789abcdef";
     const ADMIN_TWO: &str = "f11-admin-two-key-0123456789abcdef0123456789abcdef";
     let dir = tempfile::tempdir().unwrap();
@@ -1010,7 +1010,7 @@ async fn auth_revocation_during_blocked_expensive_query_cancels_and_revokes() {
 
 #[tokio::test]
 async fn blocking_task_panic_propagates_error_and_releases_permit() {
-    let _serial = serial();
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let engine = open_engine(dir.path());
     append_records(&engine, "f11_panic", 5);
@@ -1055,7 +1055,7 @@ async fn blocking_task_panic_propagates_error_and_releases_permit() {
 
 #[tokio::test]
 async fn subscription_cleanup_works_while_expensive_query_is_blocked() {
-    let _serial = serial();
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let engine = open_engine(dir.path());
     append_records(&engine, "f11_slow", 50);
@@ -1104,7 +1104,7 @@ async fn subscription_cleanup_works_while_expensive_query_is_blocked() {
 
 #[tokio::test]
 async fn concurrent_reads_writes_and_cancelled_queries_keep_index_consistent() {
-    let _serial = serial();
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let engine = open_engine(dir.path());
     append_records(&engine, "f11_rw", 100);
@@ -1170,7 +1170,7 @@ async fn concurrent_reads_writes_and_cancelled_queries_keep_index_consistent() {
 
 #[tokio::test]
 async fn runtime_shutdown_with_outstanding_blocking_work_completes() {
-    let _serial = serial();
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let engine = open_engine(dir.path());
     append_records(&engine, "f11_shutdown", 200);
@@ -1241,7 +1241,7 @@ async fn runtime_shutdown_with_outstanding_blocking_work_completes() {
 
 #[tokio::test]
 async fn websocket_historical_replay_panic_returns_error_and_creates_no_subscription() {
-    let _serial = serial();
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let engine = open_engine(dir.path());
     append_records(&engine, "f11_ws_panic", 20);
@@ -1282,7 +1282,7 @@ async fn websocket_historical_replay_panic_returns_error_and_creates_no_subscrip
 
 #[tokio::test]
 async fn native_listen_replays_history_and_reports_replay_panic() {
-    let _serial = serial();
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let engine = open_engine(dir.path());
     append_records(&engine, "f11_native_listen", 5);
@@ -1327,10 +1327,9 @@ async fn native_listen_replays_history_and_reports_replay_panic() {
     assert!(wait_until(Duration::from_secs(2), || server_blocking_probe().0 == 0).await);
 }
 
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn cursor_pagination_enforces_scan_limit_across_transports() {
-    let _serial = serial();
+    let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let mut engine = StorageOptions::new(dir.path())
         .max_index_ram_bytes(64 * 1024 * 1024)

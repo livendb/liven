@@ -860,12 +860,16 @@ impl AppConfig {
             }
             existing_master_key(&data_dir, &legacy, env_key, configured_key)
         };
-        let Some((key, source)) = resolved.or_else(|| {
-            config
-                .security
-                .allow_auth_generation()
-                .then(|| generate_local_master_key(&data_dir))
-        }) else {
+        let (key, source) = if let Some(existing) = resolved {
+            existing
+        } else if config.security.allow_auth_generation() {
+            // Configured servers never print the credential. Don't bootstrap an
+            // inaccessible administrator if the key file could not be persisted.
+            let key = generate_master_key();
+            write_master_key_to_keyfile(&data_dir.join("liven.key"), &key)
+                .map_err(|e| ConfigError::Message(format!("could not persist liven.key: {e}")))?;
+            (key, MasterKeySource::Generated)
+        } else {
             // An existing admin needs no bootstrap secret. Only the server can
             // decide that after recovery; never substitute unauthenticated mode.
             config.security.master_key = None;

@@ -618,20 +618,10 @@ fn bootstrap_admin(
         false,
     )?;
 
-    println!("\x1b[1;31m");
-    println!("########################################################################");
-    println!("#                      LIVENDB INITIALIZATION WARNING                  #");
-    println!("########################################################################");
-    println!("\x1b[0m");
-    println!("  A DEFAULT ROOT ADMINISTRATIVE AUTH KEY HAS BEEN GENERATED:");
-    println!();
-    println!("    \x1b[1;33m{}\x1b[0m", raw_key);
-    println!();
-    println!("  Please save this key securely! It will never be shown again.");
-    println!("  All database endpoints on Port 43120 and 43121 are now SECURE BY DEFAULT.");
-    println!("\x1b[1;31m");
-    println!("########################################################################");
-    println!("\x1b[0m");
+    // Provisioned credentials (including liven.key) must not reach service logs.
+    if config_master_key.is_none() {
+        println!("Generated administrator key (save securely): {raw_key}");
+    }
 
     Ok(())
 }
@@ -2431,10 +2421,7 @@ async fn handle_socket(
                             if let Ok(msg_str) = serde_json::to_string(&resp) {
                                 let send_pong = async {
                                     let mut sender_guard = sender.lock().await;
-                                    if sender_guard.send(Message::Text(msg_str)).await.is_err() {
-                                        return false;
-                                    }
-                                    true
+                                    sender_guard.send(Message::Text(msg_str)).await.is_ok()
                                 };
                                 tokio::pin!(send_pong);
                                 let sent = tokio::select! {
@@ -2599,10 +2586,10 @@ pub fn validate_session_and_slide(
 async fn revalidate_rest_session_after_wait(
     state: &Arc<ServerState>,
     headers: &HeaderMap,
-) -> Result<AccessPolicy, Response> {
+) -> Result<AccessPolicy, Box<Response>> {
     match validate_session_and_slide(state, headers) {
         Ok((_, role, rules, _)) => Ok(AccessPolicy::from_role(&role, &rules)),
-        Err(status) => Err(status.into_response()),
+        Err(status) => Err(Box::new(status.into_response())),
     }
 }
 
@@ -2610,11 +2597,13 @@ async fn revalidate_rest_session_after_wait(
 async fn revalidate_admin_after_wait(
     state: &Arc<ServerState>,
     headers: &HeaderMap,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     match validate_session_and_slide(state, headers) {
         Ok((_, role, _, _)) if role == "admin" => Ok(()),
-        Ok(_) => Err((StatusCode::FORBIDDEN, "Forbidden: Admin role required").into_response()),
-        Err(status) => Err(status.into_response()),
+        Ok(_) => Err(Box::new(
+            (StatusCode::FORBIDDEN, "Forbidden: Admin role required").into_response(),
+        )),
+        Err(status) => Err(Box::new(status.into_response())),
     }
 }
 
@@ -2882,7 +2871,7 @@ async fn system_auth_list_keys_handler(
     };
     if waited {
         if let Err(resp) = revalidate_admin_after_wait(&state, &headers).await {
-            return resp;
+            return *resp;
         }
     }
     let engine = state.engine.clone();
@@ -2971,7 +2960,7 @@ async fn system_auth_generate_key_handler(
     };
     if waited {
         if let Err(resp) = revalidate_admin_after_wait(&state, &headers).await {
-            return resp;
+            return *resp;
         }
     }
     let state_for_write = state.clone();
@@ -3056,7 +3045,7 @@ async fn system_auth_revoke_key_handler(
     };
     if waited {
         if let Err(resp) = revalidate_admin_after_wait(&state, &headers).await {
-            return resp;
+            return *resp;
         }
     }
     let state_for_revoke = state.clone();
@@ -3164,7 +3153,7 @@ async fn system_auth_update_role_handler(
     };
     if waited {
         if let Err(resp) = revalidate_admin_after_wait(&state, &headers).await {
-            return resp;
+            return *resp;
         }
     }
     let state_for_update = state.clone();
@@ -3347,7 +3336,7 @@ async fn ingest_handler(
     if waited {
         let access = match revalidate_rest_session_after_wait(&state, &headers).await {
             Ok(access) => access,
-            Err(resp) => return resp,
+            Err(resp) => return *resp,
         };
         if access.stream_rules.is_empty()
             && (access.capabilities & crate::security::CAP_INSERT) == 0
@@ -3461,7 +3450,7 @@ async fn query_handler(
                 let access_for_query = if waited {
                     let access = match revalidate_rest_session_after_wait(&state, &headers).await {
                         Ok(access) => access,
-                        Err(resp) => return resp,
+                        Err(resp) => return *resp,
                     };
                     if let Err(e) = crate::executor::authorize_query_str(&payload.query, &access) {
                         let wire = match e {

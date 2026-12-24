@@ -865,7 +865,7 @@ mod server_tests {
         if opcode == 0x8 {
             return None;
         }
-        Some(String::from_utf8(payload).ok()?)
+        String::from_utf8(payload).ok()
     }
 
     #[test]
@@ -1301,9 +1301,9 @@ mod server_tests {
         let admin_session = login(ui_port, ADMIN_KEY).await;
         let agent_session = login(ui_port, AGENT_KEY).await;
         let unrestricted_session = login(ui_port, UNRESTRICTED_KEY).await;
-        let all_streams = vec!["auth_keys", "memories-1", "memories-2", "other-1", "secret"];
-        let non_admin_streams = vec!["memories-1", "memories-2", "other-1", "secret"];
-        let restricted_streams = vec!["memories-1", "memories-2"];
+        let all_streams = ["auth_keys", "memories-1", "memories-2", "other-1", "secret"];
+        let non_admin_streams = ["memories-1", "memories-2", "other-1", "secret"];
+        let restricted_streams = ["memories-1", "memories-2"];
 
         for (session, expected) in [
             (&agent_session, &restricted_streams[..]),

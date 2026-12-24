@@ -21,19 +21,19 @@ thread_local! {
     static IN_BLOCKING_ENGINE_CONTEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(feature = "test-hooks")]
+#[cfg(all(feature = "test-hooks", feature = "server"))]
 static GATED_BLOCKING_ACTIVE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
-#[cfg(feature = "test-hooks")]
+#[cfg(all(feature = "test-hooks", feature = "server"))]
 static GATED_BLOCKING_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-#[cfg(feature = "test-hooks")]
+#[cfg(all(feature = "test-hooks", feature = "server"))]
 pub(crate) fn reset_blocking_probe() {
     GATED_BLOCKING_ACTIVE.store(0, Ordering::SeqCst);
     GATED_BLOCKING_MAX.store(0, Ordering::SeqCst);
 }
 
-#[cfg(feature = "test-hooks")]
+#[cfg(all(feature = "test-hooks", feature = "server"))]
 pub(crate) fn blocking_probe() -> (usize, usize) {
     (
         GATED_BLOCKING_ACTIVE.load(Ordering::SeqCst),
@@ -41,9 +41,11 @@ pub(crate) fn blocking_probe() -> (usize, usize) {
     )
 }
 
+#[cfg(feature = "server")]
 /// Tracks offloaded blocking engine work for deterministic test probes.
 pub(crate) struct BlockingProbeGuard;
 
+#[cfg(feature = "server")]
 impl BlockingProbeGuard {
     pub(crate) fn new() -> Self {
         #[cfg(feature = "test-hooks")]
@@ -55,6 +57,7 @@ impl BlockingProbeGuard {
     }
 }
 
+#[cfg(feature = "server")]
 impl Drop for BlockingProbeGuard {
     fn drop(&mut self) {
         #[cfg(feature = "test-hooks")]
@@ -64,9 +67,11 @@ impl Drop for BlockingProbeGuard {
     }
 }
 
+#[cfg(feature = "server")]
 /// RAII marker for code executing inside a server offloaded blocking closure.
 pub(crate) struct EngineBlockingGuard(bool);
 
+#[cfg(feature = "server")]
 impl EngineBlockingGuard {
     pub(crate) fn enter() -> Self {
         let prev = IN_BLOCKING_ENGINE_CONTEXT.with(|cell| cell.replace(true));
@@ -74,6 +79,7 @@ impl EngineBlockingGuard {
     }
 }
 
+#[cfg(feature = "server")]
 impl Drop for EngineBlockingGuard {
     fn drop(&mut self) {
         IN_BLOCKING_ENGINE_CONTEXT.with(|cell| cell.set(self.0));
@@ -355,6 +361,7 @@ pub fn execute_query_for_access(
 /// Cancellable variant used by server transports. Cancellation only aborts
 /// read-only pipeline/listen scans; mutations run to completion so durability
 /// and index consistency are preserved.
+#[cfg(any(feature = "server", test))]
 pub(crate) fn execute_query_for_access_cancellable(
     engine: &StorageEngine,
     query: &Query,
@@ -368,6 +375,7 @@ pub(crate) fn execute_query_for_access_cancellable(
 /// directly on the async transport task without blocking-pool overhead.
 /// Scans, aggregations, history reads, list/explain scans, memory recall,
 /// cross-stream correlation and all mutations return false.
+#[cfg(any(feature = "server", test))]
 pub(crate) fn query_is_cheap(query: &Query) -> bool {
     match query {
         Query::Status => true,
@@ -393,6 +401,7 @@ pub(crate) fn query_is_cheap(query: &Query) -> bool {
 /// True for queries that perform durable mutations (or admin mutation work)
 /// and should use the shared blocking gate without consuming the read-query
 /// permit reservation.
+#[cfg(any(feature = "server", test))]
 pub(crate) fn query_is_mutation(query: &Query) -> bool {
     matches!(
         query,
@@ -3437,6 +3446,7 @@ pub fn execute_query_stream(
 /// Historical replay runs on the blocking pool so a cancelled transport task
 /// can stop waiting for it. The live subscription is still opened only after
 /// the replay is collected, preserving the synchronous path's ordering.
+#[cfg(feature = "server")]
 pub(crate) async fn execute_query_stream_for_access(
     engine: Arc<StorageEngine>,
     stages: Vec<PipelineStage>,

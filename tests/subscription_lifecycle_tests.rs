@@ -301,7 +301,7 @@ async fn ws_read_text(stream: &mut TcpStream) -> Option<String> {
     if opcode == 0x8 {
         return None;
     }
-    Some(String::from_utf8(payload).ok()?)
+    String::from_utf8(payload).ok()
 }
 
 async fn ws_read_until(stream: &mut TcpStream, needle: &str) -> String {
@@ -343,13 +343,15 @@ async fn native_idle_tail_disconnect_releases_subscription_and_connection() {
     );
     assert!(
         wait_for(Duration::from_secs(3), || {
-            server.engine.conn_semaphore.available_permits()
-                == server.engine.max_connections
+            server.engine.conn_semaphore.available_permits() == server.engine.max_connections
         })
         .await,
         "native connection slot leaked after disconnect"
     );
-    assert_eq!(status_active_connections(server.db_port, ADMIN_KEY).await, 1);
+    assert_eq!(
+        status_active_connections(server.db_port, ADMIN_KEY).await,
+        1
+    );
     let _ = &server.dir;
 }
 
@@ -411,8 +413,7 @@ async fn native_listen_disconnect_during_historical_replay_cleans_up() {
     );
     assert!(
         wait_for(Duration::from_secs(3), || {
-            server.engine.conn_semaphore.available_permits()
-                == server.engine.max_connections
+            server.engine.conn_semaphore.available_permits() == server.engine.max_connections
         })
         .await,
         "connection slot leaked after disconnect during listen replay"
@@ -496,8 +497,7 @@ async fn native_disconnect_clears_active_connection_registry() {
     drop(conns);
     assert!(
         wait_for(Duration::from_secs(3), || {
-            server.engine.conn_semaphore.available_permits()
-                == server.engine.max_connections
+            server.engine.conn_semaphore.available_permits() == server.engine.max_connections
         })
         .await,
         "connection tasks did not exit"
@@ -686,7 +686,12 @@ async fn websocket_same_session_tab_close_keeps_other_tab_registered() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     server
         .engine
-        .append("events", "still-visible", DataValue::String("ok".into()), false)
+        .append(
+            "events",
+            "still-visible",
+            DataValue::String("ok".into()),
+            false,
+        )
         .unwrap();
     let got = ws_read_until(&mut tab_b, "still-visible").await;
     assert!(got.contains("query_result"), "{got}");
@@ -712,7 +717,11 @@ async fn websocket_same_session_tab_close_keeps_other_tab_registered() {
         }
     })
     .await;
-    assert_eq!(closed.ok(), Some(true), "tab B was not closed after downgrade");
+    assert_eq!(
+        closed.ok(),
+        Some(true),
+        "tab B was not closed after downgrade"
+    );
     assert!(
         wait_for(Duration::from_secs(3), || {
             server.engine.broadcast_subscriber_count() == baseline

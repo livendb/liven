@@ -153,9 +153,7 @@ impl KeyBloom {
     #[cfg(test)]
     pub(crate) fn force_all_bits(&mut self) {
         for layer in &mut self.layers {
-            for b in &mut layer.bits {
-                *b = 0xFF;
-            }
+            layer.bits.fill(0xFF);
         }
     }
 

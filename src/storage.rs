@@ -547,6 +547,7 @@ impl AuthKeySet {
         }
     }
 
+    #[cfg(feature = "server")]
     fn first(&self) -> Option<&str> {
         match self {
             Self::One(key) => Some(key.as_ref()),
@@ -554,6 +555,8 @@ impl AuthKeySet {
         }
     }
 }
+
+type AuthFields = (Option<Arc<str>>, Option<Arc<str>>);
 
 impl AuthLookupIndex {
     fn charged_bytes(&self) -> u64 {
@@ -568,7 +571,7 @@ impl AuthLookupIndex {
         }
     }
 
-    fn extract_fields(value: &DataValue) -> Option<(Option<Arc<str>>, Option<Arc<str>>)> {
+    fn extract_fields(value: &DataValue) -> Option<AuthFields> {
         let DataValue::String(json) = value else {
             return None;
         };
@@ -701,8 +704,8 @@ struct AuthChargeOverlay {
     base_charged: u64,
     cleared: bool,
     cumulative_delta: i64,
-    base_records: HashMap<Arc<str>, Option<(Option<Arc<str>>, Option<Arc<str>>)>>,
-    records: HashMap<Arc<str>, Option<(Option<Arc<str>>, Option<Arc<str>>)>>,
+    base_records: HashMap<Arc<str>, Option<AuthFields>>,
+    records: HashMap<Arc<str>, Option<AuthFields>>,
     base_lens: HashMap<(AuthFieldKind, Arc<str>), usize>,
     field_delta: HashMap<(AuthFieldKind, Arc<str>), AuthFieldChanges>,
 }
@@ -844,7 +847,7 @@ impl AuthChargeOverlay {
         &mut self,
         index: &AuthLookupIndex,
         storage_key: &str,
-        new_fields: Option<(Option<Arc<str>>, Option<Arc<str>>)>,
+        new_fields: Option<AuthFields>,
     ) -> i64 {
         self.ensure_record(index, storage_key);
         let sk: Arc<str> = Arc::from(storage_key);
@@ -928,12 +931,7 @@ impl AuthChargeOverlay {
         }
     }
 
-    fn commit_apply(
-        &mut self,
-        storage_key: &str,
-        new_fields: Option<(Option<Arc<str>>, Option<Arc<str>>)>,
-        delta: i64,
-    ) {
+    fn commit_apply(&mut self, storage_key: &str, new_fields: Option<AuthFields>, delta: i64) {
         let sk: Arc<str> = Arc::from(storage_key);
         let old_fields = self.records.get(&sk).cloned().unwrap_or(None);
         if let Some((old_hash, old_key_id)) = old_fields {
@@ -3001,11 +2999,7 @@ impl StorageEngine {
                     if replay.contains(id) {
                         continue;
                     }
-                    let Some((file_len, _first, last_seq, compacted)) =
-                        snapshot_list.get(id).copied()
-                    else {
-                        return None;
-                    };
+                    let (file_len, _first, last_seq, compacted) = snapshot_list.get(id).copied()?;
                     let len = fs::metadata(path).ok()?.len();
                     if len != file_len
                         || last_seq > watermark
@@ -6302,6 +6296,7 @@ impl StorageEngine {
     }
 
     /// Candidate storage key for an authentication credential hash.
+    #[cfg(feature = "server")]
     pub(crate) fn auth_storage_key_for_hash(&self, hash: &str) -> Option<String> {
         let index = self.auth_lookup_index.lock().unwrap();
         index
@@ -6312,6 +6307,7 @@ impl StorageEngine {
     }
 
     /// Candidate storage key for an authentication record's `key_id` field.
+    #[cfg(feature = "server")]
     pub(crate) fn auth_storage_key_for_key_id(&self, key_id: &str) -> Option<String> {
         let index = self.auth_lookup_index.lock().unwrap();
         index
@@ -8198,7 +8194,9 @@ fn run_read_test_hook() {
 }
 
 #[cfg(feature = "test-hooks")]
-static SCAN_TEST_HOOK: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>> = Mutex::new(None);
+type ScanTestHook = Arc<dyn Fn(&str) + Send + Sync>;
+#[cfg(feature = "test-hooks")]
+static SCAN_TEST_HOOK: Mutex<Option<ScanTestHook>> = Mutex::new(None);
 #[cfg(feature = "test-hooks")]
 static SCAN_TEST_HOOK_SET: AtomicBool = AtomicBool::new(false);
 
@@ -11863,7 +11861,7 @@ mod history_equivalence_tests {
                         batch.push((
                             stream.to_string(),
                             format!("k{round}-{i}"),
-                            DataValue::Int((round * 10 + i) as i64),
+                            DataValue::Int(round * 10 + i),
                         ));
                     }
                 }

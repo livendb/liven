@@ -527,3 +527,95 @@ async fn auth_policy_server_fails_closed_before_bootstrap() {
         assert!(e.list_streams().is_empty());
     }
 }
+
+#[test]
+fn cli_information_is_successful_and_does_not_log_arguments() {
+    let dir = tempdir().unwrap();
+    for (flag, expected) in [
+        ("--version", env!("CARGO_PKG_VERSION")),
+        ("--help", "Usage:"),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_liven"))
+            .current_dir(dir.path())
+            .env_clear()
+            .args([flag, "--auth-key", "disposable-probe"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains(expected));
+        for bytes in [output.stdout, output.stderr] {
+            assert!(!String::from_utf8_lossy(&bytes).contains("disposable-probe"));
+        }
+    }
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn supplied_bootstrap_key_is_not_printed() {
+    const MARKER: &str = "RC_BOOTSTRAP_OUTPUT_CHILD";
+    const SECRET: &str = "disposable-supplied-credential";
+    if std::env::var_os(MARKER).is_some() {
+        let dir = tempdir().unwrap();
+        let engine = StorageEngine::new(dir.path(), 1 << 20).unwrap();
+        liven::server::bootstrap_auth_keys_table(&engine, Some(SECRET)).unwrap();
+        assert!(engine.get("auth_keys", "default-admin").unwrap().is_some());
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "supplied_bootstrap_key_is_not_printed",
+            "--nocapture",
+        ])
+        .env(MARKER, "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    for bytes in [output.stdout, output.stderr] {
+        assert!(!String::from_utf8_lossy(&bytes).contains(SECRET));
+    }
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn failed_local_key_persistence_rejects_config_load() {
+    const MARKER: &str = "RC_KEY_PERSISTENCE_CHILD";
+    if std::env::var_os(MARKER).is_some() {
+        let err = AppConfig::load_from(Some(std::path::Path::new("custom.toml")))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("could not persist liven.key"), "{err}");
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let blocker = dir.path().join("not-a-directory");
+    std::fs::write(&blocker, "file").unwrap();
+    std::fs::write(
+        dir.path().join("custom.toml"),
+        format!(
+            "[storage]\ndata_directory = {:?}\n[security]\nmode = \"auth_key\"\n",
+            blocker.join("db")
+        ),
+    )
+    .unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .current_dir(dir.path())
+        .env_clear()
+        .env(MARKER, "1")
+        .args([
+            "--exact",
+            "failed_local_key_persistence_rejects_config_load",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    assert!(!blocker.join("db").exists());
+}

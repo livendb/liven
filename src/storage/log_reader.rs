@@ -449,7 +449,7 @@ impl LogReader {
     }
 
     fn open_next_segment(&mut self) -> crate::error::Result<bool> {
-        while self.next_segment < self.segments.len() {
+        if self.next_segment < self.segments.len() {
             let index = self.next_segment;
             self.next_segment += 1;
             let descriptor = &self.segments[index];
@@ -535,9 +535,27 @@ pub(crate) fn read_first_frame_seq(file: &File, frame_start: u64, scan_end: u64)
     Some(seq_id)
 }
 
+/// First committed frame sequence in a segment file, if any.
+pub(crate) fn first_seq_in_segment_file(path: &Path, segment_id: u64) -> Option<u64> {
+    let file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let (format, frame_start) = detect_segment_format(&file, segment_id).ok()?;
+    if format == SegmentFormat::V2TornHeader {
+        return None;
+    }
+    let mut scan_end = file_len;
+    if format == SegmentFormat::V3
+        && let Ok(Some((_, start))) = read_segment_footer(&file, file_len)
+    {
+        scan_end = start;
+    }
+    read_first_frame_seq(&file, frame_start, scan_end)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "crypto")]
     use crate::cipher::EncryptionMode;
     use crate::storage::{
         FLAG_ACTIVE, FLAG_TOMBSTONE, StorageOptions, detect_segment_format, parse_payload_metadata,
@@ -1126,21 +1144,4 @@ mod tests {
         }
         assert!(n > 0);
     }
-}
-
-/// First committed frame sequence in a segment file, if any.
-pub(crate) fn first_seq_in_segment_file(path: &Path, segment_id: u64) -> Option<u64> {
-    let file = File::open(path).ok()?;
-    let file_len = file.metadata().ok()?.len();
-    let (format, frame_start) = detect_segment_format(&file, segment_id).ok()?;
-    if format == SegmentFormat::V2TornHeader {
-        return None;
-    }
-    let mut scan_end = file_len;
-    if format == SegmentFormat::V3
-        && let Ok(Some((_, start))) = read_segment_footer(&file, file_len)
-    {
-        scan_end = start;
-    }
-    read_first_frame_seq(&file, frame_start, scan_end)
 }

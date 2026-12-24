@@ -23,7 +23,7 @@ fn concurrent_writes_to_many_streams_keep_every_key() {
             for i in 0..OPS {
                 let q = Query::insert(
                     &name,
-                    &format!("k{i}"),
+                    format!("k{i}"),
                     serde_json::json!({"stream": stream, "i": i}),
                 );
                 execute_query(&engine, &q).expect("insert");
@@ -118,7 +118,7 @@ fn empty_racing_with_inserts_keeps_every_acknowledged_write_accounted_for() {
             for i in 0..OPS {
                 let q = Query::insert(
                     "race",
-                    &format!("w{writer}-{i}"),
+                    format!("w{writer}-{i}"),
                     serde_json::json!({"writer": writer, "i": i}),
                 );
                 execute_query(&engine, &q).expect("insert");
@@ -165,7 +165,7 @@ fn drop_racing_with_inserts_allows_writes_afterwards() {
             for i in 0..OPS {
                 let q = Query::insert(
                     "race",
-                    &format!("w{writer}-{i}"),
+                    format!("w{writer}-{i}"),
                     serde_json::json!({"writer": writer, "i": i}),
                 );
                 execute_query(&engine, &q).expect("insert");

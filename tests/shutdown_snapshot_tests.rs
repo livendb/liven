@@ -143,9 +143,11 @@ fn crash_without_close_recovers_by_replay() {
 #[test]
 fn embedded_engine_writes_a_periodic_snapshot() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = LivenConfig::default();
-    config.snapshot_interval_secs = 1;
-    config.max_segment_mb = 1;
+    let config = LivenConfig {
+        snapshot_interval_secs: 1,
+        max_segment_mb: 1,
+        ..Default::default()
+    };
     let db = Liven::open_with_config(dir.path(), config).unwrap();
     db.insert("s", "k1", serde_json::json!({"v": 1})).unwrap();
     assert!(
@@ -174,9 +176,11 @@ fn storage_engine_periodic_snapshot_option() {
 #[test]
 fn interval_zero_disables_only_periodic_snapshots() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = LivenConfig::default();
-    config.snapshot_interval_secs = 0;
-    config.max_segment_mb = 1;
+    let config = LivenConfig {
+        snapshot_interval_secs: 0,
+        max_segment_mb: 1,
+        ..Default::default()
+    };
     let db = Liven::open_with_config(dir.path(), config).unwrap();
     db.insert("s", "k1", serde_json::json!({"v": 1})).unwrap();
     std::thread::sleep(Duration::from_millis(1300));

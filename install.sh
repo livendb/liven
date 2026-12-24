@@ -1,17 +1,6 @@
 #!/bin/sh
 # install.sh - LIVEN Cross-Platform Download & Install Script
 # Fetches the pre-built binary archive from GitHub releases and installs it.
-# Supported targets:
-#   Linux   x86_64  -> liven-linux-amd64.tar.gz
-#   Linux   ARM64   -> liven-linux-arm64.tar.gz
-#   macOS   x86_64  -> liven-macos-amd64.tar.gz
-#   macOS   ARM64   -> liven-macos-arm64.tar.gz
-#   Windows x86_64  -> liven-windows-amd64.zip
-#   Windows ARM64   -> liven-windows-arm64.zip
-#
-# Archive names/formats above MUST match what the release pipeline's
-# `package` job actually uploads — if you rename assets there, update
-# the PLATFORM_ARCH mapping below to match.
 
 set -e
 
@@ -22,9 +11,15 @@ ENV="production"
 VERSION=""
 DETECT_ONLY="false"
 
+invalid_args() {
+  echo "Usage: install.sh [--env production|development] [--version TAG] [--detect-only]" >&2
+  exit 1
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --env)
+      [ "$#" -ge 2 ] || invalid_args
       ENV="$2"
       shift 2
       ;;
@@ -33,11 +28,14 @@ while [ "$#" -gt 0 ]; do
       shift 1
       ;;
     --version)
+      [ "$#" -ge 2 ] || invalid_args
       VERSION="$2"
+      case "$VERSION" in ""|-*|*[!A-Za-z0-9._+-]*) invalid_args ;; esac
       shift 2
       ;;
     --version=*)
       VERSION="${1#*=}"
+      case "$VERSION" in ""|-*|*[!A-Za-z0-9._+-]*) invalid_args ;; esac
       shift 1
       ;;
     --detect-only)
@@ -45,10 +43,11 @@ while [ "$#" -gt 0 ]; do
       shift 1
       ;;
     *)
-      shift 1
+      invalid_args
       ;;
   esac
 done
+case "$ENV" in production|development) ;; *) invalid_args ;; esac
 
 # ---- OS & Architecture detection ----
 OS="$(uname -s 2>/dev/null || echo "Windows")"
@@ -67,6 +66,13 @@ case "$ARCH" in
   aarch64|arm64) ARCH_NORMALIZED="aarch64" ;;
   *)             ARCH_NORMALIZED="$ARCH"    ;;
 esac
+
+
+if [ "$DETECT_ONLY" = false ] && [ "$OS_NORMALIZED" != Windows ] &&
+   [ "$ENV" = production ] && ! command -v openssl >/dev/null 2>&1; then
+  echo "Error: production installation requires openssl." >&2
+  exit 1
+fi
 
 # ---- Resolve version: explicit --version, else latest GitHub release ----
 # On API rate-limit or network failure, fall back to GitHub's
@@ -135,46 +141,22 @@ else
   exit 1
 fi
 
-# Verify an archive against the release's SHA256SUMS when that file exists.
-# Releases published before SHA256SUMS was added do not have the file and
-# continue to install without verification.
+STAGE=$(mktemp -d "${TMPDIR:-/tmp}/liven.XXXXXXXX")
+trap 'rm -rf -- "$STAGE"' EXIT
+trap 'exit 1' HUP INT TERM
+ARCHIVE_PATH="$STAGE/$ARCHIVE_NAME"
+
 verify_checksum() {
   verify_archive_path="$1"
   verify_archive_name="$2"
   verify_checksum_url="${BASE_URL}/SHA256SUMS"
-  verify_checksum_file="/tmp/liven-SHA256SUMS-$$"
-  rm -f "$verify_checksum_file"
-
-  if command -v curl >/dev/null 2>&1; then
-    verify_http_code="$(curl -sSL -o "$verify_checksum_file" -w '%{http_code}' "$verify_checksum_url" 2>/dev/null || true)"
-    if [ "$verify_http_code" = "404" ]; then
-      rm -f "$verify_checksum_file"
-      echo "SHA256SUMS not published for this release; skipping checksum verification."
-      return 0
-    fi
-    if [ "$verify_http_code" != "200" ]; then
-      echo "Error: could not download ${verify_checksum_url} (HTTP ${verify_http_code:-unknown})." >&2
-      rm -f "$verify_checksum_file"
-      return 1
-    fi
-  elif command -v wget >/dev/null 2>&1; then
-    if ! wget -q -O "$verify_checksum_file" "$verify_checksum_url" 2>/dev/null; then
-      rm -f "$verify_checksum_file"
-      echo "SHA256SUMS not published for this release; skipping checksum verification."
-      return 0
-    fi
-  else
-    echo "Error: curl or wget is required to verify ${verify_archive_name}." >&2
+  verify_checksum_file="$STAGE/SHA256SUMS"
+  if ! $DOWNLOAD_CMD "$verify_checksum_file" "$verify_checksum_url" || [ ! -s "$verify_checksum_file" ]; then
+    echo "Error: missing or empty SHA256SUMS." >&2
     return 1
   fi
 
-  if [ ! -s "$verify_checksum_file" ]; then
-    rm -f "$verify_checksum_file"
-    echo "SHA256SUMS not published for this release; skipping checksum verification."
-    return 0
-  fi
-
-  verify_expected="$(awk -v file="$verify_archive_name" '$2 == file {print $1}' "$verify_checksum_file" | head -n 1)"
+  verify_expected="$(awk -v file="$verify_archive_name" '$2 == file {print $1}' "$verify_checksum_file")"
   if [ -z "$verify_expected" ]; then
     echo "Error: SHA256SUMS does not contain an entry for ${verify_archive_name}." >&2
     rm -f "$verify_checksum_file"
@@ -208,23 +190,25 @@ verify_checksum() {
   return 0
 }
 
-# ---- Windows: download, extract (.zip), print instructions ----
-if [ "$OS_NORMALIZED" = "Windows" ]; then
-  echo "Downloading ${ARCHIVE_NAME}..."
-  $DOWNLOAD_CMD "./${ARCHIVE_NAME}" "$ARCHIVE_URL"
-  if ! verify_checksum "./${ARCHIVE_NAME}" "${ARCHIVE_NAME}"; then
-    rm -f "./${ARCHIVE_NAME}"
-    exit 1
-  fi
+echo "Downloading ${ARCHIVE_NAME} from ${ARCHIVE_URL} ..."
+$DOWNLOAD_CMD "$ARCHIVE_PATH" "$ARCHIVE_URL"
+verify_checksum "$ARCHIVE_PATH" "$ARCHIVE_NAME"
+echo "Extracting ${ARCHIVE_NAME}..."
+if command -v unzip >/dev/null 2>&1; then
+  unzip -oq "$ARCHIVE_PATH" -d "$STAGE"
+elif [ "$OS_NORMALIZED" = Windows ] && command -v powershell >/dev/null 2>&1; then
+  (cd "$STAGE" && powershell -NoProfile -Command "Expand-Archive -Path ./$ARCHIVE_NAME -DestinationPath .")
+else
+  echo "Error: unzip is required for extraction." >&2
+  exit 1
+fi
+BINARY_PATH="$STAGE/$BINARY_NAME"
 
-  echo "Extracting ${ARCHIVE_NAME}..."
-  if command -v unzip >/dev/null 2>&1; then
-    unzip -oq "./${ARCHIVE_NAME}"
-  elif command -v powershell >/dev/null 2>&1; then
-    powershell -NoProfile -Command "Expand-Archive -Path '.\\${ARCHIVE_NAME}' -DestinationPath '.'"
-  else
-    echo "Error: neither unzip nor powershell is available for extraction."
-    exit 1
+if [ "$OS_NORMALIZED" = Windows ]; then
+  cp "$ARCHIVE_PATH" "./$ARCHIVE_NAME"
+  cp "$BINARY_PATH" "./$BINARY_NAME"
+  if [ ! -e ./liven.toml ] && [ ! -L ./liven.toml ]; then
+    cp "$STAGE/liven.toml" ./liven.toml
   fi
 
   echo "============================================================"
@@ -235,17 +219,14 @@ if [ "$OS_NORMALIZED" = "Windows" ]; then
   echo "Next steps:"
   echo "  1. Move the binary to your PATH:"
   echo "     move .\\${BINARY_NAME} liven.exe"
-  echo "  2. Run: liven.exe start"
+  echo "  2. Run: liven.exe start --config ./liven.toml"
   echo "  3. Create a liven.toml configuration file as needed."
   echo "============================================================"
   exit 0
 fi
 
 # ---- Unix / macOS: download, extract (.zip), install, configure ----
-# Use system paths only if /usr/local/bin is user-writable (brew on macOS).
-# Otherwise install to ~/.liven/bin — no sudo needed, no password prompts.
-
-if [ -w /usr/local/bin ] 2>/dev/null; then
+if [ "$(id -u)" -eq 0 ]; then
   INSTALL_DIR="/usr/local/bin"
   CONFIG_DIR="/etc/liven"
   DATA_DIR="/var/lib/liven"
@@ -255,6 +236,7 @@ if [ -w /usr/local/bin ] 2>/dev/null; then
   SYSTEM_WIDE=true
 else
   # User-local install — no sudo needed
+  case "${HOME:-}" in /*) ;; *) echo "Error: absolute HOME required." >&2; exit 1 ;; esac
   INSTALL_DIR="${HOME}/.liven/bin"
   CONFIG_DIR="${HOME}/.liven"
   DATA_DIR="${HOME}/.liven/data"
@@ -262,6 +244,37 @@ else
   LOG_DIR="${HOME}/.liven/logs"
   USE_SUDO=""
   SYSTEM_WIDE=false
+fi
+
+if [ -e "$CONFIG_DIR/liven.toml" ] || [ -L "$CONFIG_DIR/liven.toml" ]; then
+  existing_env=""
+  if grep -Eq '^[[:space:]]*environment[[:space:]]*=[[:space:]]*"production"' "$CONFIG_DIR/liven.toml"; then
+    existing_env="production"
+  elif grep -Eq '^[[:space:]]*environment[[:space:]]*=[[:space:]]*"development"' "$CONFIG_DIR/liven.toml"; then
+    existing_env="development"
+  fi
+  if [ -n "$existing_env" ] && [ "$existing_env" != "$ENV" ]; then
+    echo "Error: existing configuration is '$existing_env'; refusing to change it to '$ENV'. Remove $CONFIG_DIR/liven.toml explicitly to switch environments." >&2
+    exit 1
+  fi
+fi
+
+if [ "$ENV" = production ]; then
+  cert_count=0
+  for cert in ca.key ca.crt server.key server.crt; do
+    path="$CONFIG_DIR/certs/$cert"
+    if [ -e "$path" ] || [ -L "$path" ]; then
+      if [ ! -f "$path" ] || [ ! -s "$path" ]; then
+        echo "Error: invalid certificate file: $path" >&2
+        exit 1
+      fi
+      cert_count=$((cert_count + 1))
+    fi
+  done
+  if [ "$cert_count" != 0 ] && [ "$cert_count" != 4 ]; then
+    echo "Error: incomplete certificate set; refusing to overwrite existing files." >&2
+    exit 1
+  fi
 fi
 
 # Check if already installed
@@ -277,17 +290,6 @@ if command -v "$INSTALL_DIR/liven" >/dev/null 2>&1; then
   echo ""
 fi
 
-echo "Downloading ${ARCHIVE_NAME} from ${ARCHIVE_URL} ..."
-$DOWNLOAD_CMD "/tmp/${ARCHIVE_NAME}" "$ARCHIVE_URL"
-if ! verify_checksum "/tmp/${ARCHIVE_NAME}" "${ARCHIVE_NAME}"; then
-  rm -f "/tmp/${ARCHIVE_NAME}"
-  exit 1
-fi
-
-echo "Extracting ${ARCHIVE_NAME}..."
-# Files are at the archive root (liven + liven.toml), no subfolder
-unzip -oq "/tmp/${ARCHIVE_NAME}" -d "/tmp/"
-BINARY_PATH="/tmp/${BINARY_NAME}"
 chmod +x "$BINARY_PATH"
 
 # Ensure directories exist
@@ -305,12 +307,9 @@ $USE_SUDO chmod 700 "$ANCHOR_DIR"
 $USE_SUDO cp "$BINARY_PATH" "$INSTALL_DIR/liven"
 $USE_SUDO chmod +x "$INSTALL_DIR/liven"
 
-# Clean up downloaded artifacts
-rm -f "/tmp/${ARCHIVE_NAME}"
-rm -f "$BINARY_PATH"
-
-# ---- Setup Configuration ----
-if [ "$ENV" = "production" ]; then
+if [ -e "$CONFIG_DIR/liven.toml" ] || [ -L "$CONFIG_DIR/liven.toml" ]; then
+  echo "Preserving existing configuration: $CONFIG_DIR/liven.toml"
+elif [ "$ENV" = production ]; then
   $USE_SUDO tee "$CONFIG_DIR/liven.toml" > /dev/null << TOML
 [server]
 environment = "production"
@@ -334,16 +333,34 @@ key_path = "$CONFIG_DIR/certs/server.key"
 client_ca_path = "$CONFIG_DIR/certs/ca.crt"
 TOML
 
-  # Provision TLS Certificates
+else
+  $USE_SUDO tee "$CONFIG_DIR/liven.toml" > /dev/null << TOML
+[server]
+environment = "development"
+host = "127.0.0.1"
+db_port = 43121
+webui_port = 43120
+
+[storage]
+data_directory = "$DATA_DIR"
+
+[integrity]
+external_anchor_path = "$ANCHOR_DIR/latest.anchor"
+
+[security]
+mode = "none"
+TOML
+fi
+
+if [ "$ENV" = production ] && [ ! -e "$CONFIG_DIR/certs/ca.key" ]; then
   $USE_SUDO mkdir -p "$CONFIG_DIR/certs"
-  if command -v openssl >/dev/null; then
-    echo "Provisioning self-signed production CA and Server certificates..."
-    # rustls rejects X.509 v1 certificates (webpki: UnsupportedCertVersion),
-    # and `openssl x509 -req` emits v1 unless an extension file is supplied.
-    # A config file (rather than -addext/-extfile on `req`) also works with the
-    # LibreSSL tools shipped on macOS.
-    CERT_CNF=$(mktemp)
-    cat > "$CERT_CNF" << 'EOF'
+  echo "Provisioning self-signed production CA and Server certificates..."
+  # rustls rejects X.509 v1 certificates (webpki: UnsupportedCertVersion),
+  # and `openssl x509 -req` emits v1 unless an extension file is supplied.
+  # A config file (rather than -addext/-extfile on `req`) also works with the
+  # LibreSSL tools shipped on macOS.
+  CERT_CNF="$STAGE/cert.cnf"
+  cat > "$CERT_CNF" << 'EOF'
 [req]
 distinguished_name = dn
 prompt = no
@@ -365,50 +382,22 @@ subjectAltName = IP:127.0.0.1,DNS:localhost
 subjectKeyIdentifier = hash
 authorityKeyIdentifier = keyid,issuer
 EOF
-    $USE_SUDO openssl genrsa -out "$CONFIG_DIR/certs/ca.key" 2048 2>/dev/null
-    $USE_SUDO openssl req -x509 -new -nodes -key "$CONFIG_DIR/certs/ca.key" -sha256 -days 365 \
-      -out "$CONFIG_DIR/certs/ca.crt" -config "$CERT_CNF" 2>/dev/null
+  $USE_SUDO openssl genrsa -out "$CONFIG_DIR/certs/ca.key" 2048 2>/dev/null
+  $USE_SUDO openssl req -x509 -new -nodes -key "$CONFIG_DIR/certs/ca.key" -sha256 -days 365 \
+    -out "$CONFIG_DIR/certs/ca.crt" -config "$CERT_CNF" 2>/dev/null
 
-    $USE_SUDO openssl genrsa -out "$CONFIG_DIR/certs/server.key" 2048 2>/dev/null
-    $USE_SUDO openssl req -new -key "$CONFIG_DIR/certs/server.key" -out "$CONFIG_DIR/certs/server.csr" \
-      -subj "/CN=127.0.0.1" 2>/dev/null
-    $USE_SUDO openssl x509 -req -in "$CONFIG_DIR/certs/server.csr" \
-      -CA "$CONFIG_DIR/certs/ca.crt" -CAkey "$CONFIG_DIR/certs/ca.key" -CAcreateserial \
-      -out "$CONFIG_DIR/certs/server.crt" -days 365 -sha256 \
-      -extfile "$CERT_CNF" -extensions v3_server 2>/dev/null
-    rm -f "$CERT_CNF"
-    $USE_SUDO rm -f "$CONFIG_DIR/certs/server.csr"
+  $USE_SUDO openssl genrsa -out "$CONFIG_DIR/certs/server.key" 2048 2>/dev/null
+  $USE_SUDO openssl req -new -key "$CONFIG_DIR/certs/server.key" -out "$STAGE/server.csr" \
+    -subj "/CN=127.0.0.1" 2>/dev/null
+  $USE_SUDO openssl x509 -req -in "$STAGE/server.csr" \
+    -CA "$CONFIG_DIR/certs/ca.crt" -CAkey "$CONFIG_DIR/certs/ca.key" -CAserial "$STAGE/ca.srl" -CAcreateserial \
+    -out "$CONFIG_DIR/certs/server.crt" -days 365 -sha256 \
+    -extfile "$CERT_CNF" -extensions v3_server 2>/dev/null
 
-    $USE_SUDO chmod 600 "$CONFIG_DIR/certs/ca.key"
-    $USE_SUDO chmod 600 "$CONFIG_DIR/certs/server.key"
-    $USE_SUDO chmod 644 "$CONFIG_DIR/certs/ca.crt"
-    $USE_SUDO chmod 644 "$CONFIG_DIR/certs/server.crt"
-  else
-    echo "Warning: openssl not found, writing placeholder certs"
-    $USE_SUDO touch "$CONFIG_DIR/certs/ca.crt"
-    $USE_SUDO touch "$CONFIG_DIR/certs/ca.key"
-    $USE_SUDO touch "$CONFIG_DIR/certs/server.crt"
-    $USE_SUDO touch "$CONFIG_DIR/certs/server.key"
-    $USE_SUDO chmod 600 "$CONFIG_DIR/certs/ca.key"
-    $USE_SUDO chmod 600 "$CONFIG_DIR/certs/server.key"
-  fi
-else
-  $USE_SUDO tee "$CONFIG_DIR/liven.toml" > /dev/null << TOML
-[server]
-environment = "development"
-host = "127.0.0.1"
-db_port = 43121
-webui_port = 43120
-
-[storage]
-data_directory = "$DATA_DIR"
-
-[integrity]
-external_anchor_path = "$ANCHOR_DIR/latest.anchor"
-
-[security]
-mode = "none"
-TOML
+  $USE_SUDO chmod 600 "$CONFIG_DIR/certs/ca.key"
+  $USE_SUDO chmod 600 "$CONFIG_DIR/certs/server.key"
+  $USE_SUDO chmod 644 "$CONFIG_DIR/certs/ca.crt"
+  $USE_SUDO chmod 644 "$CONFIG_DIR/certs/server.crt"
 fi
 
 # ---- Setup OS-specific launch service (system-wide only) ----
@@ -503,7 +492,7 @@ if [ "$SYSTEM_WIDE" = false ]; then
       if command -v fish >/dev/null 2>&1; then
         fish_conf="${HOME}/.config/fish/config.fish"
         mkdir -p "$(dirname "$fish_conf")"
-        if ! grep -q "fish_add_path.*local/bin" "$fish_conf" 2>/dev/null; then
+        if ! grep -q "fish_add_path.*\.liven/bin" "$fish_conf" 2>/dev/null; then
           echo "" >> "$fish_conf"
           echo "# Added by Liven installer" >> "$fish_conf"
           echo "fish_add_path \$HOME/.liven/bin" >> "$fish_conf"
@@ -523,6 +512,6 @@ echo "   Config: $CONFIG_DIR/liven.toml"
 if [ "$SYSTEM_WIDE" = false ]; then
   echo ""
   echo "   Open a new terminal, or run: $SOURCE_CMD"
-  echo "   Then: liven start"
-  echo "   Or run directly now: $INSTALL_DIR/liven start"
+  echo "   Then: liven start --config \"$CONFIG_DIR/liven.toml\""
+  echo "   Or run directly now: $INSTALL_DIR/liven start --config \"$CONFIG_DIR/liven.toml\""
 fi

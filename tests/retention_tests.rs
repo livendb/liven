@@ -125,7 +125,12 @@ fn retention_deletes_fully_expired_inactive_segments() {
             "retention must release deleted live keys and summaries"
         );
         assert!(used_after_retention >= remaining as u64 * 134);
-        assert!(engine.scan_history_stream("s", usize::MAX).unwrap().len() >= 1);
+        assert!(
+            !engine
+                .scan_history_stream("s", usize::MAX)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     let engine = StorageEngine::new(dir.path(), 120).unwrap();

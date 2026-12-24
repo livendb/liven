@@ -8,7 +8,9 @@ use std::process::{Command, exit};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::{env, fs};
-use tracing::{info, warn};
+#[cfg(feature = "server")]
+use tracing::info;
+use tracing::warn;
 
 static CONFIG_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 
@@ -294,8 +296,6 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
     let _ = CONFIG_PATH.set(config_path_from_args(&args));
 
-    info!("Starting Liven CLI with arguments: {:?}", args);
-
     if args.len() < 2 {
         warn!("No command provided");
         print_usage();
@@ -303,6 +303,8 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     match args[1].as_str() {
+        "--version" | "-V" => println!("liven {}", env!("CARGO_PKG_VERSION")),
+        "--help" | "-h" => print_usage(),
         #[cfg(any(feature = "crypto", feature = "integrity"))]
         "keys" => {
             if args.len() < 3 {

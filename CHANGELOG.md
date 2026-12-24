@@ -3,6 +3,57 @@
 All notable changes to LivenDB are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow semver.
 
+## [0.4.0]
+
+Security, durability and resource-accounting release. It does not introduce a
+new storage format version; existing data directories remain readable.
+
+### Security
+
+- Keep `auth_keys` as the fixed reserved authentication stream and reject
+  custom `security.auth_key.system_stream` values. `allow_local_auto_generation`
+  controls automatic local/random bootstrap, never explicit administrative
+  operations or the security mode.
+- Enforce reserved-stream access, indexed authentication lookup, session
+  revocation, Host/Origin validation and fail-closed configuration across
+  native, REST, WebSocket and CLI paths.
+- Avoid logging CLI arguments and never echo a supplied bootstrap credential;
+  a generated bootstrap key is displayed once.
+- The installer verifies mandatory SHA-256 checksums, uses private temporary
+  staging, requires OpenSSL for production certificates, preserves existing
+  configuration/certificates on upgrade, and uses a user-local directory when
+  not run as root.
+
+### Fixed
+
+- Preserve committed stream registrations, including empty streams, in
+  snapshots; restore them with watermark-consistent tail replay.
+- Make snapshot selection read headers instead of full payloads while retaining
+  full validation and fallback.
+- Bound parser recursion; enforce query result and pagination limits; propagate
+  live-query validation errors consistently.
+- Make compaction publication, retention pointer updates, encrypted metadata,
+  crypto-shred cache invalidation and recovery consistent.
+- Correct bounded live-query, streaming subscription, cancellation and
+  blocking-work lifecycle behavior.
+- Bound HNSW tombstone growth, synchronize rebuild publication, validate
+  recall candidates against durable versions and enforce vector-index memory
+  reservations and cleanup.
+- Construct missing history summaries outside the storage-write barrier with
+  complete-scan fallback when a summary cannot be retained.
+- Share one server-wide dashboard metrics collection across dashboard
+  connections, with blocking collection and latest-value delivery.
+- Report `--version` and `--help` successfully and isolate fresh server storage
+  creation from optional local key generation.
+
+### Known limitations
+
+- Reads remain approximate and non-transactional; live delivery can drop
+  intermediate events for slow consumers and does not guarantee gap-free
+  replay-to-live handoff.
+- The index budget is a charged estimate, not exact process RSS enforcement.
+- Single-node only: no replication, failover or distributed transactions.
+
 ## [0.3.0]
 
 Release notes: parser fixes, key-ordered cursor paging, group commit, persistent
@@ -25,8 +76,7 @@ contains a stream drop has to be read by 0.3.0 or later.
   `pipeline_update` and `pipeline_delete` work; `pipeline_delete` no longer runs
   as a read, and every query type round-trips through the parser.
 - Stream, key and cursor names are escaped.
-- Cursor paging is key-ordered and O(log n + page) instead of reading the whole
-  stream.
+- Cursor paging is key-ordered; the direct `from | page(cursor(...), size)` path reads from the key index, while extra stages can require a scan and sort.
 - Group commit syncs as soon as the queue is empty. Benchmark (`write_path_bench`,
   before → after) on Apple M4, 24 GB RAM, macOS 27.0.1 (arm64):
 
