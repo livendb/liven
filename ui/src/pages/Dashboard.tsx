@@ -1,6 +1,7 @@
-import { Trash2 } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Server, Trash2 } from "lucide-react";
 import { ActivityLog, Metrics } from "../types";
-import { formatBytes } from "../utils/api";
+import { formatBytes, getDbApiUrl } from "../utils/api";
 import TelemetryChart from "../components/TelemetryChart";
 import { Card, PageHeader, Pill } from "../components/ui";
 
@@ -25,6 +26,11 @@ const CATS: ("all" | ActivityLog["category"])[] = [
   "stream",
 ];
 
+interface InstanceConfig {
+  webui_port: number;
+  db_port: number;
+}
+
 export default function Dashboard({
   metrics,
   activities,
@@ -35,6 +41,27 @@ export default function Dashboard({
   setActivityFilter,
   resolvedTheme,
 }: DashboardProps) {
+  const [config, setConfig] = useState<InstanceConfig | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch(getDbApiUrl("/api/system/config"))
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data) setConfig(data as InstanceConfig);
+      })
+      .catch(() => {
+        // Ports stay hidden when the config cannot be loaded.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const host =
+    typeof window !== "undefined" && window.location.hostname
+      ? window.location.hostname
+      : "localhost";
   const lastSequence =
     metrics.sequence_id > 0 ? metrics.sequence_id - 1 : 0;
   const shown = activities.filter(
@@ -67,6 +94,38 @@ export default function Dashboard({
   return (
     <>
       <PageHeader title="Overview" />
+      <div className="card flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+        <div className="flex items-center gap-3">
+          <span className="grid h-8 w-8 place-items-center rounded-lg bg-sunken text-accent-text">
+            <Server size={16} aria-hidden="true" />
+          </span>
+          <span className="text-[13px] font-semibold">
+            LIVEN Active Instance
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="inline-flex items-center gap-1.5 rounded-lg border border-hair bg-sunken px-2.5 py-1.5 font-mono text-[11px]">
+            <span className="text-faint">Host</span>
+            <span className="font-semibold text-ink">{host}</span>
+          </span>
+          {config && (
+            <>
+              <span className="inline-flex items-center gap-1.5 rounded-lg border border-hair bg-sunken px-2.5 py-1.5 font-mono text-[11px]">
+                <span className="text-faint">DB Port</span>
+                <span className="font-semibold text-ink">
+                  {config.db_port}
+                </span>
+              </span>
+              <span className="inline-flex items-center gap-1.5 rounded-lg border border-hair bg-sunken px-2.5 py-1.5 font-mono text-[11px]">
+                <span className="text-faint">WEB UI Port</span>
+                <span className="font-semibold text-ink">
+                  {config.webui_port}
+                </span>
+              </span>
+            </>
+          )}
+        </div>
+      </div>
       <div className="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-5">
         {kpis.map((k) => (
           <div key={k.label} className="card px-4 py-3.5">

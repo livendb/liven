@@ -45,7 +45,7 @@ export default function Login({ theme, onTheme, onLoginSuccess }: LoginProps) {
     <div className="relative flex min-h-screen flex-col items-center justify-center gap-8 bg-page px-4 py-10">
       <button
         type="button"
-        className="btn absolute right-5 top-5"
+        className="btn absolute right-5 top-5 border-transparent bg-transparent hover:bg-transparent"
         onClick={() => onTheme(nextTheme)}
         aria-label={`Switch to ${nextTheme} mode`}
         title={`Switch to ${nextTheme} mode`}

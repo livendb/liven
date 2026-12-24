@@ -3,11 +3,11 @@ import { Route, Switch, useLocation } from "wouter";
 import { Shield, X, XCircle } from "lucide-react";
 
 import Shell from "./components/Shell";
+import ConnectionLostModal from "./components/ConnectionLostModal";
 import Dashboard from "./pages/Dashboard";
 import QueryConsole from "./pages/QueryConsole";
 import StreamExplorer from "./pages/StreamExplorer";
 import Security from "./pages/Security";
-import Backup from "./pages/Backup";
 import System from "./pages/System";
 import Login from "./pages/Login";
 
@@ -599,13 +599,7 @@ export default function App() {
               <AccessDenied onBack={() => setLocation("/")} />
             )}
           </Route>
-          <Route path="/backup">
-            {userRole === "admin" ? (
-              <Backup addActivity={addActivity} />
-            ) : (
-              <AccessDenied onBack={() => setLocation("/")} />
-            )}
-          </Route>
+
           <Route path="/system">
             {userRole === "admin" ? (
               <System />
@@ -632,6 +626,9 @@ export default function App() {
           </Route>
         </Switch>
       </Shell>
+      {hasAttemptedConnect && !wsConnected && (
+        <ConnectionLostModal onRetry={reconnect} />
+      )}
     </>
   );
 }

@@ -13,7 +13,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{
-        State,
+        ConnectInfo, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, StatusCode, header},
@@ -24,11 +24,12 @@ use futures_util::{sink::SinkExt, stream::StreamExt};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::BufReader;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 #[cfg(feature = "test-hooks")]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tower_http::cors::CorsLayer;
 use tracing::info;
 
@@ -38,7 +39,7 @@ struct Assets;
 
 use axum::extract::Query as AxumQuery;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+
 use std::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -439,6 +440,100 @@ pub struct ServerState {
     pub identity_cache: std::sync::RwLock<HashMap<String, ClientIdentity>>,
     pub(crate) blocking_gate: Arc<tokio::sync::Semaphore>,
     pub(crate) query_gate: Arc<tokio::sync::Semaphore>,
+    login_limiter: LoginRateLimiter,
+}
+
+#[derive(Debug)]
+struct LoginAttempt {
+    attempts: u32,
+    window_start: Instant,
+    last_seen: Instant,
+}
+
+/// Bounded per-peer-IP limiter for failed dashboard login attempts. Entries
+/// expire after a short window and the map evicts the oldest entry at capacity.
+struct LoginRateLimiter {
+    entries: Mutex<HashMap<IpAddr, LoginAttempt>>,
+    max_attempts: u32,
+    window: Duration,
+    max_entries: usize,
+}
+
+impl LoginRateLimiter {
+    const MAX_ATTEMPTS: u32 = 5;
+    const WINDOW: Duration = Duration::from_secs(60);
+    const MAX_ENTRIES: usize = 1024;
+
+    fn new() -> Self {
+        Self::with_limits(Self::MAX_ATTEMPTS, Self::WINDOW, Self::MAX_ENTRIES)
+    }
+
+    fn with_limits(max_attempts: u32, window: Duration, max_entries: usize) -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            max_attempts,
+            window,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    /// Check and reserve one attempt for `ip`. Returns the remaining wait when
+    /// the client is currently rate limited. Successful authentication clears
+    /// the entry via [`Self::clear`].
+    fn check_and_record(&self, ip: IpAddr, now: Instant) -> Result<(), Duration> {
+        let mut entries = self.entries.lock().unwrap();
+        if let Some(entry) = entries.get_mut(&ip) {
+            if now.saturating_duration_since(entry.window_start) >= self.window {
+                entry.attempts = 0;
+                entry.window_start = now;
+            }
+            if entry.attempts >= self.max_attempts {
+                return Err(self
+                    .window
+                    .saturating_sub(now.saturating_duration_since(entry.window_start)));
+            }
+            entry.attempts = entry.attempts.saturating_add(1);
+            entry.last_seen = now;
+            return Ok(());
+        }
+
+        if entries.len() >= self.max_entries {
+            entries
+                .retain(|_, entry| now.saturating_duration_since(entry.window_start) < self.window);
+            if entries.len() >= self.max_entries {
+                if let Some(oldest) = entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_seen)
+                    .map(|(ip, _)| *ip)
+                {
+                    entries.remove(&oldest);
+                }
+            }
+        }
+        entries.insert(
+            ip,
+            LoginAttempt {
+                attempts: 1,
+                window_start: now,
+                last_seen: now,
+            },
+        );
+        Ok(())
+    }
+
+    fn clear(&self, ip: IpAddr) {
+        self.entries.lock().unwrap().remove(&ip);
+    }
+
+    #[cfg(test)]
+    fn tracked_count(&self) -> usize {
+        self.entries.lock().unwrap().len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, ip: IpAddr) -> bool {
+        self.entries.lock().unwrap().contains_key(&ip)
+    }
 }
 
 impl ServerState {
@@ -727,6 +822,7 @@ pub async fn run_server(
         identity_cache: std::sync::RwLock::new(HashMap::new()),
         blocking_gate: Arc::new(tokio::sync::Semaphore::new(SERVER_BLOCKING_PERMITS)),
         query_gate: Arc::new(tokio::sync::Semaphore::new(SERVER_READ_BLOCKING_PERMITS)),
+        login_limiter: LoginRateLimiter::new(),
     });
 
     if config.security.mode == "none" {
@@ -945,11 +1041,6 @@ pub async fn run_server(
         .route("/api/health", get(health_handler))
         .route("/api/heartbeat", get(heartbeat_handler))
         .route("/api/system/config", get(system_config_handler))
-        .route("/api/system/backups", get(system_backups_list_handler))
-        .route(
-            "/api/system/backups/restore",
-            post(system_backups_restore_handler),
-        )
         .route("/api/system/auth/status", get(system_auth_status_handler))
         .route("/api/system/auth/login", post(system_auth_login_handler))
         .route("/api/system/auth/logout", post(system_auth_logout_handler))
@@ -1740,7 +1831,10 @@ pub async fn run_server(
         } else {
             info!("Liven Web UI listening on http://{}", ui_addr);
         }
-        let ui_server = axum::serve(ui_listener, ui_app);
+        let ui_server = axum::serve(
+            ui_listener,
+            ui_app.into_make_service_with_connect_info::<SocketAddr>(),
+        );
 
         tokio::select! {
             // Scoped to this UI server: dropping run_server cancels the sampler.
@@ -2661,8 +2755,26 @@ struct SystemLoginRequest {
 
 async fn system_auth_login_handler(
     State(state): State<Arc<ServerState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(payload): Json<SystemLoginRequest>,
 ) -> Response {
+    let client_ip = peer.ip();
+    if let Err(retry_after) = state
+        .login_limiter
+        .check_and_record(client_ip, Instant::now())
+    {
+        let mut response = (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many authentication attempts. Try again later.",
+        )
+            .into_response();
+        if let Ok(value) = header::HeaderValue::from_str(&retry_after.as_secs().max(1).to_string())
+        {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+        return response;
+    }
+
     let token = payload.token.trim();
     if token.is_empty() {
         return (StatusCode::BAD_REQUEST, "Authorization key cannot be empty").into_response();
@@ -2725,6 +2837,7 @@ async fn system_auth_login_handler(
                 );
             }
 
+            state.login_limiter.clear(client_ip);
             let cookie = session_cookie_header(&state.config, &session_id, 28800);
 
             Response::builder()
@@ -2847,236 +2960,11 @@ struct RevokeKeyRequest {
 }
 
 #[derive(Deserialize)]
-struct RestoreBackupRequest {
-    name: String,
-    backup_id: String,
-    target: String,
-}
-
-#[cfg(feature = "crypto")]
-fn open_configured_cipher(
-    config: &crate::config::AppConfig,
-    data_directory: &str,
-) -> Result<Arc<dyn crate::cipher::Cipher>, String> {
-    if config.security.encryption.provider == "vault" {
-        let v =
-            config.security.encryption.vault.as_ref().ok_or(
-                "security.encryption.provider = 'vault' requires security.encryption.vault",
-            )?;
-        let vcfg = crate::crypto::VaultConfig {
-            address: v.address.clone(),
-            token: v.token.clone(),
-            token_file: v.token_file.as_ref().map(PathBuf::from),
-            namespace: v.namespace.clone(),
-            mount: v.mount.clone(),
-            key_name: v.key_name.clone(),
-            manifest_mac_key_path: v.manifest_mac_key_path.as_ref().map(PathBuf::from),
-            allow_manifest_mac_key_in_data_dir: v.allow_manifest_mac_key_in_data_dir,
-        };
-        crate::crypto::open_vault(Path::new(data_directory), &vcfg)
-            .map(|c| Arc::new(c) as Arc<dyn crate::cipher::Cipher>)
-            .map_err(|e| format!("encryption key error: {e}"))
-    } else {
-        let key_cfg = crate::crypto::MasterKeyConfig {
-            path: config
-                .security
-                .encryption
-                .master_key_path
-                .as_ref()
-                .map(PathBuf::from),
-            allow_master_key_in_data_dir: config.security.encryption.allow_key_in_data_dir,
-            require_explicit_source: true,
-        };
-        crate::crypto::open(Path::new(data_directory), &key_cfg)
-            .map(|c| Arc::new(c) as Arc<dyn crate::cipher::Cipher>)
-            .map_err(|e| format!("encryption key error: {e}"))
-    }
-}
-
-#[derive(Deserialize)]
 struct UpdateRoleRequest {
     key_id: String,
     role: String,
     #[serde(default)]
     stream_rules: Option<Vec<StreamRule>>,
-}
-
-async fn system_backups_restore_handler(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    Json(payload): Json<RestoreBackupRequest>,
-) -> impl IntoResponse {
-    let (user_id, role, _rules, slide_headers) = match validate_session_and_slide(&state, &headers)
-    {
-        Ok(res) => res,
-        Err(status) => return status.into_response(),
-    };
-
-    if role != "admin" {
-        return (StatusCode::FORBIDDEN, "Forbidden: Admin role required").into_response();
-    }
-
-    let name = payload.name.trim().to_string();
-    let backup_id = payload.backup_id.trim().to_string();
-    let target = payload.target.trim().to_string();
-    if name.is_empty() || backup_id.is_empty() || target.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            "Backup name, backup ID and restore target are required",
-        )
-            .into_response();
-    }
-    if target.contains('\0') {
-        return (StatusCode::BAD_REQUEST, "Invalid restore target").into_response();
-    }
-    let Some(root) = state.engine.backup_root.clone() else {
-        return (
-            StatusCode::BAD_REQUEST,
-            "Online backups are disabled: backup.root is not configured",
-        )
-            .into_response();
-    };
-    let config = state.config.clone();
-    let integrity = match config.integrity_options() {
-        Ok(value) => value,
-        Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
-    };
-
-    let (permits, waited) = match acquire_state_permits(&state, false).await {
-        Ok(value) => value,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    if waited {
-        if let Err(resp) = revalidate_admin_after_wait(&state, &headers).await {
-            return *resp;
-        }
-    }
-    let engine = state.engine.clone();
-    let result = spawn_gated_wait(permits, move || {
-        let backups = crate::backup::list_backups(&root)?;
-        let entry = backups
-            .into_iter()
-            .find(|entry| entry.name == name && entry.backup_id == backup_id)
-            .ok_or_else(|| {
-                LivenError::Config(format!(
-                    "backup '{}' ({}) was not found under the configured backup root",
-                    name, backup_id
-                ))
-            })?;
-        let manifest = PathBuf::from(entry.manifest);
-
-        let destination = PathBuf::from(&target);
-        if destination.file_name().is_none() {
-            return Err(LivenError::Config(
-                "restore target must be a directory name".to_string(),
-            ));
-        }
-        if destination.exists() {
-            return Err(LivenError::Config(format!(
-                "restore target {} already exists; choose a new folder",
-                destination.display()
-            )));
-        }
-        let parent = destination
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        if !parent.is_dir() {
-            return Err(LivenError::Config(format!(
-                "restore target parent {} does not exist",
-                parent.display()
-            )));
-        }
-        let parent_real = parent.canonicalize().map_err(LivenError::Io)?;
-        let destination_real = parent_real.join(destination.file_name().unwrap());
-        let data_dir = engine.data_dir_ref();
-        let data_real = data_dir
-            .canonicalize()
-            .unwrap_or_else(|_| data_dir.to_path_buf());
-        if destination_real.starts_with(&data_real) || data_real.starts_with(&destination_real) {
-            return Err(LivenError::Config(
-                "restore target must not overlap the live data directory".to_string(),
-            ));
-        }
-
-        let mut options = crate::restore::RestoreOptions {
-            verify_only: false,
-            operator: Some(format!("web dashboard restore (admin {user_id})")),
-            integrity: Some(integrity),
-            ..Default::default()
-        };
-        #[cfg(feature = "crypto")]
-        {
-            let mode = crate::cipher::EncryptionMode::parse(&config.effective_encryption_mode())
-                .unwrap_or(crate::cipher::EncryptionMode::Off);
-            if mode != crate::cipher::EncryptionMode::Off {
-                let config = config.clone();
-                options.cipher = Some(Arc::new(move |dir: &Path| {
-                    open_configured_cipher(&config, &dir.to_string_lossy())
-                        .map_err(LivenError::Config)
-                }));
-            }
-        }
-        #[cfg(not(feature = "crypto"))]
-        let _ = &config;
-
-        let report = crate::restore::restore_backup(&manifest, &destination_real, &options)?;
-        Ok::<_, LivenError>(serde_json::json!({
-            "backup_id": report.backup_id,
-            "destination": report.destination.map(|path| path.display().to_string()),
-            "cut_seq": report.cut_seq,
-            "segments": report.segments,
-            "bytes": report.bytes,
-            "signer_trusted": report.signer_trusted,
-            "shredded_tenants": report.shredded_tenants,
-        }))
-    })
-    .await;
-    match result {
-        Ok(Ok(body)) => (StatusCode::OK, slide_headers, Json(body)).into_response(),
-        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    }
-}
-
-async fn system_backups_list_handler(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    let (_user_id, role, _rules, slide_headers) = match validate_session_and_slide(&state, &headers)
-    {
-        Ok(res) => res,
-        Err(status) => return status.into_response(),
-    };
-
-    if role != "admin" {
-        return (StatusCode::FORBIDDEN, "Forbidden: Admin role required").into_response();
-    }
-
-    let (permits, waited) = match acquire_state_permits(&state, true).await {
-        Ok(value) => value,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    if waited {
-        if let Err(resp) = revalidate_admin_after_wait(&state, &headers).await {
-            return *resp;
-        }
-    }
-    let engine = state.engine.clone();
-    let result = spawn_gated_wait(permits, move || {
-        let enabled = engine.backup_root.is_some();
-        let backups = engine.list_backups()?;
-        Ok::<_, LivenError>(serde_json::json!({
-            "enabled": enabled,
-            "backups": backups,
-        }))
-    })
-    .await;
-    match result {
-        Ok(Ok(body)) => (StatusCode::OK, slide_headers, Json(body)).into_response(),
-        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    }
 }
 
 async fn system_auth_list_keys_handler(
@@ -3936,12 +3824,12 @@ async fn system_config_handler(State(state): State<Arc<ServerState>>) -> impl In
     // Return only essential configuration that UI needs (no sensitive data)
     let response = serde_json::json!({
         "version": config.version,
+        "host": config.server.host,
         "webui_port": config.server.webui_port,
         "db_port": config.server.db_port,
         "security": {
             "mode": config.security.mode
-        },
-        "backup_enabled": !config.backup.root.trim().is_empty()
+        }
     });
 
     (StatusCode::OK, Json(response)).into_response()
@@ -4211,6 +4099,7 @@ mod tests {
             identity_cache: std::sync::RwLock::new(HashMap::new()),
             blocking_gate: Arc::new(tokio::sync::Semaphore::new(SERVER_BLOCKING_PERMITS)),
             query_gate: Arc::new(tokio::sync::Semaphore::new(SERVER_READ_BLOCKING_PERMITS)),
+            login_limiter: LoginRateLimiter::new(),
         };
         state.sessions.lock().unwrap().insert(
             "session-id-1".to_string(),
@@ -4236,6 +4125,76 @@ mod tests {
         // present in auth_keys, which is what triggered the kills.
         let old_behaviour = crate::security::hex_encode(blake3::hash(b"session-id-1").as_bytes());
         assert!(lookup_key_by_hash(&engine, &old_behaviour).is_none());
+    }
+
+    #[test]
+    fn login_limiter_blocks_and_recovers_after_window() {
+        let limiter = LoginRateLimiter::with_limits(5, Duration::from_secs(60), 8);
+        let ip: IpAddr = "127.0.0.2".parse().unwrap();
+        let t0 = Instant::now();
+
+        for _ in 0..5 {
+            assert!(limiter.check_and_record(ip, t0).is_ok());
+        }
+        let wait = limiter
+            .check_and_record(ip, t0 + Duration::from_secs(1))
+            .unwrap_err();
+        assert!(wait <= Duration::from_secs(59));
+        assert!(!wait.is_zero());
+
+        // Successful authentication clears the failure record.
+        limiter.clear(ip);
+        assert!(
+            limiter
+                .check_and_record(ip, t0 + Duration::from_secs(2))
+                .is_ok()
+        );
+
+        // Without a success, the window itself also recovers access.
+        let ip2: IpAddr = "127.0.0.3".parse().unwrap();
+        for _ in 0..5 {
+            assert!(limiter.check_and_record(ip2, t0).is_ok());
+        }
+        assert!(
+            limiter
+                .check_and_record(ip2, t0 + Duration::from_secs(1))
+                .is_err()
+        );
+        assert!(
+            limiter
+                .check_and_record(ip2, t0 + Duration::from_secs(60))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn login_limiter_tracks_clients_separately_and_stays_bounded() {
+        let limiter = LoginRateLimiter::with_limits(2, Duration::from_secs(60), 4);
+        let base = Instant::now();
+        let blocked: IpAddr = "192.0.2.1".parse().unwrap();
+        let other: IpAddr = "192.0.2.2".parse().unwrap();
+        assert!(limiter.check_and_record(blocked, base).is_ok());
+        assert!(limiter.check_and_record(blocked, base).is_ok());
+        assert!(limiter.check_and_record(blocked, base).is_err());
+        assert!(
+            limiter.check_and_record(other, base).is_ok(),
+            "one client's limit must not block another"
+        );
+
+        // Fill beyond capacity across many addresses; the oldest entry is
+        // evicted so memory stays bounded without storing arbitrary history.
+        for i in 0..20u8 {
+            let ip = IpAddr::from([10, 0, 0, i + 1]);
+            let now = base + Duration::from_secs(i as u64 + 1);
+            assert!(limiter.check_and_record(ip, now).is_ok());
+            assert!(limiter.tracked_count() <= 4);
+        }
+        assert_eq!(limiter.tracked_count(), 4);
+        assert!(
+            !limiter.contains(blocked),
+            "oldest entries should be evicted"
+        );
+        assert!(limiter.contains(IpAddr::from([10, 0, 0, 20])));
     }
 
     /// Dropping a task's `JoinHandle` only detaches it. The guard must abort

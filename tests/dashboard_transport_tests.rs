@@ -409,3 +409,114 @@ async fn trusted_proxy_mode_marks_login_renewal_and_logout_cookies_secure() {
     let status: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert!(!status["authenticated"].as_bool().unwrap());
 }
+
+#[tokio::test]
+async fn login_rate_limit_blocks_repeated_failures_and_ignores_forwarded_headers() {
+    let (webui_port, _dir, _engine) = start_dashboard(false, false).await;
+    let bad = serde_json::json!({ "token": "wrong-key" }).to_string();
+
+    for i in 0..5 {
+        let (code, _, body) = send_http_request(
+            webui_port,
+            "POST",
+            "/api/system/auth/login",
+            vec![
+                ("content-type".to_string(), "application/json".to_string()),
+                ("x-forwarded-for".to_string(), format!("203.0.113.{i}")),
+                ("x-real-ip".to_string(), format!("198.51.100.{i}")),
+            ],
+            Some(&bad),
+        )
+        .await;
+        assert_eq!(code, 401, "attempt {i}: {body}");
+    }
+
+    let (code, headers, body) = send_http_request(
+        webui_port,
+        "POST",
+        "/api/system/auth/login",
+        vec![
+            ("content-type".to_string(), "application/json".to_string()),
+            ("x-forwarded-for".to_string(), "192.0.2.99".to_string()),
+        ],
+        Some(&bad),
+    )
+    .await;
+    assert_eq!(code, 429, "{body}");
+    assert!(body.contains("Too many authentication attempts"), "{body}");
+    assert!(
+        headers
+            .iter()
+            .any(|(k, v)| k == "retry-after" && v.parse::<u64>().is_ok_and(|n| n >= 1)),
+        "missing Retry-After header: {headers:?}"
+    );
+
+    // A valid key cannot bypass the active rate limit from the same peer.
+    let good = serde_json::json!({ "token": RAW_ADMIN_KEY }).to_string();
+    let (code, _, _) = send_http_request(
+        webui_port,
+        "POST",
+        "/api/system/auth/login",
+        vec![
+            ("content-type".to_string(), "application/json".to_string()),
+            ("x-forwarded-for".to_string(), "192.0.2.99".to_string()),
+        ],
+        Some(&good),
+    )
+    .await;
+    assert_eq!(code, 429);
+}
+
+#[tokio::test]
+async fn successful_login_clears_failed_attempt_state() {
+    let (webui_port, _dir, _engine) = start_dashboard(false, false).await;
+    let bad = serde_json::json!({ "token": "wrong-key" }).to_string();
+    let good = serde_json::json!({ "token": RAW_ADMIN_KEY }).to_string();
+
+    for _ in 0..2 {
+        let (code, _, _) = send_http_request(
+            webui_port,
+            "POST",
+            "/api/system/auth/login",
+            vec![("content-type".to_string(), "application/json".to_string())],
+            Some(&bad),
+        )
+        .await;
+        assert_eq!(code, 401);
+    }
+
+    let (code, headers, _) = send_http_request(
+        webui_port,
+        "POST",
+        "/api/system/auth/login",
+        vec![("content-type".to_string(), "application/json".to_string())],
+        Some(&good),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert!(cookie_header(&headers).contains("liven_session="));
+
+    // Four more failures are allowed after the success cleared the counter;
+    // without the clear, the total would exceed the limit.
+    for _ in 0..4 {
+        let (code, _, _) = send_http_request(
+            webui_port,
+            "POST",
+            "/api/system/auth/login",
+            vec![("content-type".to_string(), "application/json".to_string())],
+            Some(&bad),
+        )
+        .await;
+        assert_eq!(code, 401);
+    }
+
+    let (code, _, _) = send_http_request(
+        webui_port,
+        "POST",
+        "/api/system/auth/login",
+        vec![("content-type".to_string(), "application/json".to_string())],
+        Some(&good),
+    )
+    .await;
+    assert_eq!(code, 200);
+}

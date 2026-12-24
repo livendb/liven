@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  BookOpen,
   CheckCircle2,
   ChevronRight,
   Download,
@@ -287,23 +288,29 @@ export default function StreamExplorer({
       <PageHeader
         title={`Streams (${streamCount})`}
         actions={
-          <input
-            className="input w-[220px]"
-            placeholder="Filter streams"
-            aria-label="Filter streams"
-            value={filter}
-            onChange={(e) => setFilter(e.target.value)}
-          />
+          <a
+            href="https://livendb.com/docs/glossary"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="btn"
+          >
+            <BookOpen size={14} aria-hidden="true" />
+            Docs
+          </a>
         }
       />
       <div className="grid flex-1 gap-4 lg:grid-cols-[300px_1fr]">
         <Card className="self-start overflow-hidden">
+          <div className="border-b border-hair p-3">
+            <input
+              className="input"
+              placeholder="Search..."
+              aria-label="Search streams"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+            />
+          </div>
           <table className="table">
-            <thead>
-              <tr>
-                <th>Stream</th>
-              </tr>
-            </thead>
             <tbody>
               {visibleStreams.map((stream) => (
                 <tr

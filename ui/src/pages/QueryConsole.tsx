@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import CodeMirror from "@uiw/react-codemirror";
 import {
   autocompletion,
@@ -8,6 +8,7 @@ import {
 import { StreamLanguage, type StringStream } from "@codemirror/language";
 import {
   AlertTriangle,
+  BookOpen,
   CheckCircle2,
   Play,
   Search,
@@ -19,7 +20,14 @@ import { gruvboxDark, atomOneLight } from "../utils/theme";
 import RowExpand from "../components/RowExpand";
 import PrettifiedGridView from "../components/PrettifiedGridView";
 import GraphView from "../components/GraphView";
-import { Card, KeyValue, Modal, Pager, Segmented } from "../components/ui";
+import {
+  Card,
+  KeyValue,
+  Modal,
+  PageHeader,
+  Pager,
+  Segmented,
+} from "../components/ui";
 import { QUERY_GUIDE } from "../constants/queryGuide";
 import CodeBlock from "../components/CodeBlock";
 import { errorMessage } from "../utils/errors";
@@ -193,6 +201,16 @@ export default function QueryConsole({
   const [hasExecuted, setHasExecuted] = useState(false);
   const [confirmQuery, setConfirmQuery] = useState<string | null>(null);
   const [guideCat, setGuideCat] = useState(QUERY_GUIDE[0].category);
+  const editorRef = useRef<HTMLDivElement>(null);
+
+  const loadGuideQuery = (code: string) => {
+    setQuery(code);
+    if (queryError) setQueryError("");
+    const container = editorRef.current;
+    if (!container) return;
+    container.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    container.querySelector<HTMLElement>(".cm-content")?.focus();
+  };
 
   const autocompleteExtension = useMemo(
     () => autocompletion({ override: [getQueryCompletions(streams)] }),
@@ -340,12 +358,29 @@ export default function QueryConsole({
 
   return (
     <>
+      <PageHeader
+        title="Query"
+        actions={
+          <a
+            href="https://livendb.com/docs/query"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="btn"
+          >
+            <BookOpen size={14} aria-hidden="true" />
+            Docs
+          </a>
+        }
+      />
       <div className="grid flex-1 gap-4 xl:grid-cols-[1fr_300px]">
         <div className="flex min-w-0 flex-col gap-4">
           <label className="sr-only" htmlFor="query-editor">
             Query
           </label>
-          <div className="relative overflow-hidden rounded-xl border border-line bg-surface [&_.cm-content]:pb-10">
+          <div
+            ref={editorRef}
+            className="relative overflow-hidden rounded-xl border border-line bg-surface [&_.cm-content]:pb-10"
+          >
             <CodeMirror
               id="query-editor"
               value={query}
@@ -552,7 +587,7 @@ export default function QueryConsole({
                 <button
                   type="button"
                   className="mt-1 font-mono text-[11.5px] text-ok hover:underline"
-                  onClick={() => setQuery(sample.code)}
+                  onClick={() => loadGuideQuery(sample.code)}
                 >
                   Load query →
                 </button>

@@ -11569,14 +11569,6 @@ impl StorageEngine {
         Ok(())
     }
 
-    /// List backup manifests under the configured backup root.
-    pub fn list_backups(&self) -> crate::error::Result<Vec<crate::backup::BackupListEntry>> {
-        match &self.backup_root {
-            Some(root) => crate::backup::list_backups(root),
-            None => Ok(Vec::new()),
-        }
-    }
-
     /// Online backup into `<backup_root>/<name>` (the `backup("<name>")`
     /// query). `name` must be a plain directory name (letters, digits, `.`,
     /// `_`, `-`; not starting with `.`), so a caller can never choose where on
