@@ -1,5 +1,6 @@
 /target
 data*
+backups/
 node_modules
 dist
 !ui/dist/

@@ -1,37 +1,30 @@
-import React, { useState, useMemo } from "react";
-import { errorMessage } from "../utils/errors";
-import CodeMirror from "@uiw/react-codemirror";
-import { json } from "@codemirror/lang-json";
+import { useEffect, useMemo, useState } from "react";
 import {
-  Database,
+  AlertTriangle,
+  CheckCircle2,
+  ChevronRight,
+  Download,
+  FileText,
+  Loader2,
   Plus,
   Search,
-  ChevronRight,
-  XCircle,
-  Download,
-  ChevronDown,
-  FileText,
-  CheckCircle2,
-  Upload,
-  Sliders,
-  Loader2,
   Trash2,
-  AlertTriangle,
-  List,
-  Table,
+  Upload,
+  XCircle,
 } from "lucide-react";
-import { Record } from "../types";
-import { getDbApiUrl } from "../utils/api";
-import { gruvboxDark, atomOneLight } from "../utils/theme";
+import { Record as LivenRecord } from "../types";
+import { getDbApiUrl, normalizeRecord } from "../utils/api";
+import { errorMessage } from "../utils/errors";
 import RowExpand from "../components/RowExpand";
 import PrettifiedGridView from "../components/PrettifiedGridView";
+import { Card, Modal, PageHeader, Pager, Segmented } from "../components/ui";
 
 export interface StreamExplorerProps {
   streams: string[];
   selectedStream: string;
   setSelectedStream: (stream: string) => void;
-  browsedRecords: Record[];
-  setBrowsedRecords: React.Dispatch<React.SetStateAction<Record[]>>;
+  browsedRecords: LivenRecord[];
+  setBrowsedRecords: React.Dispatch<React.SetStateAction<LivenRecord[]>>;
   browsedCurrentPage: number;
   setBrowsedCurrentPage: (page: number) => void;
   browsedPageSize: number;
@@ -43,57 +36,8 @@ export interface StreamExplorerProps {
     category: "storage" | "query" | "server" | "stream",
     type?: "info" | "success" | "warn" | "error",
   ) => void;
-  resolvedTheme: "light" | "dark";
   userRole?: string | null;
 }
-
-// Helper function to generate dynamic pagination numbers
-const getPageNumbers = (currentPage: number, totalPages: number) => {
-  const range: (number | string)[] = [];
-  const delta = 1; // Number of pages to show on each side of active page
-
-  if (totalPages <= 7) {
-    for (let i = 1; i <= totalPages; i++) {
-      range.push(i);
-    }
-    return range;
-  }
-
-  // Always show page 1
-  range.push(1);
-
-  // Calculate start and end of middle pages
-  const start = Math.max(2, currentPage - delta);
-  const end = Math.min(totalPages - 1, currentPage + delta);
-
-  // If there's a gap between page 1 and start, add ellipsis or skipped pages
-  if (start > 2) {
-    if (start === 3) {
-      range.push(2);
-    } else {
-      range.push("...");
-    }
-  }
-
-  // Add middle pages
-  for (let i = start; i <= end; i++) {
-    range.push(i);
-  }
-
-  // If there's a gap between end and last page, add ellipsis or skipped pages
-  if (end < totalPages - 1) {
-    if (end === totalPages - 2) {
-      range.push(totalPages - 1);
-    } else {
-      range.push("...");
-    }
-  }
-
-  // Always show last page
-  range.push(totalPages);
-
-  return range;
-};
 
 export default function StreamExplorer({
   streams,
@@ -108,765 +52,563 @@ export default function StreamExplorer({
   loadStreamRecords,
   fetchStreams,
   addActivity,
-  resolvedTheme,
   userRole,
 }: StreamExplorerProps) {
-  const [viewMode, setViewMode] = useState<"list" | "table">("list");
+  const [viewMode, setViewMode] = useState<"List" | "Table">("Table");
+  const [tab, setTab] = useState<"Records" | "History">("Records");
+  const [filter, setFilter] = useState("");
+  const [notice, setNotice] = useState("");
 
-  // Filter out the active security auth_keys stream to prevent deletion/modification
-  const filteredStreams = streams.filter((stream) => stream !== "auth_keys");
-
-  // Modal states for bulk import
-  const [isImportingOpen, setIsImportingOpen] = useState(false);
-  const [importFileContent, setImportFileContent] = useState("");
+  const [isImportOpen, setIsImportOpen] = useState(false);
+  const [importText, setImportText] = useState("");
   const [importError, setImportError] = useState("");
   const [importSuccess, setImportSuccess] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Export states
-  const [isExportDropdownOpen, setIsExportDropdownOpen] = useState(false);
+  const [historyRecords, setHistoryRecords] = useState<LivenRecord[] | null>(null);
+  const [historyPage, setHistoryPage] = useState(1);
+  const [historyError, setHistoryError] = useState("");
+
   const [isExporting, setIsExporting] = useState(false);
 
-  // Delete stream states
-  const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
-  const [deleteConfirmText, setDeleteConfirmText] = useState("");
-  const [isDeleting, setIsDeleting] = useState(false);
+  const [isDeleteOpen, setIsDeleteOpen] = useState(false);
+  const [deleteConfirm, setDeleteConfirm] = useState("");
   const [deleteError, setDeleteError] = useState("");
+  const [isDeleting, setIsDeleting] = useState(false);
 
-  const handleDeleteStream = async () => {
-    if (deleteConfirmText !== selectedStream) return;
-    setIsDeleting(true);
-    setDeleteError("");
+  const visibleStreams = useMemo(
+    () =>
+      streams.filter(
+        (s) => s !== "auth_keys" && s.includes(filter.trim()),
+      ),
+    [streams, filter],
+  );
+  const streamCount = useMemo(
+    () => streams.filter((s) => s !== "auth_keys").length,
+    [streams],
+  );
 
-    addActivity(
-      `Executing drop stream query for stream "${selectedStream}"`,
-      "stream",
-      "info",
-    );
-
-    try {
-      const res = await fetch(getDbApiUrl("/api/query"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: `drop("${selectedStream}")` }),
-      });
-
-      if (!res.ok) {
-        const errMsg = await res.text();
-        throw new Error(errMsg);
-      }
-
-      addActivity(
-        `Stream "${selectedStream}" has been dropped completely.`,
-        "stream",
-        "success",
-      );
-
-      // Reset selection and fetch updated list
-      setSelectedStream("");
-      setBrowsedRecords([]);
-      await fetchStreams();
-
-      setIsDeleteModalOpen(false);
-      setDeleteConfirmText("");
-    } catch (e) {
-      setDeleteError(`Deletion failed: ${errorMessage(e, "Unknown error")}`);
-      addActivity(
-        `Failed to drop stream "${selectedStream}": ${errorMessage(e, "Unknown error")}`,
-        "stream",
-        "error",
-      );
-    } finally {
-      setIsDeleting(false);
-    }
-  };
-
-  // Dynamic pre-validation for bulk importer. Derived during render so typing
-  // does not trigger an extra state update round-trip.
   const importSyntaxError = useMemo(() => {
-    if (!importFileContent.trim()) return "";
-    const lines = importFileContent.split("\n");
+    if (!importText.trim()) return "";
+    const lines = importText.split("\n");
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i].trim();
       if (!line) continue;
       try {
         JSON.parse(line);
-      } catch (err) {
-        return `JSONL Syntax Error (Line ${i + 1}): ${errorMessage(err, "invalid JSON")}`;
+      } catch {
+        return `JSONL syntax error (line ${i + 1})`;
       }
     }
     return "";
-  }, [importFileContent]);
+  }, [importText]);
 
-  const displayImportError = importError || importSyntaxError;
+  const importCount = useMemo(
+    () =>
+      importText
+        .split("\n")
+        .filter((line) => line.trim()).length,
+    [importText],
+  );
 
-  // Handle uploaded text files
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  useEffect(() => {
+    if (tab !== "History" || !selectedStream) return;
+    let cancelled = false;
+    const load = async () => {
+      setHistoryError("");
+      setHistoryRecords(null);
+      setHistoryPage(1);
+      try {
+        const res = await fetch(getDbApiUrl("/api/query"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            query: `from(${JSON.stringify(selectedStream)}) | history() | limit(10000)`,
+          }),
+        });
+        if (!res.ok) {
+          throw new Error(await res.text());
+        }
+        const recs: LivenRecord[] = await res.json();
+        if (!cancelled) setHistoryRecords(recs.map(normalizeRecord));
+      } catch (e) {
+        if (!cancelled) {
+          setHistoryError(errorMessage(e, "Failed to load stream history."));
+        }
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, selectedStream]);
+
+  const handleFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-
     const reader = new FileReader();
     reader.onload = (evt) => {
-      const text = evt.target?.result as string;
-      setImportFileContent(text || "");
+      setImportText(String(evt.target?.result || ""));
       setImportSuccess("");
+      setImportError("");
     };
-    reader.onerror = () => {
-      setImportError("Failed to read file.");
-    };
+    reader.onerror = () => setImportError("Failed to read file.");
     reader.readAsText(file);
   };
 
-  // Bulk Ingestion Ingester
   const handleBulkImport = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (displayImportError) return;
-    if (!importFileContent.trim()) {
-      setImportError("Import payload cannot be empty.");
-      return;
-    }
+    if (!selectedStream || !importText.trim() || importSyntaxError) return;
     setIsSubmitting(true);
+    setImportError("");
     setImportSuccess("");
-
-    addActivity(
-      `Parsing and importing bulk mass-ingestion payload into stream "${selectedStream}"`,
-      "storage",
-      "info",
-    );
-
     try {
-      const batch: unknown[] = [];
-
-      const lines = importFileContent.split("\n");
+      const batch: Array<{ stream: string; key: string; value: unknown }> = [];
+      const lines = importText.split("\n");
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i].trim();
         if (!line) continue;
-        try {
-          const parsed = JSON.parse(line);
-          batch.push({
-            stream: parsed.stream || selectedStream,
-            key: parsed.key || `gen_${i}_${Date.now()}`,
-            value: parsed.value !== undefined ? parsed.value : parsed,
-          });
-        } catch {
-          throw new Error(`Line ${i + 1} contains invalid JSON.`);
-        }
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        const value =
+          parsed.value !== undefined
+            ? parsed.value
+            : Object.fromEntries(
+                Object.entries(parsed).filter(
+                  ([k]) => !["stream", "stream_name", "key"].includes(k),
+                ),
+              );
+        batch.push({
+          stream:
+            typeof parsed.stream === "string"
+              ? parsed.stream
+              : typeof parsed.stream_name === "string"
+                ? parsed.stream_name
+                : selectedStream,
+          key:
+            typeof parsed.key === "string"
+              ? parsed.key
+              : `gen_${i}_${Date.now()}`,
+          value,
+        });
       }
-
-      if (batch.length === 0) {
-        throw new Error("No records detected in payload.");
-      }
-
       const res = await fetch(getDbApiUrl("/api/ingest"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(batch),
       });
-
-      if (res.ok) {
-        setImportSuccess(
-          `Successfully ingested ${batch.length} records into stream "${selectedStream}"! fdatasync flushed.`,
-        );
-        addActivity(
-          `Bulk mass-ingestion completed: successfully ingested ${batch.length} records into stream "${selectedStream}".`,
-          "storage",
-          "success",
-        );
-        setImportFileContent("");
-        fetchStreams();
-        loadStreamRecords();
-        // Graceful automatic modal closing
-        setTimeout(() => {
-          setIsImportingOpen(false);
-          setImportSuccess("");
-        }, 1500);
-      } else {
-        const err = await res.text();
-        setImportError(`Ingestion server rejected batch: ${err}`);
-        addActivity(
-          `Bulk mass-ingestion rejected by server: ${err}`,
-          "storage",
-          "error",
-        );
-      }
+      if (!res.ok) throw new Error(await res.text());
+      setImportSuccess(`Imported ${batch.length} record(s).`);
+      setImportText("");
+      addActivity(
+        `Imported ${batch.length} record(s) from JSONL.`,
+        "storage",
+        "success",
+      );
+      void fetchStreams();
+      void loadStreamRecords();
     } catch (e) {
-      setImportError(errorMessage(e, "Bulk ingestion failed"));
-      addActivity(`Bulk ingestion failed: ${errorMessage(e, "Unknown error")}`, "storage", "error");
+      const message = errorMessage(e, "Import failed.");
+      setImportError(message);
+      addActivity(`Import failed: ${message}`, "storage", "error");
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  // Stream Export Handler — JSONL only
-  const handleStreamExport = async () => {
+  const handleExport = async () => {
     if (!selectedStream) return;
     setIsExporting(true);
-    setIsExportDropdownOpen(false);
-
-    addActivity(
-      `Preparing JSONL export for stream "${selectedStream}"`,
-      "query",
-      "info",
-    );
-
+    setNotice("");
     try {
-      const queryStr = `from("${selectedStream}") | export(jsonl)`;
-
       const res = await fetch(getDbApiUrl("/api/query"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: queryStr }),
+        body: JSON.stringify({
+          query: `from(${JSON.stringify(selectedStream)}) | export(jsonl)`,
+        }),
       });
-
-      if (!res.ok) {
-        const err = await res.text();
-        throw new Error(err);
-      }
-
+      if (!res.ok) throw new Error(await res.text());
       const body = await res.text();
-      const blob = new Blob([body], { type: "text/plain;charset=utf-8;" });
+      const blob = new Blob([body], { type: "text/plain;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
-      link.setAttribute(
-        "download",
-        `${selectedStream}_export_${Date.now()}.jsonl`,
-      );
+      link.download = `${selectedStream}-${Date.now()}.jsonl`;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
       URL.revokeObjectURL(url);
-
-      addActivity(
-        `Successfully exported stream "${selectedStream}" as JSONL`,
-        "query",
-        "success",
-      );
+      addActivity(`Exported "${selectedStream}" as JSONL.`, "query", "success");
     } catch (e) {
-      alert(`Export failed: ${errorMessage(e, "Unknown error")}`);
-      addActivity(
-        `Failed to export stream "${selectedStream}": ${errorMessage(e, "Unknown error")}`,
-        "query",
-        "error",
-      );
+      const message = errorMessage(e, "Export failed.");
+      setNotice(message);
+      addActivity(`Export failed: ${message}`, "query", "error");
     } finally {
       setIsExporting(false);
     }
   };
 
-  const totalCount = browsedRecords.length;
-  const totalPages = Math.ceil(totalCount / browsedPageSize);
-  const startIndex = (browsedCurrentPage - 1) * browsedPageSize;
-  const endIndex = Math.min(startIndex + browsedPageSize, totalCount);
-  const paginatedRecords = browsedRecords.slice(startIndex, endIndex);
+  const handleDelete = async () => {
+    if (deleteConfirm !== selectedStream) return;
+    setIsDeleting(true);
+    setDeleteError("");
+    try {
+      const res = await fetch(getDbApiUrl("/api/query"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          query: `drop(${JSON.stringify(selectedStream)})`,
+        }),
+      });
+      if (!res.ok) throw new Error(await res.text());
+      addActivity(`Dropped stream "${selectedStream}".`, "stream", "success");
+      setSelectedStream("");
+      setBrowsedRecords([]);
+      await fetchStreams();
+      setIsDeleteOpen(false);
+      setDeleteConfirm("");
+    } catch (e) {
+      setDeleteError(errorMessage(e, "Delete failed."));
+    } finally {
+      setIsDeleting(false);
+    }
+  };
+
+  const isHistory = tab === "History";
+  const records = isHistory ? (historyRecords ?? []) : browsedRecords;
+  const page = isHistory ? historyPage : browsedCurrentPage;
+  const setPage = isHistory ? setHistoryPage : setBrowsedCurrentPage;
+  const totalPages = Math.max(1, Math.ceil(records.length / browsedPageSize));
+  const startIndex = (page - 1) * browsedPageSize;
+  const pageRecords = records.slice(startIndex, startIndex + browsedPageSize);
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-4 gap-8">
-      {/* STREAMS LIST */}
-      <div className="lg:col-span-1 space-y-4">
-        <div className="bg-white dark:bg-zinc-900 p-4 rounded-md flex flex-col justify-between">
-          <div className="flex items-center justify-between mb-4 pb-2 border-b border-zinc-100 dark:border-zinc-800">
-            <h4 className="font-bold text-zinc-900 dark:text-white text-sm  tracking-wider">
-              Streams
-            </h4>
-            {userRole && userRole !== "read-only" && (
-              <button
-                onClick={() => {
-                  setImportFileContent("");
-                  setImportSuccess("");
-                  setImportError("");
-                  setIsImportingOpen(true);
-                }}
-                className="p-1.5 rounded bg-primary/10 hover:bg-primary/20 text-accent transition-colors"
-                title="Import Stream Data"
-              >
-                <Plus className="w-4 h-4" />
-              </button>
-            )}
-          </div>
-
-          {filteredStreams.length === 0 ? (
-            <div className="text-center py-6 text-zinc-500 font-medium text-xs">
-              No active streams.
-            </div>
-          ) : (
-            <div className="space-y-1">
-              {filteredStreams.map((stream) => (
-                <button
+    <>
+      <PageHeader
+        title={`Streams (${streamCount})`}
+        actions={
+          <input
+            className="input w-[220px]"
+            placeholder="Filter streams"
+            aria-label="Filter streams"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+          />
+        }
+      />
+      <div className="grid flex-1 gap-4 lg:grid-cols-[300px_1fr]">
+        <Card className="self-start overflow-hidden">
+          <table className="table">
+            <thead>
+              <tr>
+                <th>Stream</th>
+              </tr>
+            </thead>
+            <tbody>
+              {visibleStreams.map((stream) => (
+                <tr
                   key={stream}
-                  onClick={() => setSelectedStream(stream)}
-                  className={`w-full text-left px-3 py-2 rounded text-sm font-bold transition-all flex items-center justify-between ${
-                    selectedStream === stream
-                      ? "bg-primary/10 text-primary"
-                      : "text-zinc-500 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-700 hover:text-zinc-850 dark:hover:text-zinc-200"
+                  className={`cursor-pointer ${
+                    stream === selectedStream
+                      ? "bg-accent-soft"
+                      : "hover:bg-sunken"
                   }`}
+                  onClick={() => {
+                    setSelectedStream(stream);
+                    setNotice("");
+                  }}
                 >
-                  <span className="truncate">{stream}</span>
-                  <ChevronRight className="w-4 h-4 opacity-50 shrink-0" />
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* STREAM RECORDS EXPLORER */}
-      <div className="lg:col-span-3 space-y-6 ">
-        {/* Selected stream metadata info */}
-        <div className="bg-white dark:bg-zinc-900 px-6 py-4 rounded-md flex items-center justify-between">
-          <div>
-            <h4 className="font-bold text-zinc-900 dark:text-white leading-tight">
-              Stream: &quot;{selectedStream || "No Stream Selected"}&quot;
-            </h4>
-          </div>
-
-          <div className="flex items-center gap-3">
-            {selectedStream && userRole === "admin" && (
-              <button
-                onClick={() => {
-                  setDeleteConfirmText("");
-                  setDeleteError("");
-                  setIsDeleteModalOpen(true);
-                }}
-                className="py-2 px-4 rounded border border-rose-200 dark:border-rose-900 hover:bg-rose-500/10 dark:hover:bg-rose-500/15 text-rose-500 text-xs font-semibold flex items-center gap-1.5 transition-all active:scale-[0.98]  shrink-0 animate-fade-in"
-                title="Delete Stream"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                Delete Stream
-              </button>
-            )}
-
-            <div className="relative">
-              <button
-                disabled={!selectedStream || isExporting}
-                onClick={() => setIsExportDropdownOpen(!isExportDropdownOpen)}
-                className="py-2 px-4 rounded bg-primary hover:bg-primary-hover text-white text-xs font-semibold flex items-center gap-1.5 transition-all active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed "
-              >
-                {isExporting ? (
-                  <>
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    Exporting...
-                  </>
-                ) : (
-                  <>
-                    <Download className="w-3.5 h-3.5" />
-                    Export Stream
-                    <ChevronDown
-                      className={`w-3.5 h-3.5 transition-transform duration-200 ${
-                        isExportDropdownOpen ? "rotate-180" : ""
-                      }`}
-                    />
-                  </>
-                )}
-              </button>
-
-              {isExportDropdownOpen && (
-                <>
-                  <div
-                    className="fixed inset-0 z-35"
-                    onClick={() => setIsExportDropdownOpen(false)}
-                  />
-                  <div className="absolute right-0 mt-2 w-48 rounded-md border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 shadow-2xl p-1.5 z-40 animate-fade-in ">
+                  <td>
                     <button
-                      onClick={() => handleStreamExport()}
-                      className="w-full text-left px-3 py-2 rounded text-xs font-bold text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-900 hover:text-zinc-900 dark:hover:text-white transition-all flex items-center gap-2"
+                      type="button"
+                      className="flex w-full items-center justify-between gap-2 text-left font-mono"
+                      aria-current={stream === selectedStream}
                     >
-                      <FileText className="w-4 h-4 text-accent" />
-                      <span>JSON Lines (.jsonl)</span>
+                      <span className="truncate">{stream}</span>
+                      <ChevronRight size={14} className="shrink-0 text-faint" />
                     </button>
-                  </div>
-                </>
+                  </td>
+                </tr>
+              ))}
+              {visibleStreams.length === 0 && (
+                <tr>
+                  <td className="py-8 text-center text-faint">No streams.</td>
+                </tr>
               )}
-            </div>
-          </div>
-        </div>
+            </tbody>
+          </table>
+        </Card>
 
-        {/* Stream Data Table */}
-        <div className="bg-white dark:bg-zinc-900 rounded-md overflow-hidden">
+        <Card className="flex min-w-0 flex-col overflow-hidden">
           {!selectedStream ? (
-            <div className="p-12 text-center text-zinc-500 dark:text-zinc-400">
-              <Database className="w-8 h-8 mx-auto mb-3 opacity-30 text-zinc-400 dark:text-zinc-500" />
-              <p className="text-sm font-medium">
-                Select a stream on the left panel to browse its keys.
-              </p>
-            </div>
-          ) : browsedRecords.length === 0 ? (
-            <div className="p-12 text-center text-zinc-500 dark:text-zinc-400">
-              <Search className="w-8 h-8 mx-auto mb-3 opacity-30 text-zinc-400 dark:text-zinc-500" />
-              <p className="text-sm font-medium">
-                No records found inside stream &quot;{selectedStream}&quot;.
-              </p>
+            <div className="flex flex-col items-center justify-center p-12 text-center text-muted">
+              <Search className="mb-3 text-faint" size={26} />
+              <p className="text-[13px]">Select a stream to browse its records.</p>
             </div>
           ) : (
             <>
-              {/* Top Total Count & Pagination Info summary */}
-              <div className="px-6 py-3 border-b border-zinc-100 dark:border-zinc-800/80 bg-zinc-50/30 dark:bg-zinc-900/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-zinc-500 font-bold transition-colors">
-                <div className="flex items-center gap-1">
-                  <span>Showing</span>
-                  <span className="font-bold text-zinc-700 dark:text-zinc-300">
-                    {totalCount > 0 ? startIndex + 1 : 0}
-                  </span>
-                  <span>to</span>
-                  <span className="font-bold text-zinc-700 dark:text-zinc-300">
-                    {endIndex}
-                  </span>
-                  <span>of</span>
-                  <span className="font-bold text-zinc-700 dark:text-zinc-300">
-                    {totalCount}
-                  </span>
-                  <span>total records</span>
-                </div>
-
-                <div className="flex items-center gap-4">
-                  {/* View Switcher Segmented Control */}
-                  <div className="flex items-center gap-1.5 border border-zinc-200 dark:border-zinc-800/80 bg-white/40 dark:bg-zinc-950/20 p-1 rounded-sm shrink-0">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-hair px-4 py-3.5">
+                <h2 className="min-w-0 break-all font-mono text-[17px] font-medium">
+                  {selectedStream}
+                </h2>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Segmented
+                    label="Record view"
+                    options={["List", "Table"] as const}
+                    value={viewMode}
+                    onChange={setViewMode}
+                  />
+                  {userRole && userRole !== "read-only" && (
                     <button
-                      onClick={() => setViewMode("list")}
-                      className={`px-2.5 py-1.5 rounded-xs flex items-center gap-1.5 text-[11px] transition-all font-bold cursor-pointer ${
-                        viewMode === "list"
-                          ? "bg-primary text-white"
-                          : "text-zinc-450 hover:text-zinc-800 dark:hover:text-zinc-200"
-                      }`}
-                      title="List View"
-                    >
-                      <List className="w-3.5 h-3.5" />
-                      <span>List</span>
-                    </button>
-                    <button
-                      onClick={() => setViewMode("table")}
-                      className={`px-2.5 py-1.5 rounded-xs flex items-center gap-1.5 text-[11px] transition-all font-bold cursor-pointer ${
-                        viewMode === "table"
-                          ? "bg-primary text-white"
-                          : "text-zinc-450 hover:text-zinc-800 dark:hover:text-zinc-200 "
-                      }`}
-                      title="Table View"
-                    >
-                      <Table className="w-3.5 h-3.5" />
-                      <span>Table</span>
-                    </button>
-                  </div>
-
-                  <div className="w-px h-4 bg-zinc-200 dark:bg-zinc-800 shrink-0" />
-
-                  <div className="flex items-center gap-2">
-                    <span className="text-zinc-400 font-medium">Per Page:</span>
-                    <select
-                      value={browsedPageSize}
-                      onChange={(e) => {
-                        setBrowsedPageSize(Number(e.target.value));
-                        setBrowsedCurrentPage(1);
+                      type="button"
+                      className="btn"
+                      onClick={() => {
+                        setImportText("");
+                        setImportError("");
+                        setImportSuccess("");
+                        setIsImportOpen(true);
                       }}
-                      className="bg-transparent text-zinc-700 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-800 rounded px-2.5 py-1 outline-none font-bold cursor-pointer hover:border-zinc-300 dark:hover:border-zinc-700 transition-colors focus:border-primary"
                     >
-                      <option value={10}>10 records</option>
-                      <option value={25}>25 records</option>
-                      <option value={50}>50 records</option>
-                      <option value={100}>100 records</option>
-                      <option value={200}>200 records</option>
-                      <option value={500}>500 records</option>
-                    </select>
-                  </div>
+                      <Upload size={14} /> Import JSONL
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={handleExport}
+                    disabled={isExporting}
+                  >
+                    <Download size={14} />{" "}
+                    {isExporting ? "Exporting..." : "Export JSONL"}
+                  </button>
+                  {userRole === "admin" && (
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      onClick={() => {
+                        setDeleteConfirm("");
+                        setDeleteError("");
+                        setIsDeleteOpen(true);
+                      }}
+                    >
+                      <Trash2 size={14} /> Delete stream
+                    </button>
+                  )}
                 </div>
               </div>
 
-              {viewMode === "list" ? (
-                /* Records List */
-                <div className="divide-y divide-zinc-100 dark:divide-zinc-800 font-mono text-xs">
-                  {paginatedRecords.map((rec) => (
-                    <RowExpand
-                      key={rec.sequence_id}
-                      record={rec}
-                      resolvedTheme={resolvedTheme}
-                    />
-                  ))}
+              <div role="tablist" className="flex gap-1 border-b border-line px-3">
+                {(["Records", "History"] as const).map((t) => (
+                  <button
+                    key={t}
+                    role="tab"
+                    type="button"
+                    aria-selected={tab === t}
+                    onClick={() => setTab(t)}
+                    className={`-mb-px border-b-2 px-3.5 py-2.5 text-[13.5px] ${
+                      tab === t
+                        ? "border-accent font-semibold text-accent-text"
+                        : "border-transparent text-muted"
+                    }`}
+                  >
+                    {t}
+                  </button>
+                ))}
+              </div>
+
+              {notice && (
+                <div
+                  role="alert"
+                  className="mx-4 mt-4 flex items-start gap-2 rounded-lg border border-bad/30 bg-bad-soft px-3 py-2.5 text-[12.5px] text-bad"
+                >
+                  <XCircle size={15} className="mt-0.5 shrink-0" />
+                  {notice}
                 </div>
-              ) : (
-                /* Records Table (Prettified dynamic grid view) */
-                <PrettifiedGridView
-                  records={paginatedRecords}
-                  resolvedTheme={resolvedTheme}
-                />
               )}
 
-              {/* Pagination Controls */}
-              {totalPages > 1 && (
-                <div className="px-6 py-4 border-t border-zinc-100 dark:border-zinc-800 bg-zinc-50/20 dark:bg-zinc-900/5 flex items-center justify-between">
-                  <button
-                    disabled={browsedCurrentPage === 1}
-                    onClick={() =>
-                      setBrowsedCurrentPage(Math.max(1, browsedCurrentPage - 1))
-                    }
-                    className="px-3 py-1.5 rounded border-zinc-200 dark:border-zinc-800 bg-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-900 text-zinc-700 dark:text-zinc-400 text-xs font-bold disabled:opacity-40 disabled:cursor-not-allowed transition-all"
+              <div className="flex-1 overflow-auto">
+                {isHistory && historyError ? (
+                  <div
+                    role="alert"
+                    className="m-4 rounded-lg border border-bad/30 bg-bad-soft px-3 py-2.5 text-[12.5px] text-bad"
                   >
-                    Previous
-                  </button>
-
-                  <div className="flex items-center gap-1.5">
-                    {getPageNumbers(browsedCurrentPage, totalPages).map(
-                      (p, idx) => {
-                        if (p === "...") {
-                          return (
-                            <span
-                              key={`dots-${idx}`}
-                              className="w-8 h-8 flex items-center justify-center text-xs font-medium text-zinc-400 dark:text-zinc-600 select-none cursor-default"
-                            >
-                              ...
-                            </span>
-                          );
-                        }
-                        const pageNum = p as number;
-                        const isActive = pageNum === browsedCurrentPage;
-                        return (
-                          <button
-                            key={pageNum}
-                            onClick={() => setBrowsedCurrentPage(pageNum)}
-                            className={`w-8 h-8 rounded flex items-center justify-center text-xs font-bold transition-all ${
-                              isActive
-                                ? "bg-primary/15 text-primary  border-zinc-200 dark:border-zinc-800 bg-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-900 text-zinc-600 dark:text-zinc-400"
-                                : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-900/60 border border-transparent"
-                            }`}
-                          >
-                            {pageNum}
-                          </button>
-                        );
-                      },
-                    )}
+                    {historyError}
                   </div>
+                ) : isHistory && historyRecords === null ? (
+                  <div className="flex items-center justify-center gap-2 py-16 text-[13px] text-muted">
+                    <Loader2 size={16} className="animate-spin" />
+                    Loading history...
+                  </div>
+                ) : pageRecords.length === 0 ? (
+                  <div className="py-16 text-center text-[13px] text-muted">
+                    {isHistory
+                      ? "No history available."
+                      : "No records in this stream."}
+                  </div>
+                ) : viewMode === "Table" ? (
+                  <PrettifiedGridView records={pageRecords} />
+                ) : (
+                  <div className="flex flex-col gap-2 p-4">
+                    {pageRecords.map((record, idx) => (
+                      <RowExpand
+                        key={`${record.stream_name}:${record.key}:${record.sequence_id}:${idx}`}
+                        record={record}
+                      />
+                    ))}
+                  </div>
+                )}
+              </div>
 
-                  <button
-                    disabled={browsedCurrentPage === totalPages}
-                    onClick={() =>
-                      setBrowsedCurrentPage(
-                        Math.min(totalPages, browsedCurrentPage + 1),
-                      )
-                    }
-                    className="px-3 py-1.5 rounded border-zinc-200 dark:border-zinc-800 bg-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-900 text-zinc-700 dark:text-zinc-400 text-xs font-bold disabled:opacity-40 disabled:cursor-not-allowed transition-all"
-                  >
-                    Next
-                  </button>
-                </div>
+              {records.length > 0 && (
+                <Pager
+                  page={page}
+                  totalPages={totalPages}
+                  onPage={setPage}
+                  total={records.length}
+                  pageSize={browsedPageSize}
+                  onPageSize={(size) => {
+                    setBrowsedPageSize(size);
+                    setPage(1);
+                  }}
+                />
               )}
             </>
           )}
-        </div>
+        </Card>
       </div>
 
-      {/* IMPORT STREAM DATA MODAL DIALOG */}
-      {isImportingOpen && (
-        <div className="fixed inset-0 bg-body-bg/95 backdrop-blur-xl flex items-center justify-center z-50 p-4 animate-fade-in">
-          <div className="bg-white dark:bg-zinc-900 max-w-2xl w-full rounded-md p-6 space-y-6 relative overflow-hidden shadow-2xl bg-panel-bg">
-            <div className="flex items-start justify-between">
-              <div>
-                <h4 className="font-bold text-zinc-900 dark:text-white text-lg">
-                  Import Stream Data
-                </h4>
-                <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
-                  Upload or paste bulk records to append directly into the
-                  storage engine.
-                </p>
-              </div>
-              <button
-                onClick={() => setIsImportingOpen(false)}
-                className="p-1 rounded hover:bg-zinc-100 dark:hover:bg-zinc-900 text-zinc-400 dark:text-zinc-500 hover:text-zinc-600 dark:hover:text-zinc-300 transition-colors"
-              >
-                <XCircle className="w-5 h-5" />
-              </button>
-            </div>
-
-            <form onSubmit={handleBulkImport} className="space-y-4">
-              {/* Drag & Drop File Upload Area */}
-              <div className="space-y-1.5">
-                <label className="text-xs font-bold text-zinc-500 dark:text-zinc-400">
-                  Upload Payload Document
-                </label>
-                <div className="border border-dashed border-zinc-200 dark:border-zinc-800 rounded-md p-4 text-center hover:border-primary dark:hover:border-primary transition-colors relative cursor-pointer group">
-                  <input
-                    type="file"
-                    accept=".jsonl,.json,.txt"
-                    onChange={handleFileChange}
-                    className="absolute inset-0 opacity-0 cursor-pointer"
-                  />
-                  <Upload className="w-8 h-8 mx-auto mb-2 text-zinc-400 dark:text-zinc-600 group-hover:text-primary transition-colors" />
-                  <p className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                    Drag and drop your file here, or{" "}
-                    <span className="text-primary">browse</span>
-                  </p>
-                  <p className="text-[10px] text-zinc-400 dark:text-zinc-500 mt-1">
-                    Supports .jsonl file
-                  </p>
-                </div>
-              </div>
-
-              {/* CodeMirror raw payload pasting */}
-              <div className="space-y-1.5">
-                <label className="text-xs font-bold text-zinc-500 dark:text-zinc-400 flex items-center justify-between">
-                  <span>Pasted Document Editor</span>
-                  <span className="text-[10px] text-zinc-400 dark:text-zinc-600 font-mono">
-                    {
-                      'Each row: {"stream": "logs", "key": "001", "value": "hello"}'
-                    }
-                  </span>
-                </label>
-                <div className="border border-zinc-200 dark:border-zinc-800 rounded-md overflow-hidden text-xs">
-                  <CodeMirror
-                    value={importFileContent}
-                    height="160px"
-                    extensions={[json()]}
-                    onChange={(val) => setImportFileContent(val)}
-                    theme={
-                      resolvedTheme === "dark" ? gruvboxDark : atomOneLight
-                    }
-                    basicSetup={{
-                      highlightActiveLine: false,
-                      highlightActiveLineGutter: false,
-                    }}
-                    className="font-mono text-xs"
-                  />
-                </div>
-
-                {displayImportError && (
-                  <div
-                    className={`flex items-start gap-3 p-4 border rounded-2xl text-xs mb-6 animate-shake ${
-                      resolvedTheme === "dark"
-                        ? "bg-red-950/30 border-red-500/20 text-red-200"
-                        : "bg-red-50 border-red-200 text-red-800"
-                    }`}
-                  >
-                    <XCircle className="w-4 h-4 shrink-0" />
-                    <span className="font-mono text-[11px] leading-normal">
-                      {displayImportError}
-                    </span>
-                  </div>
-                )}
-
-                {importSuccess && (
-                  <div
-                    className={`flex items-start gap-3 p-4 border rounded-2xl text-xs mb-6 animate-shake ${
-                      resolvedTheme === "dark"
-                        ? "bg-emerald-950/30 border-emerald-500/20 text-emerald-200"
-                        : "bg-emerald-50 border-emerald-200 text-emerald-800"
-                    }`}
-                  >
-                    <CheckCircle2 className="w-4 h-4 shrink-0" />
-                    <span className="font-semibold text-[11px] leading-normal">
-                      {importSuccess}
-                    </span>
-                  </div>
-                )}
-              </div>
-
-              <div className="flex items-center justify-end gap-3 pt-4 border-t border-zinc-100 dark:border-zinc-800">
-                <button
-                  type="button"
-                  onClick={() => setIsImportingOpen(false)}
-                  className="px-4 py-2 rounded border border-zinc-200 dark:border-zinc-800 text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-900 text-xs font-bold transition-colors"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={
-                    isSubmitting || !!displayImportError || !importFileContent.trim()
-                  }
-                  className="px-6 py-2.5 rounded bg-primary hover:bg-primary-hover text-white text-xs font-bold active:scale-[0.98] transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5 "
-                >
-                  {isSubmitting ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      Importing...
-                    </>
-                  ) : (
-                    <>
-                      <Sliders className="w-3.5 h-3.5" />
-                      Import Data
-                    </>
-                  )}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* DELETE STREAM WARNING/CONFIRMATION MODAL */}
-      {isDeleteModalOpen && (
-        <div className="fixed inset-0 bg-body-bg/95 backdrop-blur-xl flex items-center justify-center z-50 p-4 animate-fade-in">
-          <div className="bg-white dark:bg-zinc-900 max-w-md w-full rounded-md p-6 space-y-6 relative overflow-hidden shadow-2xl bg-panel-bg">
-            <div className="flex items-start gap-4">
-              <div className="p-3 rounded bg-rose-500/10 text-rose-500 shrink-0">
-                <AlertTriangle className="w-6 h-6 animate-pulse" />
-              </div>
-              <div className="space-y-1">
-                <h4 className="font-bold text-zinc-900 dark:text-white text-lg">
-                  Delete Stream?
-                </h4>
-                <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                  This action is permanent and{" "}
-                  <span className="text-rose-500 font-bold">
-                    cannot be undone
-                  </span>
-                  . All records associated with the stream will be dropped from
-                  the database.
-                </p>
-              </div>
-            </div>
-
-            <div className="space-y-3">
-              <p className="text-xs text-zinc-650 dark:text-zinc-350 font-medium">
-                To confirm deletion of stream{" "}
-                <span className="font-bold text-zinc-800 dark:text-zinc-100">
-                  &quot;{selectedStream}&quot;
-                </span>
-                , please type the stream name below:
-              </p>
+      {isImportOpen && (
+        <Modal
+          title={`Import into ${selectedStream}`}
+          aside="JSONL"
+          onClose={() => setIsImportOpen(false)}
+          dismissOnBackdrop={false}
+        >
+          <p className="text-[12.5px] text-muted">
+            One JSON object per line with <code>key</code> and{" "}
+            <code>value</code>. Exported records using <code>stream_name</code>{" "}
+            are accepted.
+          </p>
+          <label className="sr-only" htmlFor="jsonl-input">
+            JSONL records
+          </label>
+          <textarea
+            id="jsonl-input"
+            rows={8}
+            spellCheck={false}
+            value={importText}
+            onChange={(e) => {
+              setImportText(e.target.value);
+              setImportSuccess("");
+              setImportError("");
+            }}
+            className="code w-full resize-y"
+          />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="btn cursor-pointer">
+              <FileText size={14} /> Upload .jsonl
               <input
-                type="text"
-                value={deleteConfirmText}
-                onChange={(e) => setDeleteConfirmText(e.target.value)}
-                placeholder={selectedStream}
-                className="w-full bg-transparent  text-zinc-900 dark:text-white border border-zinc-200 dark:border-zinc-800 rounded px-4 py-2.5 text-xs outline-none focus:border-rose-500 font-bold transition-all placeholder:opacity-50"
+                type="file"
+                accept=".jsonl,.json,.txt"
+                className="sr-only"
+                onChange={handleFile}
               />
-              {deleteError && (
-                <p className="text-[11px] text-rose-500 font-bold animate-fade-in">
-                  {deleteError}
-                </p>
-              )}
-            </div>
-
-            <div className="flex items-center justify-end gap-3 pt-4 border-t border-zinc-100 dark:border-zinc-800">
+            </label>
+            <span className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  setIsDeleteModalOpen(false);
-                  setDeleteConfirmText("");
-                  setDeleteError("");
-                }}
-                className="px-4 py-2 rounded border border-zinc-200 dark:border-zinc-800 text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200  text-xs font-bold transition-colors"
+                className="btn"
+                onClick={() => setIsImportOpen(false)}
               >
                 Cancel
               </button>
               <button
                 type="button"
-                disabled={deleteConfirmText !== selectedStream || isDeleting}
-                onClick={handleDeleteStream}
-                className="px-6 py-2.5 rounded bg-rose-500 text-white text-xs font-bold hover:bg-rose-600 active:scale-[0.98] transition-all disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-rose-500 disabled:active:scale-100 flex items-center gap-1.5 "
+                className="btn btn-primary"
+                disabled={
+                  isSubmitting ||
+                  !importText.trim() ||
+                  !!importSyntaxError ||
+                  !selectedStream
+                }
+                onClick={(e) => void handleBulkImport(e)}
               >
-                {isDeleting ? (
-                  <>
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    Deleting...
-                  </>
+                {isSubmitting ? (
+                  <Loader2 size={14} className="animate-spin" />
                 ) : (
-                  <>
-                    <Trash2 className="w-3.5 h-3.5" />
-                    Delete Stream
-                  </>
+                  <Plus size={14} />
                 )}
+                Import {importCount} record{importCount === 1 ? "" : "s"}
               </button>
-            </div>
+            </span>
           </div>
-        </div>
+          {(importError || importSyntaxError) && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg bg-bad-soft px-3 py-2.5 text-[12.5px] text-bad"
+            >
+              <XCircle size={15} className="mt-0.5 shrink-0" />
+              {importError || importSyntaxError}
+            </div>
+          )}
+          {importSuccess && (
+            <div className="flex items-start gap-2 rounded-lg bg-ok-soft px-3 py-2.5 text-[12.5px] text-ok">
+              <CheckCircle2 size={15} className="mt-0.5 shrink-0" />
+              {importSuccess}
+            </div>
+          )}
+        </Modal>
       )}
-    </div>
+
+      {isDeleteOpen && (
+        <Modal
+          title="Delete stream"
+          aside="cannot be undone"
+          onClose={() => setIsDeleteOpen(false)}
+        >
+          <div className="flex items-start gap-3 text-bad">
+            <AlertTriangle size={20} className="mt-0.5 shrink-0" />
+            <p className="text-[13px] leading-relaxed">
+              This drops the stream and its stored records. Type{" "}
+              <b className="font-mono">{selectedStream}</b> to confirm.
+            </p>
+          </div>
+          <input
+            className="input font-mono"
+            value={deleteConfirm}
+            onChange={(e) => setDeleteConfirm(e.target.value)}
+            placeholder={selectedStream}
+            aria-label="Confirm stream name"
+          />
+          {deleteError && (
+            <p role="alert" className="text-[12.5px] text-bad">
+              {deleteError}
+            </p>
+          )}
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setIsDeleteOpen(false)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              disabled={deleteConfirm !== selectedStream || isDeleting}
+              onClick={() => void handleDelete()}
+            >
+              {isDeleting ? (
+                <Loader2 size={14} className="animate-spin" />
+              ) : (
+                <Trash2 size={14} />
+              )}
+              Delete stream
+            </button>
+          </div>
+        </Modal>
+      )}
+    </>
   );
 }

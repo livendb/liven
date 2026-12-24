@@ -2853,6 +2853,12 @@ impl StorageEngine {
         self.active_segment_id.load(Ordering::SeqCst)
     }
 
+    /// True while compaction is swapping its output segment into the live
+    /// index.
+    pub fn compaction_in_progress(&self) -> bool {
+        self.compaction_swapping.load(Ordering::Acquire)
+    }
+
     /// Start (or replace) the periodic snapshot worker. Snapshots are written
     /// after a rollover request and at least once per `interval`; `0` stops the
     /// periodic worker and disables it.
@@ -2872,6 +2878,18 @@ impl StorageEngine {
     /// Manifest head `(event_seq, hash)`, or `None` when integrity is disabled.
     pub fn integrity_head(&self) -> Option<(u64, [u8; 32])> {
         self.integrity.as_ref().map(|integrity| integrity.head())
+    }
+
+    /// True when background content-hash scrubbing is enabled.
+    pub fn integrity_scrub_enabled(&self) -> bool {
+        self.integrity
+            .as_ref()
+            .is_some_and(|integrity| integrity.scrub_enabled())
+    }
+
+    /// Configured per-batch durability mode (`always` in production).
+    pub fn sync_mode(&self) -> &str {
+        &self.sync_mode
     }
 
     /// Snapshot watermark loaded during this open, if any.
@@ -11549,6 +11567,14 @@ impl StorageEngine {
             )?;
         }
         Ok(())
+    }
+
+    /// List backup manifests under the configured backup root.
+    pub fn list_backups(&self) -> crate::error::Result<Vec<crate::backup::BackupListEntry>> {
+        match &self.backup_root {
+            Some(root) => crate::backup::list_backups(root),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Online backup into `<backup_root>/<name>` (the `backup("<name>")`

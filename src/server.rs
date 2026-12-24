@@ -38,6 +38,7 @@ struct Assets;
 
 use axum::extract::Query as AxumQuery;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -944,6 +945,11 @@ pub async fn run_server(
         .route("/api/health", get(health_handler))
         .route("/api/heartbeat", get(heartbeat_handler))
         .route("/api/system/config", get(system_config_handler))
+        .route("/api/system/backups", get(system_backups_list_handler))
+        .route(
+            "/api/system/backups/restore",
+            post(system_backups_restore_handler),
+        )
         .route("/api/system/auth/status", get(system_auth_status_handler))
         .route("/api/system/auth/login", post(system_auth_login_handler))
         .route("/api/system/auth/logout", post(system_auth_logout_handler))
@@ -2068,6 +2074,8 @@ enum WsResponse {
         disk_size: u64,
         segments: u64,
         sequence_id: u64,
+        reads: u64,
+        writes: u64,
         key_count: usize,
         total_streams: usize,
     },
@@ -2132,6 +2140,8 @@ fn dashboard_sample(engine: &StorageEngine) -> Option<String> {
         disk_size,
         segments,
         sequence_id: engine.next_sequence_id(),
+        reads: engine.frames_read.load(Ordering::Relaxed),
+        writes: engine.next_sequence_id().saturating_sub(1),
         key_count: engine.live_key_count(),
         total_streams,
     })
@@ -2750,68 +2760,27 @@ async fn system_auth_status_handler(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if let Some(cookie_val) = extract_session_cookie(&headers) {
-        let mut sessions = state.sessions.lock().unwrap();
-        if let Some(session) = sessions.get_mut(&cookie_val) {
-            if session.last_seen.elapsed() > Duration::from_secs(300) {
-                sessions.remove(&cookie_val);
-            } else {
-                session.last_seen = std::time::Instant::now();
-                let user_id = session.user_id.clone();
-
-                // Look up the user's role from the identity cache
-                let role = state
-                    .identity_cache
-                    .read()
-                    .unwrap()
-                    .get(&user_id)
-                    .map(|identity| {
-                        if identity.capabilities == crate::security::CAP_ROOT {
-                            "admin".to_string()
-                        } else if (identity.capabilities & crate::security::CAP_DELETE) != 0 {
-                            "write-delete".to_string()
-                        } else if (identity.capabilities & crate::security::CAP_INSERT) != 0 {
-                            "write".to_string()
-                        } else if (identity.capabilities & crate::security::CAP_READ) != 0 {
-                            "read-only".to_string()
-                        } else {
-                            "unknown".to_string()
-                        }
-                    });
-
-                let cookie = format!(
-                    "liven_session={}; HttpOnly; SameSite=Lax; Max-Age=300; Path=/",
-                    cookie_val
-                );
-                return Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::SET_COOKIE, cookie)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        serde_json::json!(SystemStatusResponse {
-                            authenticated: true,
-                            user_id: Some(user_id.clone()),
-                            role,
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap();
-            }
-        }
-    }
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            serde_json::json!(SystemStatusResponse {
+    match validate_session_and_slide(&state, &headers) {
+        Ok((user_id, role, _rules, slide_headers)) => (
+            StatusCode::OK,
+            slide_headers,
+            Json(SystemStatusResponse {
+                authenticated: true,
+                user_id: Some(user_id),
+                role: Some(role),
+            }),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::OK,
+            Json(SystemStatusResponse {
                 authenticated: false,
                 user_id: None,
                 role: None,
-            })
-            .to_string(),
-        ))
-        .unwrap()
+            }),
+        )
+            .into_response(),
+    }
 }
 
 async fn system_auth_logout_handler(
@@ -2878,11 +2847,236 @@ struct RevokeKeyRequest {
 }
 
 #[derive(Deserialize)]
+struct RestoreBackupRequest {
+    name: String,
+    backup_id: String,
+    target: String,
+}
+
+#[cfg(feature = "crypto")]
+fn open_configured_cipher(
+    config: &crate::config::AppConfig,
+    data_directory: &str,
+) -> Result<Arc<dyn crate::cipher::Cipher>, String> {
+    if config.security.encryption.provider == "vault" {
+        let v =
+            config.security.encryption.vault.as_ref().ok_or(
+                "security.encryption.provider = 'vault' requires security.encryption.vault",
+            )?;
+        let vcfg = crate::crypto::VaultConfig {
+            address: v.address.clone(),
+            token: v.token.clone(),
+            token_file: v.token_file.as_ref().map(PathBuf::from),
+            namespace: v.namespace.clone(),
+            mount: v.mount.clone(),
+            key_name: v.key_name.clone(),
+            manifest_mac_key_path: v.manifest_mac_key_path.as_ref().map(PathBuf::from),
+            allow_manifest_mac_key_in_data_dir: v.allow_manifest_mac_key_in_data_dir,
+        };
+        crate::crypto::open_vault(Path::new(data_directory), &vcfg)
+            .map(|c| Arc::new(c) as Arc<dyn crate::cipher::Cipher>)
+            .map_err(|e| format!("encryption key error: {e}"))
+    } else {
+        let key_cfg = crate::crypto::MasterKeyConfig {
+            path: config
+                .security
+                .encryption
+                .master_key_path
+                .as_ref()
+                .map(PathBuf::from),
+            allow_master_key_in_data_dir: config.security.encryption.allow_key_in_data_dir,
+            require_explicit_source: true,
+        };
+        crate::crypto::open(Path::new(data_directory), &key_cfg)
+            .map(|c| Arc::new(c) as Arc<dyn crate::cipher::Cipher>)
+            .map_err(|e| format!("encryption key error: {e}"))
+    }
+}
+
+#[derive(Deserialize)]
 struct UpdateRoleRequest {
     key_id: String,
     role: String,
     #[serde(default)]
     stream_rules: Option<Vec<StreamRule>>,
+}
+
+async fn system_backups_restore_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(payload): Json<RestoreBackupRequest>,
+) -> impl IntoResponse {
+    let (user_id, role, _rules, slide_headers) = match validate_session_and_slide(&state, &headers)
+    {
+        Ok(res) => res,
+        Err(status) => return status.into_response(),
+    };
+
+    if role != "admin" {
+        return (StatusCode::FORBIDDEN, "Forbidden: Admin role required").into_response();
+    }
+
+    let name = payload.name.trim().to_string();
+    let backup_id = payload.backup_id.trim().to_string();
+    let target = payload.target.trim().to_string();
+    if name.is_empty() || backup_id.is_empty() || target.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Backup name, backup ID and restore target are required",
+        )
+            .into_response();
+    }
+    if target.contains('\0') {
+        return (StatusCode::BAD_REQUEST, "Invalid restore target").into_response();
+    }
+    let Some(root) = state.engine.backup_root.clone() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Online backups are disabled: backup.root is not configured",
+        )
+            .into_response();
+    };
+    let config = state.config.clone();
+    let integrity = match config.integrity_options() {
+        Ok(value) => value,
+        Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+    };
+
+    let (permits, waited) = match acquire_state_permits(&state, false).await {
+        Ok(value) => value,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    if waited {
+        if let Err(resp) = revalidate_admin_after_wait(&state, &headers).await {
+            return *resp;
+        }
+    }
+    let engine = state.engine.clone();
+    let result = spawn_gated_wait(permits, move || {
+        let backups = crate::backup::list_backups(&root)?;
+        let entry = backups
+            .into_iter()
+            .find(|entry| entry.name == name && entry.backup_id == backup_id)
+            .ok_or_else(|| {
+                LivenError::Config(format!(
+                    "backup '{}' ({}) was not found under the configured backup root",
+                    name, backup_id
+                ))
+            })?;
+        let manifest = PathBuf::from(entry.manifest);
+
+        let destination = PathBuf::from(&target);
+        if destination.file_name().is_none() {
+            return Err(LivenError::Config(
+                "restore target must be a directory name".to_string(),
+            ));
+        }
+        if destination.exists() {
+            return Err(LivenError::Config(format!(
+                "restore target {} already exists; choose a new folder",
+                destination.display()
+            )));
+        }
+        let parent = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !parent.is_dir() {
+            return Err(LivenError::Config(format!(
+                "restore target parent {} does not exist",
+                parent.display()
+            )));
+        }
+        let parent_real = parent.canonicalize().map_err(LivenError::Io)?;
+        let destination_real = parent_real.join(destination.file_name().unwrap());
+        let data_dir = engine.data_dir_ref();
+        let data_real = data_dir
+            .canonicalize()
+            .unwrap_or_else(|_| data_dir.to_path_buf());
+        if destination_real.starts_with(&data_real) || data_real.starts_with(&destination_real) {
+            return Err(LivenError::Config(
+                "restore target must not overlap the live data directory".to_string(),
+            ));
+        }
+
+        let mut options = crate::restore::RestoreOptions {
+            verify_only: false,
+            operator: Some(format!("web dashboard restore (admin {user_id})")),
+            integrity: Some(integrity),
+            ..Default::default()
+        };
+        #[cfg(feature = "crypto")]
+        {
+            let mode = crate::cipher::EncryptionMode::parse(&config.effective_encryption_mode())
+                .unwrap_or(crate::cipher::EncryptionMode::Off);
+            if mode != crate::cipher::EncryptionMode::Off {
+                let config = config.clone();
+                options.cipher = Some(Arc::new(move |dir: &Path| {
+                    open_configured_cipher(&config, &dir.to_string_lossy())
+                        .map_err(LivenError::Config)
+                }));
+            }
+        }
+        #[cfg(not(feature = "crypto"))]
+        let _ = &config;
+
+        let report = crate::restore::restore_backup(&manifest, &destination_real, &options)?;
+        Ok::<_, LivenError>(serde_json::json!({
+            "backup_id": report.backup_id,
+            "destination": report.destination.map(|path| path.display().to_string()),
+            "cut_seq": report.cut_seq,
+            "segments": report.segments,
+            "bytes": report.bytes,
+            "signer_trusted": report.signer_trusted,
+            "shredded_tenants": report.shredded_tenants,
+        }))
+    })
+    .await;
+    match result {
+        Ok(Ok(body)) => (StatusCode::OK, slide_headers, Json(body)).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn system_backups_list_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let (_user_id, role, _rules, slide_headers) = match validate_session_and_slide(&state, &headers)
+    {
+        Ok(res) => res,
+        Err(status) => return status.into_response(),
+    };
+
+    if role != "admin" {
+        return (StatusCode::FORBIDDEN, "Forbidden: Admin role required").into_response();
+    }
+
+    let (permits, waited) = match acquire_state_permits(&state, true).await {
+        Ok(value) => value,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    if waited {
+        if let Err(resp) = revalidate_admin_after_wait(&state, &headers).await {
+            return *resp;
+        }
+    }
+    let engine = state.engine.clone();
+    let result = spawn_gated_wait(permits, move || {
+        let enabled = engine.backup_root.is_some();
+        let backups = engine.list_backups()?;
+        Ok::<_, LivenError>(serde_json::json!({
+            "enabled": enabled,
+            "backups": backups,
+        }))
+    })
+    .await;
+    match result {
+        Ok(Ok(body)) => (StatusCode::OK, slide_headers, Json(body)).into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }
 
 async fn system_auth_list_keys_handler(
@@ -2968,7 +3162,7 @@ async fn system_auth_generate_key_handler(
 
     // Generate cryptographically secure 256-bit (32-byte) key
     let mut raw_key_bytes = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut raw_key_bytes);
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut raw_key_bytes);
     let raw_key = crate::security::hex_encode(&raw_key_bytes);
 
     let hash = blake3::hash(raw_key.as_bytes());
@@ -3004,11 +3198,11 @@ async fn system_auth_generate_key_handler(
     let write_allowed_tags = auth_rec.allowed_tags.clone();
     let write_rules = auth_rec.stream_rules.clone();
     let write_result = spawn_gated_wait(permits, move || {
-        state_for_write.engine.append(
+        state_for_write.engine.insert_ns(
+            &[],
             AUTH_SYSTEM_STREAM,
             &write_id,
             DataValue::String(json_val),
-            false, // do not overwrite if exists
         )?;
         // Write-through to identity_cache, inside the blocking closure so a
         // cancelled HTTP future cannot skip it after the durable append.
@@ -3030,11 +3224,13 @@ async fn system_auth_generate_key_handler(
     match write_result {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("Key ID already exists or storage error: {}", e),
-            )
-                .into_response();
+            let message = match &e {
+                LivenError::KeyAlreadyExists { .. } => {
+                    format!("Key ID '{}' already exists.", trimmed_id)
+                }
+                _ => format!("Failed to store key: {}", e),
+            };
+            return (StatusCode::BAD_REQUEST, message).into_response();
         }
         Err(e) => {
             return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
@@ -3124,6 +3320,10 @@ async fn system_auth_revoke_key_handler(
         {
             let mut cache = state_for_revoke.identity_cache.write().unwrap();
             cache.remove(&revoke_id);
+        }
+        {
+            let mut sessions = state_for_revoke.sessions.lock().unwrap();
+            sessions.retain(|_, s| s.user_id != revoke_id);
         }
         kill_active_connections_for_hash(&state_for_revoke, &auth_rec.auth_key);
         Ok::<(), (StatusCode, String)>(())
@@ -3740,7 +3940,8 @@ async fn system_config_handler(State(state): State<Arc<ServerState>>) -> impl In
         "db_port": config.server.db_port,
         "security": {
             "mode": config.security.mode
-        }
+        },
+        "backup_enabled": !config.backup.root.trim().is_empty()
     });
 
     (StatusCode::OK, Json(response)).into_response()

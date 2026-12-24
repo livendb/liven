@@ -1452,7 +1452,7 @@ pub fn execute_explain(engine: &StorageEngine, query: &Query) -> Vec<Record> {
                 0,
                 "status",
                 "O(1)",
-                "Reads atomic counters. No disk access.",
+                "Reads counters, integrity state and filesystem metrics. May stat data files.",
             ));
         }
 
@@ -2540,17 +2540,46 @@ fn execute_query_visible(
                 .as_millis() as i64;
 
             let index = engine.index_usage();
-            let value_str = format!(
-                r#"{{"max_connections":{},"broadcast_capacity":{},"active_connections":{},"broadcast_subscribers":{},"index_ram_bytes":{},"index_ram_limit_bytes":{},"index_high_water_bytes":{},"index_high_water_reached":{}}}"#,
-                engine.max_connections,
-                engine.broadcast_capacity,
-                active_connections,
-                broadcast_subscribers,
-                index.used_bytes,
-                index.limit_bytes,
-                index.high_water_bytes,
-                index.high_water_reached
-            );
+            let (ram_usage, disk_bytes, segment_count, total_streams) =
+                engine.metrics().unwrap_or_default();
+            let integrity_label = engine.integrity_status().label().to_string();
+            let integrity_head_seq = engine.integrity_head().map(|(seq, _)| seq);
+            let flush = engine.flush_metrics();
+            let sequence_id = engine.next_sequence_id();
+            let writes = sequence_id.saturating_sub(1);
+            let value = serde_json::json!({
+                "max_connections": engine.max_connections,
+                "broadcast_capacity": engine.broadcast_capacity,
+                "active_connections": active_connections,
+                "broadcast_subscribers": broadcast_subscribers,
+                "index_ram_bytes": index.used_bytes,
+                "index_ram_limit_bytes": index.limit_bytes,
+                "index_high_water_bytes": index.high_water_bytes,
+                "index_high_water_reached": index.high_water_reached,
+                "disk_bytes": disk_bytes,
+                "segment_count": segment_count,
+                "sequence_id": sequence_id,
+                "last_sequence": writes,
+                "writes": writes,
+                "reads": engine.frames_read.load(Ordering::Relaxed),
+                "live_keys": engine.live_key_count(),
+                "total_streams": total_streams,
+                "ram_usage_bytes": ram_usage,
+                "sync_mode": engine.sync_mode(),
+                "flusher_alive": engine.is_flusher_alive(),
+                "integrity_scrub": engine.integrity_scrub_enabled(),
+                "integrity_status": integrity_label,
+                "integrity_head_seq": integrity_head_seq,
+                "compaction_due": engine.should_compact(),
+                "compaction_in_progress": engine.compaction_in_progress(),
+                "compaction_threshold_segments": engine.compaction_threshold_segments,
+                "compaction_threshold_bytes": engine.compaction_threshold_bytes,
+                "active_segment_id": engine.active_segment_id(),
+                "flush_entries": flush.entries,
+                "flush_batches": flush.batches,
+                "flush_fsyncs": flush.fsyncs,
+            });
+            let value_str = value.to_string();
 
             Ok(vec![Record {
                 sequence_id: 0,

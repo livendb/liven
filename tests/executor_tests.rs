@@ -297,6 +297,28 @@ fn test_status_query() {
     assert!(metrics.get("index_ram_limit_bytes").is_some());
     assert!(metrics.get("index_high_water_bytes").is_some());
     assert!(metrics.get("index_high_water_reached").is_some());
+    assert!(metrics["disk_bytes"].is_u64());
+    assert!(metrics["segment_count"].is_u64());
+    assert!(metrics["sequence_id"].is_u64());
+    assert!(metrics["last_sequence"].is_u64());
+    assert!(metrics["writes"].is_u64());
+    assert!(metrics["reads"].is_u64());
+    assert!(metrics["live_keys"].is_u64());
+    assert!(metrics["total_streams"].is_u64());
+    assert!(metrics["ram_usage_bytes"].is_u64());
+    assert!(metrics["sync_mode"].is_string());
+    assert!(metrics["flusher_alive"].is_boolean());
+    assert!(metrics["integrity_scrub"].is_boolean());
+    assert!(metrics["integrity_status"].is_string());
+    assert!(metrics.get("integrity_head_seq").is_some());
+    assert!(metrics["compaction_due"].is_boolean());
+    assert!(metrics["compaction_in_progress"].is_boolean());
+    assert!(metrics["compaction_threshold_segments"].is_u64());
+    assert!(metrics["compaction_threshold_bytes"].is_u64());
+    assert!(metrics["active_segment_id"].is_u64());
+    assert!(metrics["flush_entries"].is_u64());
+    assert!(metrics["flush_batches"].is_u64());
+    assert!(metrics["flush_fsyncs"].is_u64());
 
     // If we acquire a permit, active_connections increases
     let permit = engine.conn_semaphore.clone().try_acquire_owned().unwrap();

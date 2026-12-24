@@ -993,12 +993,14 @@ mod server_tests {
                 .unwrap();
             let sample: serde_json::Value = serde_json::from_str(&text).unwrap();
             assert_eq!(sample["type"], "metrics");
-            assert_eq!(sample.as_object().unwrap().len(), 7);
+            assert_eq!(sample.as_object().unwrap().len(), 9);
             for field in [
                 "ram_usage",
                 "disk_size",
                 "segments",
                 "sequence_id",
+                "reads",
+                "writes",
                 "key_count",
                 "total_streams",
             ] {
@@ -1062,6 +1064,47 @@ mod server_tests {
         let created: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(created["stream_rules"][0]["stream"], "memories-*");
         let created_raw = created["raw_key"].as_str().unwrap();
+
+        // Generating an existing key ID must fail without overwriting the record.
+        let duplicate_body = serde_json::json!({
+            "key_id": "created-agent",
+            "role": "admin",
+            "stream_rules": []
+        })
+        .to_string();
+        let (status, _, body) = send_http(
+            ui_port,
+            "POST",
+            "/api/system/auth/keys",
+            vec![
+                ("cookie".into(), format!("liven_session={admin_session}")),
+                ("content-type".into(), "application/json".into()),
+            ],
+            Some(&duplicate_body),
+        )
+        .await;
+        assert_eq!(status, 400, "duplicate key must be rejected: {body}");
+        assert!(body.contains("already exists"), "unexpected body: {body}");
+
+        let (status, _, body) = send_http(
+            ui_port,
+            "GET",
+            "/api/system/auth/keys",
+            vec![("cookie".into(), format!("liven_session={admin_session}"))],
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let keys: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let created_key = keys
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|record| record["key_id"] == "created-agent")
+            .expect("created key listed");
+        assert_eq!(created_key["role"], "write");
+        assert_eq!(created_key["status"], "active");
+        assert_eq!(created_key["stream_rules"][0]["stream"], "memories-*");
 
         // A rule cannot grant a capability the role lacks.
         let bad_create = serde_json::json!({
@@ -1750,5 +1793,114 @@ mod server_tests {
         assert!(!leaked, "downgraded connection kept receiving auth records");
 
         let _ = fs::remove_dir_all(dir.path());
+    }
+
+    #[tokio::test]
+    async fn backup_restore_endpoint_is_admin_only_and_creates_new_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let db_port = free_port();
+        let ui_port = loop {
+            let p = free_port();
+            if p != db_port {
+                break p;
+            }
+        };
+        let config = config_for(dir.path(), db_port, ui_port);
+        let engine = Arc::new(
+            liven::storage::StorageOptions::new(dir.path())
+                .segment_size(1024 * 1024)
+                .backup_root(backups.path())
+                .open()
+                .unwrap(),
+        );
+        let admin_rec = key_record("admin", "admin", ADMIN_KEY, Vec::new());
+        let agent_rec = key_record("agent", "read-only", AGENT_KEY, Vec::new());
+        for rec in [&admin_rec, &agent_rec] {
+            engine
+                .append(
+                    "auth_keys",
+                    &rec.key_id,
+                    DataValue::String(serde_json::to_string(rec).unwrap()),
+                    false,
+                )
+                .unwrap();
+        }
+        engine
+            .append("events", "seed", DataValue::String("value".into()), false)
+            .unwrap();
+        let backup = engine.backup_named("nightly").unwrap();
+
+        let engine_clone = engine.clone();
+        tokio::spawn(async move {
+            let _ = run_server(engine_clone, config, true).await;
+        });
+        for port in [db_port, ui_port] {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        let admin_session = login(ui_port, ADMIN_KEY).await;
+        let agent_session = login(ui_port, AGENT_KEY).await;
+        let dest = out.path().join("restored-db");
+        let body = serde_json::json!({
+            "name": "nightly",
+            "backup_id": backup.backup_id,
+            "target": dest.to_string_lossy(),
+        })
+        .to_string();
+
+        let (status, _, response) = send_http(
+            ui_port,
+            "POST",
+            "/api/system/backups/restore",
+            vec![
+                ("cookie".into(), format!("liven_session={agent_session}")),
+                ("content-type".into(), "application/json".into()),
+            ],
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, 403, "non-admin restore must be denied: {response}");
+        assert!(!dest.exists());
+
+        let (status, _, response) = send_http(
+            ui_port,
+            "POST",
+            "/api/system/backups/restore",
+            vec![
+                ("cookie".into(), format!("liven_session={admin_session}")),
+                ("content-type".into(), "application/json".into()),
+            ],
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, 200, "admin restore failed: {response}");
+        let report: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(report["backup_id"], backup.backup_id);
+        assert_eq!(report["cut_seq"], backup.cut_seq);
+        assert!(dest.is_dir(), "restored directory should exist");
+        let restored = StorageEngine::new(&dest, 1024 * 1024).unwrap();
+        assert!(restored.get("events", "seed").unwrap().is_some());
+
+        // Restoring over an existing destination is refused.
+        let (status, _, response) = send_http(
+            ui_port,
+            "POST",
+            "/api/system/backups/restore",
+            vec![
+                ("cookie".into(), format!("liven_session={admin_session}")),
+                ("content-type".into(), "application/json".into()),
+            ],
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, 400, "existing destination must fail: {response}");
     }
 }

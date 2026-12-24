@@ -2,96 +2,120 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Colour tokens as RGB triplets so Tailwind opacity modifiers work. */
 :root {
-    --color-primary: #ff5c35;
-    --color-primary-hover: #e0451b;
-    --color-primary-light: #ffd3c4;
-    --color-primary-glow: rgba(255, 92, 53, 0.35);
-
-    --color-secondary: #ffb830;
-    --color-secondary-hover: #e09e1b;
-    --color-secondary-light: #fff0d4;
-    --color-secondary-glow: rgba(255, 184, 48, 0.35);
-
-    --color-accent: #10b981;
-    --color-accent-hover: #059669;
-    --color-accent-light: #d1fae5;
-
-    --color-navbar-bg: #e0451b;
-
-    --color-body-bg: #f7f5f0;
-    --color-panel-bg: #ffffff;
-    --color-border-subtle: #f0e2da;
-    --color-text-main: #1e140f;
-    --color-text-muted: #7a6e67;
+  --page: 247 240 233;
+  --top: 255 250 244;
+  --surface: 255 253 249;
+  --sunken: 252 246 240;
+  --line: 230 213 201;
+  --hair: 239 226 216;
+  --ink: 46 33 29;
+  --muted: 101 81 74;
+  --faint: 138 114 104;
+  --accent: 161 62 43;
+  --accent-text: 161 62 43;
+  --accent-soft: 251 239 232;
+  --code: 252 246 240;
+  --side: 36 27 23;
+  --side-line: 58 42 35;
+  --ok: 13 122 88;
+  --ok-soft: 226 243 234;
+  --bad: 177 62 36;
+  --bad-soft: 251 229 220;
+  --warn: 154 90 8;
+  --warn-soft: 253 240 216;
+  --chip: 243 232 223;
+  color-scheme: light;
 }
 
 .dark {
-    --color-primary: #ff5c35;
-    --color-primary-hover: #ff7b5e;
-    --color-primary-light: #ffd3c4;
-    --color-primary-glow: rgba(255, 92, 53, 0.35);
-
-    --color-secondary: #ffb830;
-    --color-secondary-hover: #ffc75e;
-    --color-secondary-light: #fff0d4;
-    --color-secondary-glow: rgba(255, 184, 48, 0.35);
-
-    --color-accent: #10b981;
-    --color-accent-hover: #34d399;
-    --color-accent-light: #d1fae5;
-
-    --color-navbar-bg: #130f0c;
-
-    --color-body-bg: #131313;
-    --color-panel-bg: #291e1a;
-    --color-border-subtle: #3d2924;
-    --color-text-main: #f9f6f0;
-    --color-text-muted: #a3968f;
+  --page: 21 16 13;
+  --top: 27 20 16;
+  --surface: 31 23 19;
+  --sunken: 26 19 16;
+  --line: 58 43 36;
+  --hair: 46 34 29;
+  --ink: 243 232 223;
+  --muted: 201 179 168;
+  --faint: 168 146 138;
+  --accent: 161 62 43;
+  --accent-text: 239 143 116;
+  --accent-soft: 58 35 27;
+  --code: 26 19 16;
+  --side: 16 12 10;
+  --side-line: 42 32 27;
+  --ok: 79 209 160;
+  --ok-soft: 18 56 42;
+  --bad: 240 138 112;
+  --bad-soft: 74 34 25;
+  --warn: 240 180 90;
+  --warn-soft: 61 44 15;
+  --chip: 51 38 31;
+  color-scheme: dark;
 }
 
 @layer base {
-    body {
-        font-family: "DM Sans", sans-serif;
-    }
+  body {
+    @apply bg-page font-sans text-[14px] text-ink antialiased;
+  }
 
-    code,
-    pre {
-        font-family: "Source Code Pro", monospace;
-    }
+  html,
+  body,
+  #root {
+    min-height: 100%;
+  }
 }
 
+@layer components {
+  .card { @apply rounded-xl border border-line bg-surface; }
+  .card-title { @apply flex items-center justify-between gap-3 border-b border-hair px-4 py-3 text-[13.5px] font-semibold; }
+  .label { @apply font-mono text-[10.5px] font-medium uppercase tracking-[0.1em] text-faint; }
+  .btn { @apply inline-flex h-[34px] items-center gap-2 rounded-[7px] border border-line bg-surface px-3.5 text-[13px] font-semibold text-ink transition hover:bg-sunken focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-50; }
+  .btn-primary { @apply border-accent bg-accent text-white hover:bg-accent/90; }
+  .btn-danger { @apply border-bad/40 bg-bad-soft/50 text-bad hover:bg-bad-soft; }
+  .btn-sm { @apply h-7 px-2.5 text-[12px]; }
+  .input { @apply h-[34px] w-full rounded-[7px] border border-line bg-surface px-2.5 text-[13px] text-ink placeholder:text-faint focus:border-accent focus:outline-none; }
+  .chip { @apply rounded-full border border-line bg-surface px-2.5 py-1 font-mono text-[12px] text-muted transition hover:border-accent/60; }
+  .chip-on { @apply border-accent bg-accent-soft text-accent-text; }
+  .pill { @apply inline-block rounded-full px-2 py-0.5 font-mono text-[11px] font-medium; }
+  .pill-ok { @apply bg-ok-soft text-ok; }
+  .pill-bad { @apply bg-bad-soft text-bad; }
+  .pill-warn { @apply bg-warn-soft text-warn; }
+  .pill-neutral { @apply bg-chip text-muted; }
+  .seg { @apply inline-flex overflow-hidden rounded-[7px] border border-line; }
+  .seg button { @apply bg-surface px-3 py-1.5 text-[12.5px] text-muted; }
+  .seg button[aria-pressed="true"] { @apply bg-accent text-white; }
+  .table { @apply w-full border-collapse text-[13px]; }
+  .table th { @apply border-b border-hair bg-sunken px-4 py-2.5 text-left font-mono text-[10.5px] font-medium uppercase tracking-[0.1em] text-faint; }
+  .table td { @apply border-b border-hair px-4 py-2.5; }
+  .code { @apply rounded-[10px] bg-code px-4 py-3.5 font-mono text-[12.5px] leading-[1.75] text-ink; }
+}
+
+
 ::-webkit-scrollbar {
-    width: 6px;
-    height: 6px;
+  width: 6px;
+  height: 6px;
 }
 
 ::-webkit-scrollbar-track {
-    background: transparent;
+  background: transparent;
 }
 
 ::-webkit-scrollbar-thumb {
-    background: rgba(24, 24, 27, 0.1);
-    border-radius: 4px;
+  background: rgb(var(--faint) / 0.35);
+  border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-    background: rgba(24, 24, 27, 0.2);
-}
-
-.dark ::-webkit-scrollbar-thumb {
-    background: rgba(255, 255, 255, 0.1);
-}
-
-.dark ::-webkit-scrollbar-thumb:hover {
-    background: rgba(255, 255, 255, 0.2);
+  background: rgb(var(--faint) / 0.55);
 }
 
 .force-graph-container canvas {
-    will-change: transform;
-    backface-visibility: hidden;
+  will-change: transform;
+  backface-visibility: hidden;
 }
 
 .force-graph-container {
-    transition: opacity 0.2s ease;
+  transition: opacity 0.2s ease;
 }

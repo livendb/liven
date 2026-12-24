@@ -1,11 +1,9 @@
 //! Sample data covering every Query Console / Query Guide use case.
 //!
-//! `ui/src/pages/QueryConsole.tsx` links to `QueryGuideModal`, whose samples
-//! live in `ui/src/constants/samples.ts`. This test seeds an isolated database
-//! with records for every stream and operation those samples expect, then runs
-//! the read/fetch/relationship/memory/explain samples against it. Mutation and
-//! admin samples are exercised on separate seeded engines so destructive
-//! samples do not remove the read fixtures.
+//! Sample data covers every query command in `ui/src/constants/queryGuide.ts`,
+//! including the vector guide (`vector_filter`, `vector_search`, native
+//! vectors and document embeddings), memory commands, live pipelines and
+//! relationship queries.
 //!
 //! `populates_query_console_sample_data` pushes the same sample data into the
 //! running server when one is listening on `127.0.0.1:43120` (so the dashboard
@@ -460,16 +458,26 @@ fn seed_query_console_samples(engine: &mut dyn SampleSink) {
         engine.append_vector("embeddings", key, vector);
     }
 
-    // documents — structured text + embedding payload.
-    append_json(
-        engine,
-        "documents",
-        "doc_001",
-        serde_json::json!({
-            "text": "Hello LIVEN",
-            "embedding": [12, -45, 98],
-        }),
-    );
+    // documents — structured text + int8 embedding payload for vector_filter
+    // and vector_search on a nested field.
+    let documents: [(&str, &str, [i64; 3]); 5] = [
+        ("doc_001", "Hello LIVEN", [12, -45, 98]),
+        ("doc_002", "Vector search guide", [10, -20, 30]),
+        ("doc_003", "Small embedding", [1, 2, 3]),
+        ("doc_004", "Similar small embedding", [2, 4, 6]),
+        ("doc_005", "Opposite embedding", [-12, 45, -98]),
+    ];
+    for (key, text, embedding) in documents {
+        append_json(
+            engine,
+            "documents",
+            key,
+            serde_json::json!({
+                "text": text,
+                "embedding": embedding,
+            }),
+        );
+    }
 
     // transactions / logins — correlate by shared user_id within the time window.
     for i in 1..=12usize {
@@ -867,10 +875,47 @@ fn creates_sample_data_for_all_query_console_use_cases() {
         )
         .is_empty()
     );
-    let _old_window = run(
-        &engine,
-        r#"from("sensors") | filter(timestamp between [1700000000000, 1700086400000])"#,
+    assert!(
+        !run(
+            &engine,
+            r#"from("sensors") | filter(timestamp between [1600000000000, 2000000000000])"#
+        )
+        .is_empty(),
+        "sensor samples fall inside the guide's timestamp window"
     );
+
+    // Vector guide: filter and top-k search on native and structured vectors.
+    let vector_filtered = run(
+        &engine,
+        r#"from("embeddings") | vector_filter(value, [10, -20, 30], 0.85)"#,
+    );
+    assert!(!vector_filtered.is_empty());
+    let vector_top = run(
+        &engine,
+        r#"from("embeddings") | vector_search(value, [10, -20, 30], 3)"#,
+    );
+    assert_eq!(vector_top.len(), 3);
+    assert!(value_json(&vector_top[0]).get("_score").is_some());
+    assert!(
+        !run(
+            &engine,
+            r#"from("documents") | vector_filter(embedding, [12, -45, 98], 0.85)"#
+        )
+        .is_empty()
+    );
+    let doc_top = run(
+        &engine,
+        r#"from("documents") | vector_search(embedding, [12, -45, 98], 3)"#,
+    );
+    assert_eq!(doc_top.len(), 3);
+    assert!(value_json(&doc_top[0]).get("_score").is_some());
+
+    // Read helpers: export and the internal trash-marker stage.
+    assert_eq!(
+        run(&engine, r#"from("events") | limit(100) | export(jsonl)"#).len(),
+        60
+    );
+    assert!(run(&engine, r#"from("users") | trash()"#).is_empty());
 
     // Relationship samples: correlate, sequence, chain, enrich.
     assert!(
@@ -1031,6 +1076,15 @@ fn mutation_samples_have_sample_data_to_operate_on() {
     // Insert single, batch, vector and document records.
     run(
         &engine,
+        r#"from("users").insert("user_121", { name: "Alice", email: "alice@example.com", status: "active" })"#,
+    );
+    assert_eq!(run(&engine, r#"from("users") | get("user_121")"#).len(), 1);
+    run(
+        &engine,
+        r#"from("users").insert([["user_122", { name: "Bob" }], ["user_123", { name: "Cara" }]])"#,
+    );
+    run(
+        &engine,
         r#"from("users").insert("user_102", { name: "Alice", email: "alice@example.com" })"#,
     );
     run(&engine, r#"from("users").delete("user_103")"#);
@@ -1045,11 +1099,21 @@ fn mutation_samples_have_sample_data_to_operate_on() {
     );
     run(
         &engine,
-        r#"from("embeddings").insert("doc_101", [12, -45, 98, -128, 127])"#,
+        r#"from("embeddings").insert("doc_101", vec([12, -45, 98, -128, 127]))"#,
+    );
+    let inserted_vector = engine.get("embeddings", "doc_101").unwrap().unwrap();
+    assert!(matches!(inserted_vector.value, DataValue::Vector(_)));
+    run(
+        &engine,
+        r#"from("embeddings").insert("doc_006", vec([8, -16, 24]))"#,
     );
     run(
         &engine,
         r#"from("documents").insert("doc_102", { text: "Hello LIVEN", embedding: [12, -45, 98] })"#,
+    );
+    run(
+        &engine,
+        r#"from("documents").insert("doc_006", { text: "Hello LIVEN", embedding: [12, -45, 98] })"#,
     );
 
     // Empty keeps the stream; drop removes it.

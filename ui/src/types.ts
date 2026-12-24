@@ -16,6 +16,8 @@ export interface Metrics {
   disk_size: number;
   segments: number;
   sequence_id: number;
+  reads: number;
+  writes: number;
   key_count: number;
   total_streams: number;
 }

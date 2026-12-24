@@ -1,6 +1,29 @@
 use liven::storage::StorageEngine;
 use liven::types::{DataValue, parse_json_to_datavalue};
 
+fn data_value_to_ingest_json(value: &DataValue) -> serde_json::Value {
+    match value {
+        DataValue::Null => serde_json::Value::Null,
+        DataValue::Bool(b) => serde_json::Value::Bool(*b),
+        DataValue::Int(i) => serde_json::Value::Number((*i).into()),
+        DataValue::UInt(u) => serde_json::Value::Number((*u).into()),
+        DataValue::Float(f) => serde_json::Number::from_f64(f.into_inner())
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        DataValue::String(s) => serde_json::Value::String(s.clone()),
+        DataValue::Binary(b) => serde_json::Value::String(format!("{:?}", b)),
+        DataValue::Array(items) => {
+            serde_json::Value::Array(items.iter().map(data_value_to_ingest_json).collect())
+        }
+        DataValue::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), data_value_to_ingest_json(v)))
+                .collect(),
+        ),
+        DataValue::Vector(v) => serde_json::json!({ "$vec": v }),
+    }
+}
+
 /// Sends a JSON POST and returns the raw response text.
 fn http_post_json(
     addr: &str,
@@ -68,6 +91,9 @@ fn post_http_json(
 
 /// True when something is already listening on the native wire port.
 fn server_is_listening() -> bool {
+    if std::env::var_os("LIVEN_SAMPLE_OFFLINE").is_some() {
+        return false;
+    }
     use std::net::{TcpStream, ToSocketAddrs};
     use std::time::Duration;
 
@@ -143,72 +169,57 @@ impl AppendTarget {
         match self {
             AppendTarget::Engine(engine) => engine.append(stream, key, value, false).map(|_| ()),
             AppendTarget::Http { batch, .. } => {
-                let val_json = match value {
-                    DataValue::Null => serde_json::Value::Null,
-                    DataValue::Bool(b) => serde_json::Value::Bool(b),
-                    DataValue::Int(i) => serde_json::Value::Number(serde_json::Number::from(i)),
-                    DataValue::UInt(u) => serde_json::Value::Number(serde_json::Number::from(u)),
-                    DataValue::Float(f) => serde_json::Value::Number(
-                        serde_json::Number::from_f64(*f).unwrap_or(serde_json::Number::from(0)),
-                    ),
-                    DataValue::String(s) => {
-                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&s) {
-                            parsed
-                        } else {
-                            serde_json::Value::String(s)
-                        }
-                    }
-                    DataValue::Binary(b) => serde_json::Value::String(format!("{:?}", b)),
-                    DataValue::Array(_) => serde_json::Value::Array(vec![]),
-                    DataValue::Object(obj) => {
-                        let mut obj_map = serde_json::Map::new();
-                        for (k, v) in obj {
-                            // Recursively convert nested DataValue to JSON
-                            let json_val = match v {
-                                DataValue::Null => serde_json::Value::Null,
-                                DataValue::Bool(b) => serde_json::Value::Bool(b),
-                                DataValue::Int(i) => {
-                                    serde_json::Value::Number(serde_json::Number::from(i))
-                                }
-                                DataValue::UInt(u) => {
-                                    serde_json::Value::Number(serde_json::Number::from(u))
-                                }
-                                DataValue::Float(f) => serde_json::Value::Number(
-                                    serde_json::Number::from_f64(*f)
-                                        .unwrap_or(serde_json::Number::from(0)),
-                                ),
-                                DataValue::String(s) => serde_json::Value::String(s.clone()),
-                                DataValue::Binary(b) => {
-                                    serde_json::Value::String(format!("{:?}", b))
-                                }
-                                DataValue::Array(_) => serde_json::Value::Array(vec![]),
-                                DataValue::Object(_) => {
-                                    serde_json::Value::Object(serde_json::Map::new())
-                                }
-                                DataValue::Vector(v) => serde_json::Value::Array(
-                                    v.iter()
-                                        .map(|x| {
-                                            serde_json::Value::Number(serde_json::Number::from(*x))
-                                        })
-                                        .collect(),
-                                ),
-                            };
-                            obj_map.insert(k.clone(), json_val);
-                        }
-                        serde_json::Value::Object(obj_map)
-                    }
-                    DataValue::Vector(v) => serde_json::Value::Array(
-                        v.into_iter()
-                            .map(|x| serde_json::Value::Number(serde_json::Number::from(x)))
-                            .collect(),
-                    ),
-                };
                 batch.push(serde_json::json!({
                     "stream": stream,
                     "key": key,
-                    "value": val_json,
+                    "value": data_value_to_ingest_json(&value),
                 }));
                 Ok(())
+            }
+        }
+    }
+
+    fn append_vector(
+        &mut self,
+        stream: &str,
+        key: &str,
+        vector: Vec<i8>,
+    ) -> Result<(), liven::error::LivenError> {
+        match self {
+            AppendTarget::Engine(engine) => engine
+                .append(stream, key, DataValue::Vector(vector), false)
+                .map(|_| ()),
+            AppendTarget::Http { batch, .. } => {
+                batch.push(serde_json::json!({
+                    "stream": stream,
+                    "key": key,
+                    "value": { "$vec": vector },
+                }));
+                Ok(())
+            }
+        }
+    }
+
+    fn query(&mut self, query: &str) -> Result<(), liven::error::LivenError> {
+        match self {
+            AppendTarget::Engine(engine) => {
+                let parsed =
+                    liven::parser::parse_query(query).map_err(liven::error::LivenError::Query)?;
+                liven::executor::execute_query(engine, &parsed).map(|_| ())
+            }
+            AppendTarget::Http { .. } => {
+                self.flush()?;
+                let AppendTarget::Http { addr, session, .. } = self else {
+                    unreachable!()
+                };
+                let cookie = session.as_ref().map(|s| format!("liven_session={}", s));
+                let headers: Vec<(&str, &str)> = match cookie.as_deref() {
+                    Some(value) => vec![("Cookie", value)],
+                    None => Vec::new(),
+                };
+                let payload = serde_json::json!({ "query": query }).to_string();
+                post_http_json(addr, "/api/query", &headers, &payload)
+                    .map_err(liven::error::LivenError::Storage)
             }
         }
     }
@@ -502,11 +513,18 @@ fn test_generate_sample_data() {
     // =======================================================================
 
     // ── 5. Users (enrich source) ────────────────────────────────────────────
-    let users: Vec<(String, String)> = (1..=20)
+    let users: Vec<(String, String)> = (1..=120)
         .map(|i| {
             let id = format!("user_{:03}", i);
+            let status = if i % 10 == 0 {
+                "inactive"
+            } else if i % 10 == 1 {
+                "deleted"
+            } else {
+                "active"
+            };
             let user = format!(
-                r#"{{"user_id": "{id}", "full_name": "User {i}", "email": "user{i}@example.com", "tier": "{}", "country": "{}", "signup_ts": {}}}"#,
+                r#"{{"user_id": "{id}", "name": "User {i}", "full_name": "User {i}", "email": "user{i}@example.com", "status": "{status}", "tier": "{}", "country": "{}", "signup_ts": {}}}"#,
                 ["free", "silver", "gold", "platinum"][i % 4],
                 ["US", "UK", "CA", "DE", "JP", "AU"][i % 6],
                 1000 + i * 100
@@ -561,8 +579,11 @@ fn test_generate_sample_data() {
         let user_idx = ((i * 7) % 20) + 1;
         let user_id = format!("user_{:03}", user_idx);
         let merchant = merchants[i % merchants.len()];
-        let amount = ((i as f64 * 37.7) % 500.0 + 10.0) * 100.0; // cents
-        let amount_f = amount.round() / 100.0;
+        let amount_f = if i % 17 == 0 {
+            1500.0
+        } else {
+            (((i as f64 * 37.7) % 490.0 + 10.0) * 100.0).round() / 100.0
+        };
         let ts = 1000 + i * 150; // millisecond timestamps, spread out
         let status = if i % 7 == 0 {
             "pending"
@@ -782,9 +803,14 @@ fn test_generate_sample_data() {
         let customer_id = format!("cust_{:03}", customer_idx);
         let items = (i % 5) + 1;
         let amount_f = (i as f64 * 29.99) % 500.0 + 15.0;
+        let status = match i % 3 {
+            0 => "completed",
+            1 => "pending",
+            _ => "failed",
+        };
         let ts = 400000 + i * 300;
         let json = format!(
-            r#"{{"order_id": "{key}", "user_id": "{user_id}", "customer_id": "{customer_id}", "total": {amount_f:.2}, "currency": "USD", "items": {items}, "timestamp": {ts}}}"#
+            r#"{{"order_id": "{key}", "user_id": "{user_id}", "customer_id": "{customer_id}", "amount": {amount_f:.2}, "total": {amount_f:.2}, "currency": "USD", "items": {items}, "status": "{status}", "timestamp": {ts}}}"#
         );
         orders.push((key, json));
     }
@@ -840,6 +866,192 @@ fn test_generate_sample_data() {
             .append("deliveries", key, parse_json_to_datavalue(json))
             .expect("Failed to append deliveries data");
     }
+
+    // ── 17. Query-guide streams ─────────────────────────────────────────────
+    // logs — limit, contains, window aggregation and empty().
+    for i in 0..36usize {
+        let status = match i % 4 {
+            0 => "error",
+            1 => "warn",
+            _ => "info",
+        };
+        let message = if i % 3 == 0 {
+            format!("error: upstream request {i} failed")
+        } else {
+            format!("connection event {i} handled")
+        };
+        let json = serde_json::json!({
+            "status": status,
+            "level": status,
+            "message": message,
+            "latency_ms": 10 + (i * 7) % 90,
+            "timestamp": 500_000 + (i as i64 * 1_000),
+        });
+        target
+            .append(
+                "logs",
+                &format!("log_{i:03}"),
+                parse_json_to_datavalue(&json.to_string()),
+            )
+            .expect("Failed to append logs data");
+    }
+
+    // files — endsWith(".log").
+    for i in 1..=8usize {
+        let ext = if i % 2 == 0 { ".log" } else { ".txt" };
+        let json = serde_json::json!({
+            "name": format!("service-{i}{ext}"),
+            "size_bytes": i * 1024,
+        });
+        target
+            .append(
+                "files",
+                &format!("file_{i:03}"),
+                parse_json_to_datavalue(&json.to_string()),
+            )
+            .expect("Failed to append files data");
+    }
+
+    // events — distinct(type), cursor pagination and timestamp filters.
+    for i in 0..60usize {
+        let event_type = ["click", "pageview", "purchase"][i % 3];
+        let json = serde_json::json!({
+            "type": event_type,
+            "user_id": format!("user_{:03}", (i % 120) + 1),
+            "duration_ms": 12 + (i % 300),
+            "timestamp": 1_717_068_000_000i64 + (i as i64 * 1_000),
+        });
+        target
+            .append(
+                "events",
+                &format!("2026-05-30T12:00:{i:02}Z"),
+                parse_json_to_datavalue(&json.to_string()),
+            )
+            .expect("Failed to append events data");
+    }
+
+    // sensors — timestamp window.
+    for i in 1..=6usize {
+        let json = serde_json::json!({
+            "device_id": format!("device_{i}"),
+            "temperature_c": 20.0 + i as f64,
+            "humidity_pct": 40.0 + (i as f64 * 3.0),
+            "status": "normal",
+            "timestamp": 1_717_068_000_000i64 + (i as i64 * 1_000),
+        });
+        target
+            .append(
+                "sensors",
+                &format!("sensor_{i:03}"),
+                parse_json_to_datavalue(&json.to_string()),
+            )
+            .expect("Failed to append sensors data");
+    }
+
+    // products — filtered update (price < 10).
+    for (idx, price) in [5.99_f64, 45.0, 9.99, 15.5, 7.25, 22.0]
+        .into_iter()
+        .enumerate()
+    {
+        let json = serde_json::json!({
+            "name": format!("product-{}", 101 + idx),
+            "price": price,
+        });
+        target
+            .append(
+                "products",
+                &format!("prod_{:03}", 101 + idx),
+                parse_json_to_datavalue(&json.to_string()),
+            )
+            .expect("Failed to append products data");
+    }
+
+    // inventory — batch upsert.
+    for (key, qty) in [("SKU-001", 100_i64), ("SKU-002", 40_i64)] {
+        let json = serde_json::json!({ "qty": qty });
+        target
+            .append("inventory", key, parse_json_to_datavalue(&json.to_string()))
+            .expect("Failed to append inventory data");
+    }
+
+    // old_metrics_2025 — drop sample.
+    for i in 1..=3usize {
+        let json = serde_json::json!({ "cpu": 10 + i, "disk": 40 + i });
+        target
+            .append(
+                "old_metrics_2025",
+                &format!("metric_{i}"),
+                parse_json_to_datavalue(&json.to_string()),
+            )
+            .expect("Failed to append old metrics data");
+    }
+
+    // embeddings — native int8 vectors for vector_filter / vector_search.
+    let embeddings: [(&str, [i8; 3]); 5] = [
+        ("doc_001", [10, -20, 30]),
+        ("doc_002", [12, -45, 98]),
+        ("doc_003", [1, 2, 3]),
+        ("doc_004", [2, 4, 6]),
+        ("doc_005", [-12, 45, -98]),
+    ];
+    for (key, vector) in embeddings {
+        target
+            .append_vector("embeddings", key, vector.to_vec())
+            .expect("Failed to append embeddings data");
+    }
+
+    // documents — structured documents with int8 embedding fields.
+    let documents: [(&str, &str, [i64; 3]); 5] = [
+        ("doc_001", "Hello LIVEN", [12, -45, 98]),
+        ("doc_002", "Vector search guide", [10, -20, 30]),
+        ("doc_003", "Small embedding", [1, 2, 3]),
+        ("doc_004", "Similar small embedding", [2, 4, 6]),
+        ("doc_005", "Opposite embedding", [-12, 45, -98]),
+    ];
+    for (key, text, embedding) in documents {
+        let json = serde_json::json!({ "text": text, "embedding": embedding });
+        target
+            .append("documents", key, parse_json_to_datavalue(&json.to_string()))
+            .expect("Failed to append documents data");
+    }
+
+    // memories — remember/recall/history/forget through the memory API.
+    let memories: [(&str, &str, [f64; 3], &str); 6] = [
+        ("m1", "prefers email", [0.12, -0.4, 0.33], "u_123"),
+        (
+            "m2",
+            "prefers weekly summaries",
+            [0.11, -0.39, 0.34],
+            "u_123",
+        ),
+        ("m3", "likes dark mode", [0.13, -0.41, 0.32], "u_999"),
+        ("m4", "timezone UTC", [0.10, -0.38, 0.35], "u_999"),
+        ("m5", "uses Rust", [0.09, -0.37, 0.36], "u_999"),
+        ("m6", "owns a cat", [0.08, -0.36, 0.37], "u_999"),
+    ];
+    for (id, text, embedding, user) in memories {
+        let payload = serde_json::json!({
+            "id": id,
+            "text": text,
+            "embedding": embedding,
+            "metadata": { "user": user },
+        });
+        target
+            .query(&format!("from(\"memories\").remember({payload})"))
+            .expect("Failed to remember sample memory");
+    }
+    let forgotten = serde_json::json!({
+        "id": "m_gone",
+        "text": "temporary memory",
+        "embedding": [0.12, -0.4, 0.33],
+        "metadata": { "user": "u_123" },
+    });
+    target
+        .query(&format!("from(\"memories\").remember({forgotten})"))
+        .expect("Failed to remember temporary memory");
+    target
+        .query(r#"from("memories").forget("m_gone")"#)
+        .expect("Failed to forget temporary memory");
 
     // Flush any buffered HTTP batches
     target

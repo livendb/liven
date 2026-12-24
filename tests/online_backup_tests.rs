@@ -5,6 +5,7 @@
 //! configured; names can never choose where the server writes; a root that
 //! overlaps the data directory is refused; a query backup is restorable.
 
+use liven::backup::list_backups;
 use liven::executor::execute_query;
 use liven::parser::parse_query;
 use liven::restore::{RestoreOptions, restore_backup};
@@ -132,6 +133,36 @@ fn a_root_overlapping_the_data_directory_is_refused() {
     };
     let err = engine2.backup_named("nightly").unwrap_err();
     assert!(format!("{err}").contains("overlaps"), "{err}");
+}
+
+#[test]
+fn list_backups_reports_saved_backups_newest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let engine = engine_with_root(dir.path(), root.path());
+    assert!(list_backups(root.path()).unwrap().is_empty());
+
+    let first = engine.backup_named("nightly").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    let second = engine.backup_named("weekly").unwrap();
+
+    let entries = list_backups(root.path()).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries[0].created_ms >= entries[1].created_ms);
+    let nightly = entries
+        .iter()
+        .find(|entry| entry.backup_id == first.backup_id)
+        .expect("nightly backup listed");
+    assert_eq!(nightly.name, "nightly");
+    assert_eq!(nightly.cut_seq, first.cut_seq);
+    assert_eq!(nightly.sealed_segments, first.sealed_segments);
+    assert!(std::path::Path::new(&nightly.manifest).is_file());
+
+    let weekly = entries
+        .iter()
+        .find(|entry| entry.backup_id == second.backup_id)
+        .expect("weekly backup listed");
+    assert_eq!(weekly.name, "weekly");
 }
 
 #[test]

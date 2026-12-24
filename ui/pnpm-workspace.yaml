@@ -1,7 +1,8 @@
 overrides:
   # tailwindcss 3 and postcss-nested pin postcss-selector-parser 6.x, which is
-  # affected by GHSA-rj75-hqrm-r3gf. 7.x keeps the same CommonJS entry point.
-  postcss-selector-parser: ^7.1.6
+  # affected by GHSA-rj75-hqrm-r3gf, and 7.x before 7.1.8 is affected by
+  # GHSA-67xj-gfww-g738. Patched 7.x keeps the same CommonJS entry point.
+  postcss-selector-parser: ^7.2.1
   # eslint 10 and typescript-eslint pull minimatch 10.x (GHSA: escape() output
   # does not match the literal input; fixed in 11.0.8) and cross-spawn 7.0.6
   # (argument injection on Windows; fixed in 7.1.0). Dev/lint tooling only.

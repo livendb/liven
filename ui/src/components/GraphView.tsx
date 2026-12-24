@@ -11,7 +11,7 @@ interface GraphNode {
   stream: string;
   val: number;
   color: string;
-  record: LivenRecord;
+  value?: Record<string, unknown>;
 }
 
 interface GraphLink {
@@ -47,6 +47,7 @@ interface SelectedNode {
 /** Values arrive either raw or wrapped in a tagged enum ({"String": ...}). */
 interface EngineTaggedValue {
   String?: string;
+  Object?: Record<string, unknown>;
   Int?: number;
   UInt?: number;
   Float?: number;
@@ -71,145 +72,315 @@ const STREAM_COLORS: Record<string, string> = {
   users: "#6366f1",
   customers: "#a855f7",
   events: "#0ea5e9",
+  logs: "#64748b",
+  files: "#94a3b8",
+  sensors: "#22d3ee",
+  embeddings: "#c084fc",
+  documents: "#818cf8",
+  memories: "#a78bfa",
+  products: "#fb7185",
+  inventory: "#f472b6",
+  prediction_markets: "#fbbf24",
+  iot_telemetry: "#2dd4bf",
+  ai_agents: "#60a5fa",
+  football_livescore: "#34d399",
+};
+
+const FOREIGN_KEY_STREAMS: Record<string, string> = {
+  user_id: "users",
+  customer_id: "customers",
+  order_id: "orders",
+  shipment_id: "shipments",
+  delivery_id: "deliveries",
+  prompt_id: "prompts",
+  response_id: "responses",
+  transaction_id: "transactions",
+  login_id: "logins",
+  market_id: "prediction_markets",
+  device_id: "iot_telemetry",
+  agent_id: "ai_agents",
+};
+
+const STREAM_ID_FIELDS: Record<string, string> = {
+  users: "user_id",
+  customers: "customer_id",
+  orders: "order_id",
+  shipments: "shipment_id",
+  deliveries: "delivery_id",
+  prompts: "prompt_id",
+  responses: "response_id",
+  transactions: "transaction_id",
+  logins: "login_id",
+  memory: "memory_id",
+  memories: "id",
+  prediction_markets: "market_id",
+  iot_telemetry: "device_id",
+  ai_agents: "agent_id",
 };
 
 function getStreamColor(stream: string): string {
   return STREAM_COLORS[stream] || "#6b7280";
 }
 
-/** Unwraps a tagged engine value ({"String": ...}) into its plain form. */
-function unwrapEngineValue(val: unknown): unknown {
-  if (!val || typeof val !== "object") return val;
-  const tagged = val as EngineTaggedValue;
-  if (tagged.String !== undefined) {
+function asPlainObject(value: unknown): Record<string, unknown> | null {
+  if (typeof value === "string") {
     try {
-      return JSON.parse(tagged.String);
+      const parsed: unknown = JSON.parse(value);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
     } catch {
-      return tagged.String;
+      return null;
     }
   }
-  if (tagged.Int !== undefined) return tagged.Int;
-  if (tagged.UInt !== undefined) return tagged.UInt;
-  if (tagged.Float !== undefined) return tagged.Float;
-  if (tagged.Bool !== undefined) return tagged.Bool;
-  if (tagged.Null !== undefined) return null;
-  if (tagged.Binary !== undefined) return "[Binary Data]";
-  if (tagged.Array !== undefined) return tagged.Array;
-  if (tagged.Vector !== undefined)
-    return `[Vector: ${tagged.Vector.length} dimensions]`;
-  return val;
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function parseValueObject(raw: unknown): Record<string, unknown> | null {
+  let value = raw;
+  for (let depth = 0; depth < 3; depth++) {
+    if (typeof value === "string") {
+      try {
+        value = JSON.parse(value);
+        continue;
+      } catch {
+        return null;
+      }
+    }
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      const tagged = value as EngineTaggedValue;
+      if (typeof tagged.String === "string") {
+        value = tagged.String;
+        continue;
+      }
+      if (tagged.Object && typeof tagged.Object === "object") {
+        value = tagged.Object;
+        continue;
+      }
+      return value as Record<string, unknown>;
+    }
+    return null;
+  }
+  return asPlainObject(value);
+}
+
+function streamIdField(stream: string): string {
+  if (STREAM_ID_FIELDS[stream]) return STREAM_ID_FIELDS[stream];
+  if (stream.endsWith("ies")) return `${stream.slice(0, -3)}y_id`;
+  if (stream.endsWith("s")) return `${stream.slice(0, -1)}_id`;
+  return `${stream}_id`;
+}
+
+function pickIdentifier(
+  obj: Record<string, unknown>,
+  stream: string,
+  fallback: string,
+): string {
+  const preferred = streamIdField(stream);
+  for (const field of [preferred, "id", "key"]) {
+    const value = obj[field];
+    if (typeof value === "string" && value) return value;
+    if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  }
+  for (const [field, value] of Object.entries(obj)) {
+    if (!field.endsWith("_id")) continue;
+    if (typeof value === "string" && value) return value;
+    if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  }
+  return fallback;
+}
+
+function looksLikeNestedRecord(obj: Record<string, unknown>): boolean {
+  return Object.keys(obj).some(
+    (key) => key === "id" || key === "key" || key === "name" || key.endsWith("_id"),
+  );
 }
 
 function extractGraphData(records: LivenRecord[]): GraphData {
   const nodesMap = new Map<string, GraphNode>();
   const linksMap = new Map<string, GraphLink>();
+  const primaryByStreamKey = new Map<string, string>();
+  const parsedRecords: Array<{
+    record: LivenRecord;
+    value: Record<string, unknown>;
+    nodeId: string;
+  }> = [];
+
+  const addNode = (
+    id: string,
+    label: string,
+    stream: string,
+    value: Record<string, unknown> | undefined,
+    val: number,
+    authoritative = false,
+  ): string => {
+    const existing = nodesMap.get(id);
+    if (existing) {
+      if (value && (authoritative || existing.value === undefined)) {
+        existing.value = value;
+      }
+      return id;
+    }
+    nodesMap.set(id, {
+      id,
+      label,
+      stream,
+      val,
+      color: getStreamColor(stream),
+      value,
+    });
+    return id;
+  };
+
+  const link = (source: string, target: string, label: string) => {
+    if (source === target) return;
+    const linkKey = `${source}→${target}`;
+    if (!linksMap.has(linkKey)) {
+      linksMap.set(linkKey, { source, target, label });
+    }
+  };
+
+  const ensureStreamNode = (
+    stream: string,
+    id: string,
+    value?: Record<string, unknown>,
+    authoritative = false,
+  ): string => {
+    const primary = primaryByStreamKey.get(`${stream}\u0000${id}`);
+    if (primary) {
+      if (value && authoritative) {
+        const node = nodesMap.get(primary);
+        if (node) node.value = value;
+      }
+      return primary;
+    }
+    const nodeId = `${stream}:${id}`;
+    return addNode(
+      nodeId,
+      id,
+      stream,
+      value ?? { [streamIdField(stream)]: id },
+      3,
+      authoritative,
+    );
+  };
 
   for (const record of records) {
-    nodesMap.set(record.key, {
-      id: record.key,
-      label: record.key,
-      stream: record.stream_name,
-      val: 5,
-      color: getStreamColor(record.stream_name),
-      record,
-    });
+    const value = parseValueObject(record.value) ?? {};
+    addNode(record.key, record.key, record.stream_name, value, 5, true);
+    primaryByStreamKey.set(`${record.stream_name}\u0000${record.key}`, record.key);
+    parsedRecords.push({ record, value, nodeId: record.key });
+  }
 
-    let valueObj: unknown = record.value;
-    if (valueObj && typeof valueObj === "object") {
-      const tagged = valueObj as EngineTaggedValue;
-      if (tagged.String !== undefined) {
-        try {
-          valueObj = JSON.parse(tagged.String);
-        } catch {
-          continue;
-        }
-      }
+  const attachForeignKeys = (
+    sourceNodeId: string,
+    sourceStream: string,
+    obj: Record<string, unknown>,
+    skipStreams: Set<string>,
+  ) => {
+    for (const [field, raw] of Object.entries(obj)) {
+      if (raw === null || raw === undefined || typeof raw === "object") continue;
+      const targetStream = FOREIGN_KEY_STREAMS[field];
+      if (!targetStream || skipStreams.has(targetStream)) continue;
+      if (targetStream === sourceStream) continue;
+      const targetId = String(raw).trim();
+      if (!targetId) continue;
+      const targetNodeId = ensureStreamNode(targetStream, targetId);
+      link(
+        sourceNodeId,
+        targetNodeId,
+        targetStream === "users" ? "belongs_to" : `references ${targetStream}`,
+      );
     }
+  };
 
-    if (!valueObj || typeof valueObj !== "object") continue;
-    const value = valueObj as Record<string, unknown>;
+  const nestedNodes: Array<{
+    nodeId: string;
+    stream: string;
+    obj: Record<string, unknown>;
+  }> = [];
 
-    const userId = value.user_id;
-    if (userId && typeof userId === "string") {
-      const userIdKey = `user:${userId}`;
-      if (!nodesMap.has(userIdKey)) {
-        nodesMap.set(userIdKey, {
-          id: userIdKey,
-          label: userId,
-          stream: "users",
-          val: 3,
-          color: getStreamColor("users"),
-          record: record,
-        });
+  for (const { record, value, nodeId } of parsedRecords) {
+    const sourceStream = record.stream_name;
+
+    // Flat merged fields (enrich) and ordinary foreign keys.
+    attachForeignKeys(nodeId, sourceStream, value, new Set());
+
+    for (const [key, raw] of Object.entries(value)) {
+      if (key === "correlated_count") continue;
+
+      if (key.startsWith("correlated_")) {
+        const correlated = parseValueObject(raw);
+        if (!correlated) continue;
+        const loginId = pickIdentifier(correlated, "logins", `${record.key}:${key}`);
+        const correlatedNodeId = ensureStreamNode(
+          "logins",
+          loginId,
+          correlated,
+          true,
+        );
+        const device =
+          typeof correlated.device === "string"
+            ? correlated.device
+            : undefined;
+        link(
+          nodeId,
+          correlatedNodeId,
+          device ? `correlated (${device})` : "correlated",
+        );
+        attachForeignKeys(
+          correlatedNodeId,
+          "logins",
+          correlated,
+          new Set(["logins"]),
+        );
+        continue;
       }
 
-      const linkKey = `${record.key}→${userIdKey}`;
-      if (!linksMap.has(linkKey)) {
-        linksMap.set(linkKey, {
-          source: record.key,
-          target: userIdKey,
-          label: "belongs_to",
-        });
-      }
-    }
+      if (typeof raw !== "object" && typeof raw !== "string") continue;
+      const nested = parseValueObject(raw);
+      if (!nested) continue;
+      const knownStream = key in STREAM_COLORS || key in STREAM_ID_FIELDS;
+      if (!knownStream && !looksLikeNestedRecord(nested)) continue;
 
-    const correlatedCount = Number(value.correlated_count ?? 0);
-    for (let i = 1; i <= correlatedCount; i++) {
-      const correlated = value[`correlated_${i}`] as
-        { login_id?: string; device?: string } | undefined;
-      if (correlated && correlated.login_id) {
-        const loginKey = correlated.login_id;
-        if (!nodesMap.has(loginKey)) {
-          nodesMap.set(loginKey, {
-            id: loginKey,
-            label: loginKey,
-            stream: "logins",
-            val: 2,
-            color: getStreamColor("logins"),
-            record: record,
-          });
-        }
-
-        const linkKey = `${record.key}→${loginKey}`;
-        if (!linksMap.has(linkKey)) {
-          linksMap.set(linkKey, {
-            source: record.key,
-            target: loginKey,
-            label: `correlated (${correlated.device})`,
-          });
-        }
-      }
+      const targetId = pickIdentifier(nested, key, `${record.key}:${key}`);
+      const targetNodeId = ensureStreamNode(key, targetId, nested, true);
+      link(nodeId, targetNodeId, key);
+      nestedNodes.push({ nodeId: targetNodeId, stream: key, obj: nested });
     }
   }
 
-  const userLogins = new Map<string, Set<string>>();
-  for (const link of linksMap.values()) {
-    if (
-      link.label.startsWith("correlated") &&
-      link.target.startsWith("login_")
-    ) {
-      for (const [nodeId, _] of nodesMap) {
-        if (
-          nodeId.startsWith("user:") &&
-          linksMap.has(`${link.source}→${nodeId}`)
-        ) {
-          if (!userLogins.has(nodeId)) userLogins.set(nodeId, new Set());
-          userLogins.get(nodeId)!.add(link.target);
-        }
-      }
-    }
+  // Link chain hops together by matching a nested record's join id to the
+  // node that owns that id (shipments → deliveries, responses → memory).
+  const identOwners = new Map<string, string[]>();
+  const addOwner = (idValue: string, nodeId: string) => {
+    if (!idValue) return;
+    const owners = identOwners.get(idValue) ?? [];
+    if (!owners.includes(nodeId)) owners.push(nodeId);
+    identOwners.set(idValue, owners);
+  };
+  for (const { record, value, nodeId } of parsedRecords) {
+    addOwner(record.key, nodeId);
+    const ownId = pickIdentifier(value, record.stream_name, "");
+    if (ownId) addOwner(ownId, nodeId);
   }
-
-  for (const [userId, logins] of userLogins) {
-    for (const loginId of logins) {
-      const linkKey = `${userId}→${loginId}`;
-      if (!linksMap.has(linkKey)) {
-        linksMap.set(linkKey, {
-          source: userId,
-          target: loginId,
-          label: "has_login",
-        });
-      }
+  for (const nested of nestedNodes) {
+    const ownId = pickIdentifier(nested.obj, nested.stream, "");
+    if (ownId) addOwner(ownId, nested.nodeId);
+  }
+  for (const nested of nestedNodes) {
+    for (const [field, raw] of Object.entries(nested.obj)) {
+      if (raw === null || raw === undefined || typeof raw === "object") continue;
+      const targetStream = FOREIGN_KEY_STREAMS[field];
+      if (targetStream === nested.stream) continue;
+      const idValue = String(raw).trim();
+      if (!idValue) continue;
+      const owners = identOwners.get(idValue) ?? [];
+      const owner = owners.find((candidate) => candidate !== nested.nodeId);
+      if (!owner) continue;
+      link(owner, nested.nodeId, field);
     }
   }
 
@@ -251,7 +422,7 @@ function NodeDetailPanel({
   // Format JSON object as readable HTML
   const formatJSONAsHTML = (obj: Record<string, unknown>): React.ReactNode => {
     return (
-      <div className="space-y-2 bg-gray-50 dark:bg-gray-800/30 rounded-lg p-3 font-mono text-xs">
+      <div className="space-y-2 bg-sunken rounded-lg p-3 font-mono text-xs">
         {Object.entries(obj).map(([key, value]) => {
           let displayValue: React.ReactNode;
 
@@ -283,7 +454,7 @@ function NodeDetailPanel({
               displayValue = formatJSONAsHTML(parsed);
             } catch {
               displayValue = (
-                <span className="text-gray-600 dark:text-gray-400 break-all">
+                <span className="text-muted break-all">
                   {value}
                 </span>
               );
@@ -292,7 +463,7 @@ function NodeDetailPanel({
           // Regular value
           else {
             displayValue = (
-              <span className="text-gray-600 dark:text-gray-400 break-all">
+              <span className="text-muted break-all">
                 {String(value)}
               </span>
             );
@@ -410,12 +581,12 @@ function NodeDetailPanel({
               return (
                 <div
                   key={key}
-                  className="border-b border-gray-200 dark:border-gray-800 pb-2 last:border-0"
+                  className="border-b border-line pb-2 last:border-0"
                 >
-                  <span className="text-gray-400 dark:text-gray-500 text-xs uppercase tracking-wide block mb-1">
+                  <span className="text-faint text-xs uppercase tracking-wide block mb-1">
                     {key}:
                   </span>
-                  <span className="text-gray-700 dark:text-gray-300 text-sm break-all block">
+                  <span className="text-muted text-sm break-all block">
                     {String(displayValue)}
                   </span>
                 </div>
@@ -429,7 +600,7 @@ function NodeDetailPanel({
           <div>
             {jsonEntries.map(([key, val]) => (
               <div key={key}>
-                <span className="text-gray-400 dark:text-gray-500 text-xs uppercase tracking-wide block mb-2">
+                <span className="text-faint text-xs uppercase tracking-wide block mb-2">
                   {key}:
                 </span>
                 {formatJSONAsHTML(val as Record<string, unknown>)}
@@ -441,7 +612,7 @@ function NodeDetailPanel({
         {/* Correlated fields as compact tags */}
         {correlatedEntries.length > 0 && (
           <div>
-            <span className="text-gray-400 dark:text-gray-500 text-xs uppercase tracking-wide block mb-2">
+            <span className="text-faint text-xs uppercase tracking-wide block mb-2">
               Correlated Events:
             </span>
             <div className="flex flex-wrap gap-2">
@@ -469,7 +640,7 @@ function NodeDetailPanel({
                 return (
                   <div
                     key={key}
-                    className="group relative inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-xs cursor-help"
+                    className="group relative inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-chip border border-line text-xs cursor-help"
                     title={tooltipText || key}
                   >
                     <span className="font-mono text-purple-500 dark:text-purple-400 text-[10px]">
@@ -493,7 +664,7 @@ function NodeDetailPanel({
   const renderNodeValue = () => {
     if (!node.value) {
       return (
-        <div className="text-gray-500 dark:text-gray-400 text-sm italic">
+        <div className="text-faint text-sm italic">
           No additional data available
         </div>
       );
@@ -502,7 +673,7 @@ function NodeDetailPanel({
     const { label, display } = formatValue(node.value);
     return (
       <div>
-        <span className="text-gray-400 dark:text-gray-500 text-xs uppercase tracking-wide block mb-2">
+        <span className="text-faint text-xs uppercase tracking-wide block mb-2">
           {label}:
         </span>
         <div className="max-h-64 overflow-y-auto pr-1">{display}</div>
@@ -530,9 +701,9 @@ function NodeDetailPanel({
   };
 
   return (
-    <div className="absolute bottom-6 right-6 z-20 bg-white/95 dark:bg-gray-900/95 backdrop-blur-sm rounded-xl border border-gray-200 dark:border-gray-700 shadow-xl max-w-sm w-96 transition-all duration-200 animate-in slide-in-from-bottom-2 flex flex-col">
+    <div className="absolute bottom-6 right-6 z-20 bg-surface/95 backdrop-blur-sm rounded-xl border border-line shadow-xl max-w-sm w-96 transition-all duration-200 animate-in slide-in-from-bottom-2 flex flex-col">
       {/* Fixed Header with Close Button */}
-      <div className="flex items-center justify-between p-4 border-b border-gray-200 dark:border-gray-800 shrink-0">
+      <div className="flex items-center justify-between p-4 border-b border-line shrink-0">
         <div className="flex items-center gap-2">
           <span className="text-xl">{getNodeIcon(node.group ?? "")}</span>
           <h3
@@ -544,7 +715,7 @@ function NodeDetailPanel({
         </div>
         <button
           onClick={onClose}
-          className="text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800 rounded-full p-1.5 transition-colors"
+          className="text-faint hover:bg-sunken rounded-full p-1.5 transition-colors"
           aria-label="Close"
         >
           <svg
@@ -570,20 +741,20 @@ function NodeDetailPanel({
       >
         {/* ID */}
         <div>
-          <span className="text-gray-400 dark:text-gray-500 text-xs uppercase tracking-wide">
+          <span className="text-faint text-xs uppercase tracking-wide">
             ID:
           </span>
-          <p className="text-gray-600 dark:text-gray-300 font-mono text-sm break-all mt-0.5">
+          <p className="text-muted font-mono text-sm break-all mt-0.5">
             {node.id}
           </p>
         </div>
 
         {/* Name */}
         <div>
-          <span className="text-gray-400 dark:text-gray-500 text-xs uppercase tracking-wide">
+          <span className="text-faint text-xs uppercase tracking-wide">
             Name:
           </span>
-          <p className="text-gray-800 dark:text-gray-200 font-medium text-sm mt-0.5">
+          <p className="text-ink font-medium text-sm mt-0.5">
             {node.name}
           </p>
         </div>
@@ -591,14 +762,14 @@ function NodeDetailPanel({
         {/* Stream/Badge */}
         {node.group && (
           <div className="flex items-center gap-2 pt-1">
-            <span className="text-xs px-2 py-0.5 rounded-full bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300">
+            <span className="text-xs px-2 py-0.5 rounded-full bg-chip text-muted">
               {node.group}
             </span>
           </div>
         )}
 
         {/* Value/Data Section */}
-        <div className="pt-2 border-t border-gray-200 dark:border-gray-800">
+        <div className="pt-2 border-t border-line">
           {renderNodeValue()}
         </div>
       </div>
@@ -675,20 +846,20 @@ export default function GraphView({ records }: GraphViewProps) {
       if (!fgRef.current || !node) return;
 
       const id = String(node.id);
-      const val = records.find((item) => item.key === id)?.value;
-      if (val !== undefined) {
-        setSelectedNode({
-          id,
-          name: typeof node.name === "string" ? node.name : id,
-          group: typeof node.group === "string" ? node.group : undefined,
-          color: typeof node.color === "string" ? node.color : undefined,
-          value: unwrapEngineValue(val),
-        });
-      } else {
+      const found = graphData.nodes.find((item) => item.id === id);
+      if (!found) {
         setSelectedNode(null);
+        return;
       }
+      setSelectedNode({
+        id,
+        name: found.label,
+        group: found.stream,
+        color: found.color,
+        value: found.value,
+      });
     },
-    [records],
+    [graphData],
   );
 
   // Zoom controls - using camera distance for 3D
@@ -790,7 +961,7 @@ export default function GraphView({ records }: GraphViewProps) {
   return (
     <div
       ref={containerRef}
-      className="w-full h-[500px] overflow-hidden bg-white dark:bg-zinc-900/50 relative"
+      className="w-full h-[500px] overflow-hidden bg-surface relative"
     >
       <ForceGraph3D
         ref={fgRef}
@@ -823,32 +994,32 @@ export default function GraphView({ records }: GraphViewProps) {
       <div className="absolute top-4 right-4 z-10 flex flex-col gap-2">
         <button
           onClick={handleZoomIn}
-          className="bg-white/90 dark:bg-gray-900/90 backdrop-blur-sm p-2 rounded-lg border border-gray-200 dark:border-gray-700 shadow-md hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors"
+          className="bg-surface/90 backdrop-blur-sm p-2 rounded-lg border border-line shadow-md hover:bg-sunken transition-colors"
           aria-label="Zoom In"
           title="Zoom In"
         >
-          <ZoomIn className="w-5 h-5 text-gray-700 dark:text-gray-300" />
+          <ZoomIn className="w-5 h-5 text-muted" />
         </button>
         <button
           onClick={handleZoomOut}
-          className="bg-white/90 dark:bg-gray-900/90 backdrop-blur-sm p-2 rounded-lg border border-gray-200 dark:border-gray-700 shadow-md hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors"
+          className="bg-surface/90 backdrop-blur-sm p-2 rounded-lg border border-line shadow-md hover:bg-sunken transition-colors"
           aria-label="Zoom Out"
           title="Zoom Out"
         >
-          <ZoomOut className="w-5 h-5 text-gray-700 dark:text-gray-300" />
+          <ZoomOut className="w-5 h-5 text-muted" />
         </button>
         <button
           onClick={handleZoomToFit}
-          className="bg-white/90 dark:bg-gray-900/90 backdrop-blur-sm p-2 rounded-lg border border-gray-200 dark:border-gray-700 shadow-md hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors"
+          className="bg-surface/90 backdrop-blur-sm p-2 rounded-lg border border-line shadow-md hover:bg-sunken transition-colors"
           aria-label="Zoom to Fit"
           title="Zoom to Fit"
         >
-          <Maximize className="w-5 h-5 text-gray-700 dark:text-gray-300" />
+          <Maximize className="w-5 h-5 text-muted" />
         </button>
       </div>
 
       {/* Stats overlay */}
-      <div className="absolute bottom-4 left-4 z-10 bg-white/80 dark:bg-gray-900/80 backdrop-blur-sm rounded-lg px-3 py-1.5 text-xs text-gray-600 dark:text-gray-300 border border-gray-200 dark:border-gray-800">
+      <div className="absolute bottom-4 left-4 z-10 bg-surface/80 backdrop-blur-sm rounded-lg px-3 py-1.5 text-xs text-muted border border-line">
         <span>
           Nodes: {formattedGraphData.nodes.length} | Links:{" "}
           {formattedGraphData.links.length}

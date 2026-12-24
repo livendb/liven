@@ -1,33 +1,35 @@
-import { Suspense, useState, useEffect, useRef, useCallback } from "react";
-import { WifiOff, RefreshCw, Shield, Activity, XCircle, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Route, Switch, useLocation } from "wouter";
+import { Shield, X, XCircle } from "lucide-react";
 
-// Components & Pages
-import Navbar from "./components/Navbar";
-import QueryGuideModal from "./components/QueryGuideModal";
+import Shell from "./components/Shell";
 import Dashboard from "./pages/Dashboard";
 import QueryConsole from "./pages/QueryConsole";
 import StreamExplorer from "./pages/StreamExplorer";
 import Security from "./pages/Security";
+import Backup from "./pages/Backup";
+import System from "./pages/System";
 import Login from "./pages/Login";
 
-// Types, Constants & Helpers
-import { Record, Metrics, ActivityLog } from "./types";
-import { getDbApiUrl, setDbPort } from "./utils/api";
+import { ActivityLog, Metrics, Record } from "./types";
+import { getDbApiUrl, normalizeRecord } from "./utils/api";
 import { errorMessage } from "./utils/errors";
 import { fetchAuthStatus, submitSystemLogout } from "./utils/requests";
+import { useTheme } from "./theme";
+
+type SessionInfo = { user_id?: string; permissions?: string };
 
 export default function App() {
+  const { theme, setTheme, resolvedTheme } = useTheme();
   const [location, setLocation] = useLocation();
 
-  const [securityMode, setSecurityMode] = useState<string>("none");
+  const [securityMode, setSecurityMode] = useState<string>("auth_key");
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const [userRole, setUserRole] = useState<string | null>(null);
   const [userId, setUserId] = useState<string | null>(null);
   const [authChecking, setAuthChecking] = useState<boolean>(true);
   const [capabilityError, setCapabilityError] = useState<string | null>(null);
 
-  // Register a global fetch interceptor inside useEffect to handle 401/403 redirections
   useEffect(() => {
     const originalFetch = window.fetch;
     window.fetch = async (input, init) => {
@@ -41,7 +43,6 @@ export default function App() {
             : input instanceof Request
               ? input.url
               : "";
-        // Exclude check-auth, login and config endpoints to prevent loop
         if (
           !urlStr.includes("/api/system/auth/status") &&
           !urlStr.includes("/api/system/auth/login") &&
@@ -50,15 +51,12 @@ export default function App() {
           setIsAuthenticated(false);
         }
       } else if (response.status === 403) {
-        // Authenticated but insufficient role capability — do NOT log out
-        // or redirect. Surface the error to the user instead.
         let message = "You don't have permission to perform this action.";
         try {
-          const cloned = response.clone();
-          const text = await cloned.text();
+          const text = await (await response.clone().text()).trim();
           if (text) message = text;
         } catch {
-          // ignore — fall back to default message
+          // fall back to default message
         }
         setCapabilityError(message);
       }
@@ -67,82 +65,30 @@ export default function App() {
     return () => {
       window.fetch = originalFetch;
     };
-  }, [setLocation]);
+  }, []);
 
-  // Redirection effects for unauthenticated / authenticated routing
   useEffect(() => {
     if (!authChecking) {
       if (securityMode === "auth_key" && !isAuthenticated) {
-        if (location !== "/login") {
-          setLocation("/login");
-        }
+        if (location !== "/login") setLocation("/login");
       } else if (isAuthenticated && location === "/login") {
         setLocation("/");
       }
     }
   }, [authChecking, securityMode, isAuthenticated, location, setLocation]);
 
-  // Auto-dismiss capability error toast after 4 seconds
   useEffect(() => {
-    if (capabilityError) {
-      const timer = setTimeout(() => setCapabilityError(null), 4000);
-      return () => clearTimeout(timer);
-    }
+    if (!capabilityError) return;
+    const timer = setTimeout(() => setCapabilityError(null), 4000);
+    return () => clearTimeout(timer);
   }, [capabilityError]);
 
-  // Derive activeTab from URL location path for sidebar/header rendering
-  let activeTab: "dashboard" | "query" | "explorer" | "security" = "dashboard";
-  if (location === "/query") {
-    activeTab = "query";
-  } else if (location === "/explorer") {
-    activeTab = "explorer";
-  } else if (location === "/security") {
-    activeTab = "security";
-  }
-
-  const setActiveTab = (
-    tab: "dashboard" | "query" | "explorer" | "security",
-  ) => {
-    if (tab === "dashboard") {
-      setLocation("/");
-    } else {
-      setLocation("/" + tab);
-    }
-  };
-
-  // Theme support (system, light, dark)
-  const [theme, setTheme] = useState<"system" | "light" | "dark">(
-    () =>
-      (localStorage.getItem("liven-theme") as "system" | "light" | "dark") ||
-      "system",
-  );
-  const [resolvedTheme, setResolvedTheme] = useState<"light" | "dark">("light");
-
   useEffect(() => {
-    localStorage.setItem("liven-theme", theme);
-    const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
-
-    const updateTheme = () => {
-      const active: "light" | "dark" =
-        theme === "system" ? (mediaQuery.matches ? "dark" : "light") : theme;
-      setResolvedTheme(active);
-
-      if (active === "dark") {
-        document.documentElement.classList.add("dark");
-      } else {
-        document.documentElement.classList.remove("dark");
-      }
-    };
-
-    updateTheme();
-
-    if (theme === "system") {
-      mediaQuery.addEventListener("change", updateTheme);
-      return () => mediaQuery.removeEventListener("change", updateTheme);
+    if (!authChecking && location === "/security" && userRole !== "admin") {
+      setLocation("/unauthorized");
     }
-  }, [theme]);
+  }, [authChecking, location, userRole, setLocation]);
 
-  // Server state
   const [wsConnected, setWsConnected] = useState(false);
   const [hasAttemptedConnect, setHasAttemptedConnect] = useState(false);
   const [metrics, setMetrics] = useState<Metrics>({
@@ -150,20 +96,16 @@ export default function App() {
     disk_size: 0,
     segments: 0,
     sequence_id: 0,
+    reads: 0,
+    writes: 0,
     key_count: 0,
     total_streams: 0,
   });
 
-  // Live Activities Log State
   const [activities, setActivities] = useState<ActivityLog[]>([]);
   const [activityFilter, setActivityFilter] = useState<
     "all" | "storage" | "query" | "stream" | "server"
   >("all");
-
-  // Track operational metrics delta
-  const prevMetricsRef = useRef<Metrics | null>(null);
-  const queriesThisSecondRef = useRef<number>(0);
-  const lastSequenceIdRef = useRef<number | null>(null);
 
   const addActivity = useCallback(
     (
@@ -171,19 +113,18 @@ export default function App() {
       category: "storage" | "query" | "server" | "stream",
       type: "info" | "success" | "warn" | "error" = "info",
     ) => {
-    const newLog: ActivityLog = {
-      id: Math.random().toString(36).substring(2, 9),
-      timestamp: new Date().toLocaleTimeString(),
-      type,
-      category,
-      message,
-    };
+      const newLog: ActivityLog = {
+        id: Math.random().toString(36).substring(2, 9),
+        timestamp: new Date().toLocaleTimeString(),
+        type,
+        category,
+        message,
+      };
       setActivities((prev) => [newLog, ...prev].slice(0, 100));
     },
     [],
   );
 
-  // Query Console states (lifted up to load templates)
   const [query, setQuery] = useState('from("logs") | limit(10)');
   const [queryResults, setQueryResults] = useState<Record[]>([]);
   const [isQueryRunning, setIsQueryRunning] = useState(false);
@@ -199,274 +140,238 @@ export default function App() {
   const [queryCurrentPage, setQueryCurrentPage] = useState<number>(1);
   const [queryPageSize, setQueryPageSize] = useState<number>(50);
   const [queryError, setQueryError] = useState("");
-  const [isHelpOpen, setIsHelpOpen] = useState(false);
 
-  // Database Stream explorer state
   const [streams, setStreams] = useState<string[]>([]);
   const [selectedStream, setSelectedStream] = useState<string>("");
   const [browsedRecords, setBrowsedRecords] = useState<Record[]>([]);
   const [browsedCurrentPage, setBrowsedCurrentPage] = useState<number>(1);
   const [browsedPageSize, setBrowsedPageSize] = useState<number>(50);
 
-  // Historical ingestion chart points (live tracking)
-  const [ingestChart, setIngestChart] = useState<number[]>(
+  const [readsChart, setReadsChart] = useState<number[]>(
     Array.from({ length: 120 }, () => 0),
   );
-  const [queryChart, setQueryChart] = useState<number[]>(
+  const [writesChart, setWritesChart] = useState<number[]>(
     Array.from({ length: 120 }, () => 0),
   );
-  const [dbPortVal, setDbPortVal] = useState<string>("43121");
-  const [webuiPortVal, setWebuiPortVal] = useState<string>("43120");
 
-  const fetchConfig = useCallback(async () => {
-    try {
-      const res = await fetch("/api/system/config");
-      if (res.ok) {
-        const data = await res.json();
-        const webui_port = data.webui_port.toString();
-        const db_port = data.db_port.toString();
-        setDbPortVal(db_port);
-        setWebuiPortVal(webui_port);
-        setDbPort(webui_port);
-        setSecurityMode(data.security.mode);
-        addActivity(
-          `System configuration loaded. DB Port: ${db_port}, Web UI Port: ${webui_port}`,
-          "server",
-          "success",
-        );
-        return { db_port, webui_port, mode: data.security.mode };
-      }
-    } catch (e) {
-      console.error("Failed to fetch system config:", e);
-    }
-    return null;
-  }, [addActivity]);
-
+  const prevMetricsRef = useRef<Metrics | null>(null);
+  const lastReadsRef = useRef<number | null>(null);
+  const lastWritesRef = useRef<number | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
-  // Load config and check auth on mount
+  const loadSession = useCallback(async () => {
+    try {
+      const status = await fetchAuthStatus();
+      if (status.authenticated) {
+        setIsAuthenticated(true);
+        setUserRole(status.role || null);
+        setUserId(status.user_id || null);
+      } else {
+        setIsAuthenticated(false);
+        setUserRole(null);
+        setUserId(null);
+      }
+    } catch {
+      setIsAuthenticated(false);
+      setUserRole(null);
+      setUserId(null);
+    }
+  }, []);
+
   useEffect(() => {
     const initApp = async () => {
       try {
-        const cfg = await fetchConfig();
-        if (cfg) {
-          if (cfg.mode === "auth_key") {
-            try {
-              const status = await fetchAuthStatus();
-              if (status.authenticated) {
-                setIsAuthenticated(true);
-                setUserRole(status.role || null);
-                setUserId(status.user_id || null);
-              } else {
-                setIsAuthenticated(false);
-                setUserRole(null);
-                addActivity(
-                  "Administrative session requires security authentication. Challenge response pending.",
-                  "server",
-                  "warn",
-                );
-              }
-            } catch (err) {
-              console.error("Auth status check failed:", err);
-              setIsAuthenticated(false);
-              setUserRole(null);
-            }
-          } else {
-            setIsAuthenticated(true);
-          }
+        const res = await fetch("/api/system/config");
+        if (!res.ok) throw new Error(`system config returned ${res.status}`);
+        const data = await res.json();
+        const mode = data.security?.mode || "auth_key";
+        setSecurityMode(mode);
+        if (mode === "auth_key") {
+          await loadSession();
         } else {
           setIsAuthenticated(true);
+          setUserRole("admin");
+          setUserId("local");
         }
       } catch (err) {
+        // Fail closed: never leave the dashboard open without config/auth.
         console.error("App initialization failed:", err);
+        setSecurityMode("auth_key");
+        setIsAuthenticated(false);
+        setUserRole(null);
+        addActivity(
+          "Could not load system configuration. Authentication is required.",
+          "server",
+          "error",
+        );
       } finally {
         setAuthChecking(false);
       }
     };
-    initApp();
-  }, [addActivity, fetchConfig]);
+    void initApp();
+  }, [addActivity, loadSession]);
 
-  // Redirect from security page if user doesn't have admin role
-  useEffect(() => {
-    if (!authChecking && location === "/security" && userRole !== "admin") {
-      setLocation("/unauthorized");
-    }
-  }, [authChecking, location, userRole, setLocation]);
-
-  // Slide charts forward with 0s if WS disconnected
-  useEffect(() => {
-    let fallbackInterval: ReturnType<typeof setInterval> | null = null;
-    if (!wsConnected) {
-      fallbackInterval = setInterval(() => {
-        setIngestChart((prev) => [...prev.slice(1), 0]);
-        setQueryChart((prev) => [...prev.slice(1), 0]);
-      }, 1000);
-    }
-    return () => {
-      if (fallbackInterval) clearInterval(fallbackInterval);
-    };
-  }, [wsConnected]);
-
-  const connectWS = useCallback(function connect() {
-    const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${wsProtocol}//${window.location.host}/ws`;
-
-    const ws = new WebSocket(wsUrl);
-    wsRef.current = ws;
-
-    ws.onopen = () => {
-      setWsConnected(true);
-      setHasAttemptedConnect(true);
-      addActivity(
-        "Real-time live WebSocket connection established with backend.",
-        "server",
-        "success",
+  const connectWS = useCallback(
+    function connect() {
+      const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(
+        `${wsProtocol}//${window.location.host}/ws`,
       );
-    };
+      wsRef.current = ws;
 
-    ws.onclose = () => {
-      setWsConnected(false);
-      setHasAttemptedConnect(true);
-      addActivity(
-        "Real-time live WebSocket connection lost. Retrying...",
-        "server",
-        "error",
-      );
-      if (wsRef.current === ws) {
-        setTimeout(() => {
-          if (wsRef.current === ws) {
-            connect();
-          }
-        }, 3000);
-      }
-    };
+      ws.onopen = () => {
+        setWsConnected(true);
+        setHasAttemptedConnect(true);
+        lastReadsRef.current = null;
+        lastWritesRef.current = null;
+        addActivity(
+          "Real-time live WebSocket connection established.",
+          "server",
+          "success",
+        );
+      };
 
-    ws.onmessage = (event) => {
-      try {
-        const msg = JSON.parse(event.data);
-        if (msg.type === "metrics") {
-          setMetrics({
-            ram_usage: msg.ram_usage,
-            disk_size: msg.disk_size,
-            segments: msg.segments,
-            sequence_id: msg.sequence_id,
-            key_count: msg.key_count,
-            total_streams: msg.total_streams,
-          });
+      ws.onclose = () => {
+        setWsConnected(false);
+        setHasAttemptedConnect(true);
+        if (wsRef.current === ws) {
+          addActivity(
+            "Real-time live WebSocket connection lost. Retrying...",
+            "server",
+            "error",
+          );
+          setTimeout(() => {
+            if (wsRef.current === ws) connect();
+          }, 3000);
+        }
+      };
 
-          const newSeq = msg.sequence_id;
-          let ingestCount = 0;
-          if (lastSequenceIdRef.current !== null) {
-            ingestCount = Math.max(0, newSeq - lastSequenceIdRef.current);
-          }
-          lastSequenceIdRef.current = newSeq;
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === "metrics") {
+            const nextReads = typeof msg.reads === "number" ? msg.reads : 0;
+            const nextWrites = typeof msg.writes === "number" ? msg.writes : 0;
+            setMetrics({
+              ram_usage: msg.ram_usage,
+              disk_size: msg.disk_size,
+              segments: msg.segments,
+              sequence_id: msg.sequence_id,
+              reads: nextReads,
+              writes: nextWrites,
+              key_count: msg.key_count,
+              total_streams: msg.total_streams,
+            });
 
-          // Slide charts forward
-          setIngestChart((prev) => [...prev.slice(1), ingestCount]);
-
-          const queryCount = queriesThisSecondRef.current;
-          queriesThisSecondRef.current = 0;
-          setQueryChart((prev) => [...prev.slice(1), queryCount]);
-
-          // Log activities when database updates or state changes
-          if (ingestCount > 0) {
-            addActivity(
-              `Appended ${ingestCount} record(s) to storage logs (seq #${newSeq - 1})`,
-              "storage",
-              "success",
-            );
-          }
-
-          if (prevMetricsRef.current) {
-            if (prevMetricsRef.current.key_count !== msg.key_count) {
-              addActivity(
-                `Database active key index updated: ${msg.key_count} keys in skiplist`,
-                "storage",
-                "info",
-              );
+            let readsDelta = 0;
+            let writesDelta = 0;
+            if (lastReadsRef.current !== null) {
+              readsDelta = Math.max(0, nextReads - lastReadsRef.current);
             }
-            if (prevMetricsRef.current.segments !== msg.segments) {
+            if (lastWritesRef.current !== null) {
+              writesDelta = Math.max(0, nextWrites - lastWritesRef.current);
+            }
+            lastReadsRef.current = nextReads;
+            lastWritesRef.current = nextWrites;
+
+            setReadsChart((prev) => [...prev.slice(1), readsDelta]);
+            setWritesChart((prev) => [...prev.slice(1), writesDelta]);
+
+            if (writesDelta > 0) {
               addActivity(
-                `New active log segment segment_${msg.segments.toString().padStart(5, "0")}.log allocated`,
+                `Wrote ${writesDelta} frame(s) (seq #${nextWrites})`,
                 "storage",
                 "success",
               );
             }
+            if (
+              prevMetricsRef.current &&
+              prevMetricsRef.current.key_count !== msg.key_count
+            ) {
+              addActivity(
+                `Live key index updated: ${msg.key_count} keys`,
+                "storage",
+                "info",
+              );
+            }
+
+            prevMetricsRef.current = msg;
+          } else if (msg.type === "query_result") {
+            if (activeStreamQueryRef.current) {
+              setQueryResults((prev) => [
+                normalizeRecord(msg.data),
+                ...prev,
+              ].slice(0, 200));
+              setQueryStats((prev) => ({
+                count: prev.count + 1,
+                timeMs: prev.timeMs,
+              }));
+              addActivity(
+                `Streaming result on [${msg.data.stream_name}] key "${msg.data.key}"`,
+                "query",
+                "info",
+              );
+            }
+          } else if (msg.type === "error") {
+            const message = msg.message || "Real-time query failed";
+            setQueryError(message);
+            setActiveStreamQuery(null);
+            addActivity(`Subscription error: ${message}`, "query", "error");
           }
-          prevMetricsRef.current = msg;
-        } else if (msg.type === "query_result") {
-          if (activeStreamQueryRef.current) {
-            setQueryResults((prev) => {
-              // If continuous, append and limit to last 200 items to avoid lagging
-              const updated = [msg.data, ...prev];
-              return updated.slice(0, 200);
-            });
-            setQueryStats((prev) => ({
-              count: prev.count + 1,
-              timeMs: prev.timeMs,
-            }));
-            queriesThisSecondRef.current++;
-            addActivity(
-              `Streaming query match on [${msg.data.stream_name}] key "${msg.data.key}"`,
-              "query",
-              "info",
-            );
-          }
+        } catch (e) {
+          console.error("WS parse error:", e);
         }
-      } catch (e) {
-        console.error("WS parse error:", e);
-      }
-    };
-  }, [addActivity]);
+      };
+    },
+    [addActivity],
+  );
 
   const fetchStreams = useCallback(async () => {
     try {
       const res = await fetch(getDbApiUrl("/api/streams"));
-      if (res.ok) {
-        const data = await res.json();
-        setStreams(data);
-        const nonSystemStreams = data.filter((s: string) => s !== "auth_keys");
-        if (nonSystemStreams.length > 0) {
-          setSelectedStream((prev) =>
-            !prev || prev === "auth_keys" ? nonSystemStreams[0] : prev,
-          );
-        }
+      if (!res.ok) {
         addActivity(
-          `Discovered ${data.length} active database storage stream(s): ${data.join(", ") || "none"}`,
+          `Failed to fetch stream list (${res.status})`,
           "stream",
-          "success",
+          "error",
+        );
+        return;
+      }
+      const data: string[] = await res.json();
+      setStreams(data);
+      const visible = data.filter((s) => s !== "auth_keys");
+      if (visible.length > 0) {
+        setSelectedStream((prev) =>
+          !prev || prev === "auth_keys" ? visible[0] : prev,
         );
       }
     } catch (e) {
       console.error("Failed to fetch streams", e);
-      addActivity(
-        "Failed to fetch streams list from database REST API",
-        "stream",
-        "error",
-      );
+      addActivity("Failed to fetch stream list.", "stream", "error");
     }
   }, [addActivity]);
 
   const loadStreamRecords = useCallback(async () => {
+    if (!selectedStream) return;
     try {
-      // Execute a quick scan query for the specific stream
       const res = await fetch(getDbApiUrl("/api/query"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          query: `from("${selectedStream}") | limit(10000)`,
+          query: `from(${JSON.stringify(selectedStream)}) | limit(10000)`,
         }),
       });
-      if (res.ok) {
-        const recs = await res.json();
-        setBrowsedRecords(recs);
-        setBrowsedCurrentPage(1); // Reset page to 1 on load
+      if (!res.ok) {
         addActivity(
-          `Scanned and loaded ${recs.length} records for stream "${selectedStream}"`,
+          `Failed to load records for stream "${selectedStream}" (${res.status})`,
           "stream",
-          "info",
+          "error",
         );
+        return;
       }
+      const recs: Record[] = await res.json();
+      setBrowsedRecords(recs.map(normalizeRecord));
+      setBrowsedCurrentPage(1);
     } catch (e) {
       console.error("Failed to load records for stream", e);
       addActivity(
@@ -477,72 +382,100 @@ export default function App() {
     }
   }, [addActivity, selectedStream]);
 
-  // Manage WebSocket connection and fetch initial streams when authenticated.
-  // Placed after connectWS/fetchStreams so the callbacks are declared first.
   useEffect(() => {
     if (isAuthenticated) {
-      // Deferred one microtask: both callbacks set state after their awaits,
-      // and running them inline trips the cascading-render lint rule.
       void Promise.resolve().then(() => {
         connectWS();
         fetchStreams();
       });
     } else if (wsRef.current) {
-      // onclose flips wsConnected back to false.
+      wsRef.current.onclose = null;
       wsRef.current.close();
       wsRef.current = null;
     }
-
     return () => {
       if (wsRef.current) {
+        wsRef.current.onclose = null;
         wsRef.current.close();
         wsRef.current = null;
       }
     };
   }, [connectWS, fetchStreams, isAuthenticated]);
 
-  // Browse records in selected stream
   useEffect(() => {
     if (selectedStream) {
       void Promise.resolve().then(() => loadStreamRecords());
     }
   }, [loadStreamRecords, selectedStream]);
 
-  const sendHeartbeat = async () => {
-    try {
-      const response = await fetch(getDbApiUrl("/api/heartbeat"), {
-        method: "GET",
-        credentials: "include",
-      });
-
-      if (!response.ok) {
-        console.warn("Heartbeat failed, session may have expired");
-        setIsAuthenticated(false);
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    const sendHeartbeat = async () => {
+      try {
+        const response = await fetch(getDbApiUrl("/api/heartbeat"), {
+          credentials: "include",
+        });
+        if (!response.ok) setIsAuthenticated(false);
+      } catch {
+        // keep local state; the socket/header shows connectivity
       }
-    } catch (error) {
-      console.error("Heartbeat error:", error);
+    };
+    const id = setInterval(sendHeartbeat, 300000);
+    return () => clearInterval(id);
+  }, [isAuthenticated]);
+
+  const reconnect = () => {
+    if (wsRef.current) {
+      wsRef.current.onclose = null;
+      wsRef.current.close();
+      wsRef.current = null;
+    }
+    connectWS();
+  };
+
+  const handleLoginSuccess = async (session?: SessionInfo) => {
+    setIsAuthenticated(true);
+    setUserRole(
+      session?.permissions === "root"
+        ? "admin"
+        : session?.permissions || null,
+    );
+    setUserId(session?.user_id || null);
+    setLocation("/");
+    try {
+      const status = await fetchAuthStatus();
+      if (status.authenticated) {
+        setUserRole(status.role || null);
+        setUserId(status.user_id || session?.user_id || null);
+      }
+    } catch {
+      // login response already established the session
     }
   };
 
-  // Set up heartbeat every 5 minutes (300000 ms) for authenticated users
-  useEffect(() => {
-    if (isAuthenticated) {
-      const heartbeatInterval = setInterval(() => {
-        sendHeartbeat();
-      }, 300000); // 5 minutes
-
-      return () => clearInterval(heartbeatInterval);
+  const handleLogout = async () => {
+    try {
+      await submitSystemLogout();
+    } catch (err) {
+      addActivity(
+        `Logout request failed: ${errorMessage(err, "Unknown error")}`,
+        "server",
+        "error",
+      );
+    } finally {
+      setIsAuthenticated(false);
+      setUserRole(null);
+      setUserId(null);
+      setLocation("/login");
     }
-  }, [isAuthenticated]);
+  };
 
   if (authChecking) {
     return (
-      <div className="flex items-center justify-center min-h-screen bg-zinc-950">
-        <div className="flex flex-col items-center gap-4">
-          <div className="animate-spin w-8 h-8 border-2 border-primary border-t-transparent rounded-full" />
-          <p className="text-xs font-semibold tracking-widest text-primary uppercase animate-pulse">
-            Initializing Gateway...
-          </p>
+      <div className="grid min-h-screen place-items-center bg-page text-muted">
+        <div className="flex items-center gap-3 text-[13px]">
+          <span className="h-4 w-4 animate-spin rounded-full border-2 border-accent border-t-transparent" />
+          Loading...
         </div>
       </div>
     );
@@ -551,284 +484,169 @@ export default function App() {
   if (location === "/login") {
     return (
       <Login
-        onLoginSuccess={async () => {
-          setIsAuthenticated(true);
-          try {
-            const status = await fetchAuthStatus();
-            setUserRole(status.role || null);
-            setUserId(status.user_id || null);
-          } catch {
-            setUserRole(null);
-          }
-          setLocation("/");
-        }}
+        theme={theme}
+        onTheme={setTheme}
+        onLoginSuccess={handleLoginSuccess}
       />
     );
   }
 
   return (
     <>
-      <div className="flex flex-col min-h-screen bg-body-bg text-text-main transition-colors duration-300">
-        {hasAttemptedConnect && !wsConnected && (
-          <div className="fixed inset-0 z-50 backdrop-blur-md flex items-center justify-center p-4 select-none animate-fade-in">
-            <div className="bg-white dark:bg-zinc-800 rounded-xl border border-zinc-200/60 dark:border-zinc-800/40 p-6 shadow-lg max-w-xs w-full text-center flex flex-col items-center space-y-4">
-              <div className="relative flex items-center justify-center w-10 h-10 rounded-full bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-500 dark:text-zinc-400">
-                <WifiOff className="w-5 h-5" />
-              </div>
-
-              <div className="space-y-1">
-                <h3 className="text-xs font-bold text-zinc-900 dark:text-zinc-100 tracking-wider uppercase">
-                  LIVEN Offline
-                </h3>
-                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                  Real-time database socket lost
-                </p>
-              </div>
-
-              <code className="block w-full bg-zinc-50 dark:bg-zinc-950/40 p-2 rounded text-zinc-600 dark:text-zinc-300 font-mono text-[11px] border border-zinc-200/60 dark:border-zinc-800/40">
-                liven start
-              </code>
-
-              <button
-                onClick={() => {
-                  addActivity(
-                    "Re-triggering connection attempt...",
-                    "server",
-                    "info",
-                  );
-                  window.location.reload();
-                }}
-                className="w-full py-2 px-4 rounded-md bg-primary hover:bg-primary-hover text-white text-xs font-bold uppercase tracking-wider transition-all active:scale-[0.98] flex items-center justify-center gap-1.5 shadow-sm"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                Reconnect
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Capability error toast — auto-dismissed after 4 seconds */}
+      <Shell
+        theme={theme}
+        onTheme={setTheme}
+        userRole={userRole}
+        userId={userId}
+        wsConnected={wsConnected}
+        hasAttemptedConnect={hasAttemptedConnect}
+        onReconnect={reconnect}
+        onSignOut={handleLogout}
+      >
         {capabilityError && (
-          <div className="fixed top-4 right-4 z-50 max-w-sm animate-slide-left">
-            <div className="bg-rose-50 dark:bg-rose-950/90 border border-rose-200 dark:border-rose-800/60 rounded-lg p-4 shadow-xl flex items-start gap-3">
-              <div className="shrink-0 mt-0.5">
-                <XCircle className="w-4 h-4 text-rose-500" />
-              </div>
-              <div className="flex-1 min-w-0">
-                <p className="text-xs font-semibold text-rose-800 dark:text-rose-200">
-                  {capabilityError}
-                </p>
-              </div>
-              <button
-                onClick={() => setCapabilityError(null)}
-                className="shrink-0 p-0.5 rounded text-rose-400 hover:text-rose-600 dark:hover:text-rose-300 transition-colors"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
+          <div
+            role="alert"
+            className="flex items-start gap-3 rounded-lg border border-bad/30 bg-bad-soft px-4 py-3 text-[12.5px] text-bad"
+          >
+            <XCircle size={16} className="mt-0.5 shrink-0" />
+            <span className="flex-1">{capabilityError}</span>
+            <button
+              type="button"
+              aria-label="Dismiss error"
+              onClick={() => setCapabilityError(null)}
+              className="rounded p-0.5 hover:text-ink"
+            >
+              <X size={15} />
+            </button>
           </div>
         )}
 
-        {/* TOP NAVBAR & FIXED SIDEBAR */}
-        <Navbar
-          activeTab={activeTab}
-          setActiveTab={setActiveTab}
-          theme={theme}
-          setTheme={setTheme}
-          securityMode={securityMode}
-          isAuthenticated={isAuthenticated}
-          userRole={userRole}
-          onLogout={async () => {
-            try {
-              await submitSystemLogout();
-              setIsAuthenticated(false);
-              addActivity(
-                "Symmetric session terminated successfully. Redirected to login.",
-                "server",
-                "info",
-              );
-            } catch (err) {
-              console.error("Logout failed:", err);
-              addActivity(
-                `Failed to gracefully terminate auth session: ${errorMessage(err, "Unknown error")}`,
-                "server",
-                "error",
-              );
-            }
-          }}
-        />
-
-        {/* MAIN PANEL CONTENT */}
-        <main className="flex-1 flex flex-col overflow-y-auto pl-0 md:pl-64 pt-14 md:pt-0">
-          <div className="flex-1 p-8 space-y-8">
-            <Suspense
-              fallback={
-                <div className="flex items-center justify-center py-20">
-                  <div className="animate-spin w-6 h-6 border-2 border-primary border-t-transparent rounded-full" />
-                </div>
-              }
-            >
-              <Switch>
-                <Route path="/">
-                  <Dashboard
-                    metrics={metrics}
-                    streams={streams}
-                    wsConnected={wsConnected}
-                    activities={activities}
-                    setActivities={setActivities}
-                    ingestChart={ingestChart}
-                    queryChart={queryChart}
-                    activityFilter={activityFilter}
-                    setActivityFilter={setActivityFilter}
-                    dbPort={dbPortVal}
-                    webuiPort={webuiPortVal}
-                    resolvedTheme={resolvedTheme}
-                  />
-                </Route>
-                <Route path="/dashboard">
-                  <Dashboard
-                    metrics={metrics}
-                    streams={streams}
-                    wsConnected={wsConnected}
-                    activities={activities}
-                    setActivities={setActivities}
-                    ingestChart={ingestChart}
-                    queryChart={queryChart}
-                    activityFilter={activityFilter}
-                    setActivityFilter={setActivityFilter}
-                    dbPort={dbPortVal}
-                    webuiPort={webuiPortVal}
-                    resolvedTheme={resolvedTheme}
-                  />
-                </Route>
-                <Route path="/query">
-                  <QueryConsole
-                    query={query}
-                    setQuery={setQuery}
-                    queryResults={queryResults}
-                    setQueryResults={setQueryResults}
-                    isQueryRunning={isQueryRunning}
-                    setIsQueryRunning={setIsQueryRunning}
-                    queryStats={queryStats}
-                    setQueryStats={setQueryStats}
-                    activeStreamQuery={activeStreamQuery}
-                    setActiveStreamQuery={setActiveStreamQuery}
-                    queryCurrentPage={queryCurrentPage}
-                    setQueryCurrentPage={setQueryCurrentPage}
-                    queryPageSize={queryPageSize}
-                    setQueryPageSize={setQueryPageSize}
-                    queryError={queryError}
-                    setQueryError={setQueryError}
-                    resolvedTheme={resolvedTheme}
-                    wsConnected={wsConnected}
-                    wsRef={wsRef}
-                    queriesThisSecondRef={queriesThisSecondRef}
-                    addActivity={addActivity}
-                    setIsHelpOpen={setIsHelpOpen}
-                    streams={streams}
-                    userRole={userRole}
-                  />
-                </Route>
-                <Route path="/explorer">
-                  <StreamExplorer
-                    streams={streams}
-                    selectedStream={selectedStream}
-                    setSelectedStream={setSelectedStream}
-                    browsedRecords={browsedRecords}
-                    setBrowsedRecords={setBrowsedRecords}
-                    browsedCurrentPage={browsedCurrentPage}
-                    setBrowsedCurrentPage={setBrowsedCurrentPage}
-                    browsedPageSize={browsedPageSize}
-                    setBrowsedPageSize={setBrowsedPageSize}
-                    loadStreamRecords={loadStreamRecords}
-                    fetchStreams={fetchStreams}
-                    addActivity={addActivity}
-                    resolvedTheme={resolvedTheme}
-                    userRole={userRole}
-                  />
-                </Route>
-                <Route path="/unauthorized">
-                  <div className="flex-1 flex items-center justify-center p-8">
-                    <div className="text-center bg-white dark:bg-zinc-900 p-8 rounded-lg border border-zinc-200 dark:border-zinc-800 shadow-lg max-w-md w-full">
-                      <div className="mb-6">
-                        <Shield className="w-12 h-12 text-rose-500 mx-auto mb-4" />
-                        <h2 className="text-2xl font-bold text-zinc-900 dark:text-zinc-100 mb-2">
-                          Unauthorized Access
-                        </h2>
-                        <p className="text-zinc-600 dark:text-zinc-400 mb-1">
-                          You don't have permission to access this resource.
-                        </p>
-                        <p className="text-zinc-500 dark:text-zinc-500 text-sm">
-                          Please contact your administrator if you believe this
-                          is an error.
-                        </p>
-                      </div>
-                      <button
-                        onClick={() => {
-                          setLocation("/");
-                          setActiveTab("dashboard");
-                        }}
-                        className="w-full px-4 py-2.5 bg-primary text-white rounded-lg hover:bg-primary-dark transition-all active:scale-[0.98] flex items-center justify-center gap-2 font-semibold"
-                      >
-                        <Activity className="w-4 h-4" />
-                        Return to Dashboard
-                      </button>
-                    </div>
-                  </div>
-                </Route>
-                <Route path="/security">
-                  {userRole === "admin" ? (
-                    <Security
-                      addActivity={addActivity}
-                      resolvedTheme={resolvedTheme}
-                      currentKeyId={userId}
-                    />
-                  ) : (
-                    <div className="p-8 text-center bg-white dark:bg-gray-500 rounded-md border border-slate-200 dark:border-slate-800">
-                      <h3 className="text-lg font-bold text-slate-900 dark:text-white mb-2">
-                        Access Denied
-                      </h3>
-                      <p className="text-slate-600 dark:text-slate-300 mb-4">
-                        You don't have permission to access this page.
-                      </p>
-                      <button
-                        onClick={() => setActiveTab("dashboard")}
-                        className="px-4 py-2 bg-primary text-white rounded hover:bg-primary-dark transition-colors"
-                      >
-                        Return to Dashboard
-                      </button>
-                    </div>
-                  )}
-                </Route>
-                <Route>
-                  <div className="p-8 text-center bg-white dark:bg-gray-500 rounded-md border border-slate-200 dark:border-slate-800">
-                    <h3 className="text-lg font-bold text-slate-900 dark:text-white mb-2">
-                      Page Not Found
-                    </h3>
-                    <p className="text-sm text-slate-500 dark:text-slate-400 mb-6">
-                      The requested path does not exist on this server.
-                    </p>
-                    <button
-                      onClick={() => setLocation("/")}
-                      className="py-2.5 px-5 rounded bg-primary hover:bg-primary-hover text-white text-xs font-semibold active:scale-[0.98] transition-all"
-                    >
-                      Return to Dashboard
-                    </button>
-                  </div>
-                </Route>
-              </Switch>
-            </Suspense>
-          </div>
-        </main>
-
-        {/* HELP GUIDE MODAL DIALOG */}
-        <QueryGuideModal
-          isOpen={isHelpOpen}
-          onClose={() => setIsHelpOpen(false)}
-          setQuery={setQuery}
-          addActivity={addActivity}
-        />
-      </div>
+        <Switch>
+          <Route path="/">
+            <Dashboard
+              metrics={metrics}
+              activities={activities}
+              setActivities={setActivities}
+              readsData={readsChart}
+              writesData={writesChart}
+              activityFilter={activityFilter}
+              setActivityFilter={setActivityFilter}
+              resolvedTheme={resolvedTheme}
+            />
+          </Route>
+          <Route path="/dashboard">
+            <Dashboard
+              metrics={metrics}
+              activities={activities}
+              setActivities={setActivities}
+              readsData={readsChart}
+              writesData={writesChart}
+              activityFilter={activityFilter}
+              setActivityFilter={setActivityFilter}
+              resolvedTheme={resolvedTheme}
+            />
+          </Route>
+          <Route path="/query">
+            <QueryConsole
+              query={query}
+              setQuery={setQuery}
+              queryResults={queryResults}
+              setQueryResults={setQueryResults}
+              isQueryRunning={isQueryRunning}
+              setIsQueryRunning={setIsQueryRunning}
+              queryStats={queryStats}
+              setQueryStats={setQueryStats}
+              activeStreamQuery={activeStreamQuery}
+              setActiveStreamQuery={setActiveStreamQuery}
+              queryCurrentPage={queryCurrentPage}
+              setQueryCurrentPage={setQueryCurrentPage}
+              queryPageSize={queryPageSize}
+              setQueryPageSize={setQueryPageSize}
+              queryError={queryError}
+              setQueryError={setQueryError}
+              resolvedTheme={resolvedTheme}
+              wsConnected={wsConnected}
+              wsRef={wsRef}
+              addActivity={addActivity}
+              streams={streams}
+              userRole={userRole}
+            />
+          </Route>
+          <Route path="/explorer">
+            <StreamExplorer
+              streams={streams}
+              selectedStream={selectedStream}
+              setSelectedStream={setSelectedStream}
+              browsedRecords={browsedRecords}
+              setBrowsedRecords={setBrowsedRecords}
+              browsedCurrentPage={browsedCurrentPage}
+              setBrowsedCurrentPage={setBrowsedCurrentPage}
+              browsedPageSize={browsedPageSize}
+              setBrowsedPageSize={setBrowsedPageSize}
+              loadStreamRecords={loadStreamRecords}
+              fetchStreams={fetchStreams}
+              addActivity={addActivity}
+              userRole={userRole}
+            />
+          </Route>
+          <Route path="/security">
+            {userRole === "admin" ? (
+              <Security
+                addActivity={addActivity}
+                currentKeyId={userId}
+              />
+            ) : (
+              <AccessDenied onBack={() => setLocation("/")} />
+            )}
+          </Route>
+          <Route path="/backup">
+            {userRole === "admin" ? (
+              <Backup addActivity={addActivity} />
+            ) : (
+              <AccessDenied onBack={() => setLocation("/")} />
+            )}
+          </Route>
+          <Route path="/system">
+            {userRole === "admin" ? (
+              <System />
+            ) : (
+              <AccessDenied onBack={() => setLocation("/")} />
+            )}
+          </Route>
+          <Route path="/unauthorized">
+            <AccessDenied onBack={() => setLocation("/")} />
+          </Route>
+          <Route>
+            <div className="card mx-auto mt-10 max-w-md p-6 text-center">
+              <h2 className="text-[18px] font-semibold">Page not found</h2>
+              <p className="mt-1 text-[13px] text-muted">
+                The requested path does not exist.
+              </p>
+              <button
+                className="btn btn-primary mt-4"
+                onClick={() => setLocation("/")}
+              >
+                Return to Overview
+              </button>
+            </div>
+          </Route>
+        </Switch>
+      </Shell>
     </>
+  );
+}
+
+function AccessDenied({ onBack }: { onBack: () => void }) {
+  return (
+    <div className="card mx-auto mt-10 max-w-md p-6 text-center">
+      <Shield className="mx-auto mb-3 text-bad" size={28} />
+      <h2 className="text-[18px] font-semibold">Access denied</h2>
+      <p className="mt-1 text-[13px] text-muted">
+        You don't have permission to access this page.
+      </p>
+      <button className="btn mt-4" onClick={onBack}>
+        Return to Overview
+      </button>
+    </div>
   );
 }

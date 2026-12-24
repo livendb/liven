@@ -77,7 +77,7 @@ scrub = true
 # Online backups via the admin-only `backup("<name>")` query (and
 # `liven backup --name <name>` while the server runs) write into <root>/<name>.
 # Empty disables online backups. Must not overlap the data directory.
-root = ""
+root = "./backups"
 
 [limits]
 # Maximum concurrent streams. Each stream has its own timestamp index.
