@@ -1941,7 +1941,7 @@ fn execute_query_visible(
             if history && let Some(PipelineStage::From { stream_name }) = stages.first() {
                 if let Some(key) = extract_unique_key_from_pipeline(stages) {
                     let mut records =
-                        engine.scan_history_stream_key(stream_name, key, usize::MAX)?;
+                        engine.scan_history_stream_key_ns(&[], stream_name, key, usize::MAX)?;
                     try_apply_pipeline_stages_to_vec_inner(&mut records, engine, stages, cancel)?;
                     return if cancel_requested(cancel) {
                         Ok(Vec::new())
@@ -1950,7 +1950,8 @@ fn execute_query_visible(
                     };
                 }
                 if let Some((start_ms, end_ms)) = has_time_range_filter(stages) {
-                    let mut records = engine.scan_history_stream_time(
+                    let mut records = engine.scan_history_stream_time_ns(
+                        &[],
                         stream_name,
                         start_ms,
                         end_ms,

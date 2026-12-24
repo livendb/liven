@@ -6370,12 +6370,12 @@ impl StorageEngine {
     /// [`StorageEngine::scan_live_stream`]. Kept for the opt-in history view.
     #[tracing::instrument(skip(self))]
     pub fn scan_historical(&self) -> crate::error::Result<Vec<Record>> {
-        self.scan_segment_frames(usize::MAX, None, false, true, None)
+        self.scan_segment_frames(usize::MAX, None, None, false, true, None)
     }
 
     /// Like [`StorageEngine::scan_historical`] but stops early after `max_records`.
     pub fn scan_historical_limited(&self, max_records: usize) -> crate::error::Result<Vec<Record>> {
-        self.scan_segment_frames(max_records, None, false, true, None)
+        self.scan_segment_frames(max_records, None, None, false, true, None)
     }
 
     /// Segment-scan limited to `stream_name` (latest live version per key, no tombstones).
@@ -6384,18 +6384,18 @@ impl StorageEngine {
         stream_name: &str,
         max_records: usize,
     ) -> crate::error::Result<Vec<Record>> {
-        self.scan_segment_frames(max_records, Some(stream_name), false, true, None)
+        self.scan_segment_frames(max_records, Some(stream_name), None, false, true, None)
     }
 
-    /// Cancellable segment scan used by subscription replay. Returns an empty
-    /// result when `cancel` is set before or during the scan.
+    /// Cancellable default-namespace segment scan used by query/replay. Returns
+    /// an empty result when `cancel` is set before or during the scan.
     pub(crate) fn scan_historical_with_cancel(
         &self,
         stream_filter: Option<&str>,
         max_records: usize,
         cancel: Option<&AtomicBool>,
     ) -> crate::error::Result<Vec<Record>> {
-        self.scan_segment_frames(max_records, stream_filter, false, true, cancel)
+        self.scan_segment_frames(max_records, stream_filter, Some(&[]), false, true, cancel)
     }
 
     fn adjust_summary_charge(&self, delta: i64) {
@@ -6944,14 +6944,14 @@ impl StorageEngine {
         self.collect_history_stream_records(stream_name, None, None, max_records, None)
     }
 
-    /// Cancellable history scan used by subscription replay.
+    /// Cancellable default-namespace history scan used by query/replay.
     pub(crate) fn scan_history_stream_with_cancel(
         &self,
         stream_name: &str,
         max_records: usize,
         cancel: Option<&AtomicBool>,
     ) -> crate::error::Result<Vec<Record>> {
-        self.collect_history_stream_records(stream_name, None, None, max_records, cancel)
+        self.collect_history_stream_records(stream_name, Some(&[]), None, max_records, cancel)
     }
 
     /// History for one stream restricted to frames whose timestamps fall in
@@ -6966,6 +6966,24 @@ impl StorageEngine {
         self.collect_history_stream_records(
             stream_name,
             None,
+            Some((start_ms, end_ms)),
+            max_records,
+            None,
+        )
+    }
+
+    /// Namespace-scoped history for one stream restricted to a time range.
+    pub(crate) fn scan_history_stream_time_ns(
+        &self,
+        namespace: &[String],
+        stream_name: &str,
+        start_ms: i64,
+        end_ms: i64,
+        max_records: usize,
+    ) -> crate::error::Result<Vec<Record>> {
+        self.collect_history_stream_records(
+            stream_name,
+            Some(namespace),
             Some((start_ms, end_ms)),
             max_records,
             None,
@@ -7008,22 +7026,23 @@ impl StorageEngine {
     /// Opt-in history view across **all** streams: every frame, including tombstones
     /// and superseded versions, in ascending `sequence_id` order.
     pub fn scan_history_all(&self, max_records: usize) -> crate::error::Result<Vec<Record>> {
-        self.scan_history_all_impl(max_records, None)
+        self.scan_history_all_impl(max_records, None, None)
     }
 
-    /// Cancellable whole-history scan used by subscription replay.
+    /// Cancellable whole-history scan for the default namespace used by query/replay.
     pub(crate) fn scan_history_all_with_cancel(
         &self,
         max_records: usize,
         cancel: Option<&AtomicBool>,
     ) -> crate::error::Result<Vec<Record>> {
-        self.scan_history_all_impl(max_records, cancel)
+        self.scan_history_all_impl(max_records, cancel, Some(&[]))
     }
 
     fn scan_history_all_impl(
         &self,
         max_records: usize,
         cancel: Option<&AtomicBool>,
+        namespace: Option<&[String]>,
     ) -> crate::error::Result<Vec<Record>> {
         if scan_cancelled(cancel) {
             return Ok(Vec::new());
@@ -7049,7 +7068,10 @@ impl StorageEngine {
                 &path,
                 active_len,
                 cancel,
-                |frame, _parsed| {
+                |frame, parsed| {
+                    if namespace.is_some_and(|expected| parsed.namespace != expected) {
+                        return Ok(());
+                    }
                     self.frames_read.fetch_add(1, Ordering::Relaxed);
                     if let Some(record) = self.decode_history_frame(frame)? {
                         records.push(record);
@@ -7339,6 +7361,7 @@ impl StorageEngine {
         &self,
         max_records: usize,
         stream_filter: Option<&str>,
+        namespace_filter: Option<&[String]>,
         include_tombstones: bool,
         dedup: bool,
         cancel: Option<&AtomicBool>,
@@ -7378,7 +7401,7 @@ impl StorageEngine {
         // Records are read in offset order (oldest-first), so each subsequent
         // occurrence of the same (stream, key) overwrites the previous one.
         use std::collections::HashMap;
-        let mut latest_idx: HashMap<(String, String), usize> = HashMap::new();
+        let mut latest_idx: HashMap<(Vec<String>, String, String), usize> = HashMap::new();
 
         // When scoping to a single stream we read the frame header plus a prefix of
         // the payload in one positional read. The stream name is the first field of
@@ -7541,6 +7564,9 @@ impl StorageEngine {
                                     return Ok(None);
                                 }
                             }
+                            if namespace_filter.is_some_and(|expected| rec.namespace != expected) {
+                                return Ok(None);
+                            }
                             Ok(Some(rec))
                         }
                         // Encryption failures must surface: silently skipping a
@@ -7555,7 +7581,11 @@ impl StorageEngine {
 
                 if let Some(rec) = payload_record {
                     if dedup {
-                        let dedup_key = (rec.stream_name.clone(), rec.key.to_string());
+                        let dedup_key = (
+                            rec.namespace.clone(),
+                            rec.stream_name.clone(),
+                            rec.key.to_string(),
+                        );
                         if let Some(&prev_idx) = latest_idx.get(&dedup_key) {
                             // Replace older version of the same key
                             records[prev_idx] = rec;
@@ -11836,7 +11866,7 @@ mod history_equivalence_tests {
 
     fn legacy_history_stream(engine: &StorageEngine, stream: &str) -> Vec<Record> {
         let mut records = engine
-            .scan_segment_frames(usize::MAX, Some(stream), true, false, None)
+            .scan_segment_frames(usize::MAX, Some(stream), None, true, false, None)
             .unwrap();
         records.sort_by_key(|r| r.sequence_id);
         records
@@ -11876,7 +11906,7 @@ mod history_equivalence_tests {
         }
         let legacy_all = {
             let mut records = engine
-                .scan_segment_frames(usize::MAX, None, true, false, None)
+                .scan_segment_frames(usize::MAX, None, None, true, false, None)
                 .unwrap();
             records.sort_by_key(|r| r.sequence_id);
             records
