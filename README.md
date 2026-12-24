@@ -35,14 +35,6 @@
 
 Liven is a database built for data that moves. It ingests streaming data, transforms it on the fly, and stores it durably — all with a single pipeline query language. One binary.
 
-<p align="center">
-  <a href="https://youtu.be/g1Z-qc_lWrg">
-    <img src="https://img.youtube.com/vi/g1Z-qc_lWrg/maxresdefault.jpg" alt="Watch the LivenDB web dashboard walkthrough" width="720">
-  </a>
-  <br/>
-  <a href="https://youtu.be/g1Z-qc_lWrg">Watch the LivenDB web dashboard walkthrough</a>
-</p>
-
 ```sh
 # Install via crates.io (server binary)
 cargo install liven --features full
