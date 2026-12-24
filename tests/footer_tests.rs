@@ -140,6 +140,77 @@ fn write_keys(engine: &StorageEngine, prefix: &str, count: usize) {
     }
 }
 
+const COMPACTION_BASE: u64 = u64::MAX / 2;
+
+fn compacted_segment_files(dir: &Path) -> Vec<PathBuf> {
+    segment_files(dir)
+        .into_iter()
+        .filter(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_some_and(|id| id >= COMPACTION_BASE)
+        })
+        .collect()
+}
+
+fn compaction_temp_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".liven.compaction-tmp"))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+fn v3_compaction_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let key = root.path().join("master.key");
+    MasterKey::generate().save(&key).unwrap();
+    {
+        let engine = open_meta(&data, &key, 512);
+        write_keys(&engine, "k", 20);
+        engine
+            .append(STREAM, "k3", DataValue::String("rewritten".into()), false)
+            .unwrap();
+        engine.append(STREAM, "k5", DataValue::Null, true).unwrap();
+    }
+    (root, data, key)
+}
+
+fn verify_compaction_records(engine: &StorageEngine) {
+    for i in 0..20 {
+        let key = format!("k{i}");
+        let got = engine.get(STREAM, &key).unwrap();
+        if i == 5 {
+            assert!(
+                got.is_none(),
+                "deleted key {key} resurrected after compaction"
+            );
+        } else {
+            let expected = if i == 3 {
+                "rewritten".to_string()
+            } else {
+                "x".repeat(80)
+            };
+            assert_eq!(
+                got.unwrap_or_else(|| panic!("key {key} lost after compaction"))
+                    .value,
+                DataValue::String(expected),
+                "key {key} changed after compaction"
+            );
+        }
+    }
+}
+
 #[test]
 fn metadata_segments_are_v3_with_a_footer() {
     let root = tempfile::tempdir().unwrap();
@@ -290,6 +361,284 @@ fn sealed_v3_without_footer_fails_closed() {
         Err(e) => e,
     };
     assert!(err.to_string().contains("has no footer"), "{err}");
+}
+
+#[test]
+fn v3_compaction_publishes_complete_segment_and_reopens() {
+    let (_root, data, key) = v3_compaction_fixture();
+    {
+        let engine = open_meta(&data, &key, 512);
+        engine.compact().unwrap();
+        assert!(
+            compaction_temp_files(&data).is_empty(),
+            "compaction left its temp file behind"
+        );
+        let outputs = compacted_segment_files(&data);
+        assert_eq!(
+            outputs.len(),
+            1,
+            "expected one published compaction segment"
+        );
+        assert_eq!(header_version(&outputs[0]), 3);
+        assert!(
+            has_footer(&outputs[0]),
+            "compaction output is missing its V3 footer"
+        );
+    }
+
+    let engine = open_meta(&data, &key, 512);
+    verify_compaction_records(&engine);
+    engine
+        .append(STREAM, "after", DataValue::String("ok".into()), false)
+        .unwrap();
+    drop(engine);
+
+    let engine = open_meta(&data, &key, 512);
+    verify_compaction_records(&engine);
+    assert_eq!(
+        engine.get(STREAM, "after").unwrap().unwrap().value,
+        DataValue::String("ok".into())
+    );
+}
+
+#[test]
+fn abandoned_incomplete_compaction_temp_does_not_block_recovery_or_retry() {
+    let (_root, data, key) = v3_compaction_fixture();
+    let sample = fs::read(segment_files(&data).first().unwrap()).unwrap();
+    let tmp = data.join(format!("{:020}.liven.compaction-tmp", COMPACTION_BASE));
+    fs::write(&tmp, &sample[..sample.len().min(64)]).unwrap();
+
+    let engine = open_meta(&data, &key, 512);
+    verify_compaction_records(&engine);
+    drop(engine);
+
+    // The next compaction reuses the ID from the abandoned temp file; the stale
+    // temp must not prevent publication.
+    {
+        let engine = open_meta(&data, &key, 512);
+        engine.compact().unwrap();
+    }
+    assert!(compaction_temp_files(&data).is_empty());
+    let outputs = compacted_segment_files(&data);
+    assert_eq!(outputs.len(), 1);
+    assert!(has_footer(&outputs[0]));
+
+    let engine = open_meta(&data, &key, 512);
+    verify_compaction_records(&engine);
+}
+
+fn footer_compaction_crash_child() {
+    let Ok(dir) = std::env::var("FOOTER_DIR") else {
+        return;
+    };
+    let key = std::env::var("FOOTER_KEY").expect("FOOTER_KEY");
+    let engine = open_meta(Path::new(&dir), Path::new(&key), 512);
+    engine.compact().unwrap();
+}
+
+#[test]
+fn footer_compaction_crash_child_entrypoint() {
+    footer_compaction_crash_child();
+}
+
+fn spawn_footer_compaction_child(dir: &Path, key: &Path, point: &str) -> std::process::ExitStatus {
+    let exe = std::env::current_exe().unwrap();
+    Command::new(exe)
+        .arg("--exact")
+        .arg("footer_compaction_crash_child_entrypoint")
+        .arg("--nocapture")
+        .env("FOOTER_DIR", dir)
+        .env("FOOTER_KEY", key)
+        .env("LIVEN_TEST_CRASH_POINT", point)
+        .output()
+        .expect("spawn footer compaction crash child")
+        .status
+}
+
+#[test]
+fn interrupted_v3_compaction_before_publication_preserves_originals() {
+    for point in [
+        "after_create",
+        "after_write",
+        "after_footer",
+        "after_sync_data",
+    ] {
+        let (_root, data, key) = v3_compaction_fixture();
+        let originals = segment_files(&data);
+        let status = spawn_footer_compaction_child(&data, &key, point);
+        assert!(!status.success(), "crash point {point} was not reached");
+        assert!(
+            compacted_segment_files(&data).is_empty(),
+            "{point}: compaction output was published before it was complete"
+        );
+        assert!(
+            !compaction_temp_files(&data).is_empty(),
+            "{point}: expected an abandoned compaction temp file"
+        );
+        assert_eq!(
+            segment_files(&data),
+            originals,
+            "{point}: source segments changed before publication"
+        );
+
+        let engine = open_meta(&data, &key, 512);
+        verify_compaction_records(&engine);
+        drop(engine);
+
+        // The abandoned temp file must not prevent the next compaction.
+        {
+            let engine = open_meta(&data, &key, 512);
+            engine.compact().unwrap();
+        }
+        assert!(
+            compaction_temp_files(&data).is_empty(),
+            "{point}: stale temp file survived retry"
+        );
+        let engine = open_meta(&data, &key, 512);
+        verify_compaction_records(&engine);
+    }
+}
+
+#[test]
+fn corrupted_uncommitted_v3_compaction_output_fails_closed() {
+    let (_root, data, key) = v3_compaction_fixture();
+    let status = spawn_footer_compaction_child(&data, &key, "after_sync_dir");
+    assert!(!status.success(), "crash point was not reached");
+    let output = compacted_segment_files(&data)
+        .pop()
+        .expect("published compaction output");
+    let mut bytes = fs::read(&output).unwrap();
+    let footer_start = frame_end(&bytes);
+    assert!(footer_start > 64 + 26);
+    bytes[64 + 26] ^= 0xff;
+    fs::write(&output, bytes).unwrap();
+
+    let err = match options(&data, &key, 512, true).open() {
+        Ok(_) => panic!("a corrupted uncommitted compaction output must fail closed"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("frames hash mismatch"),
+        "expected frames hash failure, got: {err}"
+    );
+}
+
+fn two_compaction_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let key = root.path().join("master.key");
+    MasterKey::generate().save(&key).unwrap();
+    {
+        let engine = open_meta(&data, &key, 512);
+        write_keys(&engine, "k", 8);
+        engine
+            .append(STREAM, "gone", DataValue::String("live".into()), false)
+            .unwrap();
+        engine.compact().unwrap();
+        engine
+            .append(STREAM, "k0", DataValue::String("newer".into()), false)
+            .unwrap();
+        engine
+            .append(STREAM, "gone", DataValue::Null, true)
+            .unwrap();
+        // Roll the segment holding the tombstone and newer k0 so compaction #2
+        // treats it as an inactive source.
+        for i in 0..8 {
+            engine
+                .append(
+                    STREAM,
+                    &format!("pad{i}"),
+                    DataValue::String("p".repeat(80)),
+                    false,
+                )
+                .unwrap();
+        }
+    }
+    (root, data, key)
+}
+
+#[test]
+fn leftover_manifest_deleted_sources_cannot_resurrect_deleted_records() {
+    let (_root, data, key) = two_compaction_fixture();
+    let status = spawn_footer_compaction_child(&data, &key, "after_first_unlink");
+    assert!(!status.success(), "crash point was not reached");
+
+    let engine = open_meta(&data, &key, 512);
+    assert!(
+        engine.get(STREAM, "gone").unwrap().is_none(),
+        "deleted record resurrected from a leftover source segment"
+    );
+    assert_eq!(
+        engine.get(STREAM, "k0").unwrap().unwrap().value,
+        DataValue::String("newer".into()),
+        "newer record overwritten by a leftover source segment"
+    );
+    for i in 1..8 {
+        assert_eq!(
+            engine
+                .get(STREAM, &format!("k{i}"))
+                .unwrap()
+                .unwrap_or_else(|| panic!("k{i} lost"))
+                .value,
+            DataValue::String("x".repeat(80))
+        );
+    }
+}
+
+#[test]
+fn recovery_after_v3_compaction_publication_before_source_removal() {
+    for point in [
+        "after_sync_dir",
+        "after_segment_sealed",
+        "after_pointer_swap",
+        "before_unlink",
+        "after_first_unlink",
+        "after_unlinks",
+    ] {
+        let (_root, data, key) = v3_compaction_fixture();
+        let status = spawn_footer_compaction_child(&data, &key, point);
+        assert!(!status.success(), "crash point {point} was not reached");
+        let outputs = compacted_segment_files(&data);
+        assert_eq!(outputs.len(), 1, "{point}: published output missing");
+        assert_eq!(header_version(&outputs[0]), 3);
+        assert!(
+            has_footer(&outputs[0]),
+            "{point}: published output is missing its footer"
+        );
+        assert!(
+            compaction_temp_files(&data).is_empty(),
+            "{point}: published output left a temp file"
+        );
+
+        if matches!(
+            point,
+            "after_sync_dir" | "after_segment_sealed" | "after_pointer_swap" | "before_unlink"
+        ) {
+            let remaining = segment_files(&data)
+                .into_iter()
+                .filter(|p| !outputs.contains(p))
+                .count();
+            assert!(
+                remaining > 0,
+                "{point}: source segments were removed before publication completed"
+            );
+        }
+
+        let engine = open_meta(&data, &key, 512);
+        verify_compaction_records(&engine);
+        engine
+            .append(STREAM, "after", DataValue::String("ok".into()), false)
+            .unwrap();
+        drop(engine);
+
+        let engine = open_meta(&data, &key, 512);
+        verify_compaction_records(&engine);
+        assert!(
+            engine.get(STREAM, "after").unwrap().is_some(),
+            "{point}: write after recovery was lost"
+        );
+    }
 }
 
 #[test]

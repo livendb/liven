@@ -48,6 +48,29 @@ impl TimestampIndex {
             .collect()
     }
 
+    /// Snapshot up to `limit` index entries in the range after `after`,
+    /// returning their keys for cursor-based chunked scans.
+    pub fn range_chunk(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        after: Option<(i64, u64)>,
+        limit: usize,
+    ) -> Vec<((i64, u64), LogPointer)> {
+        let start_key = after.unwrap_or((start_ms, u64::MIN));
+        let end_key = (end_ms, u64::MAX);
+        let lower = if after.is_some() {
+            Bound::Excluded(&start_key)
+        } else {
+            Bound::Included(&start_key)
+        };
+        self.inner
+            .range((lower, Bound::Included(&end_key)))
+            .take(limit)
+            .map(|e| (*e.key(), *e.value()))
+            .collect()
+    }
+
     /// Snapshot every `((timestamp, seq_id), pointer)` entry. Used by index
     /// snapshots; not on the read hot path.
     pub fn entries(&self) -> Vec<((i64, u64), LogPointer)> {

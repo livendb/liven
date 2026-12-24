@@ -126,7 +126,7 @@ pub struct IndexKey(Vec<u8>);
 
 impl IndexKey {
     pub fn new(namespace: &[String], stream: &str, key: &[u8]) -> crate::error::Result<Self> {
-        let mut out = Self::encode_namespace(namespace)?;
+        let namespace_len = Self::encoded_namespace_len(namespace)?;
         if stream.len() > MAX_ENCODED_COMPONENT_BYTES {
             return Err(crate::error::LivenError::KeyTooLong {
                 len: stream.len(),
@@ -134,10 +134,42 @@ impl IndexKey {
                 max: MAX_ENCODED_COMPONENT_BYTES,
             });
         }
+        let capacity = namespace_len
+            .checked_add(2)
+            .and_then(|len| len.checked_add(stream.len()))
+            .and_then(|len| len.checked_add(key.len()))
+            .ok_or_else(|| {
+                crate::error::LivenError::Storage(
+                    "encoded index key exceeds maximum length".to_string(),
+                )
+            })?;
+        let mut out = Vec::with_capacity(capacity);
+        Self::write_namespace(namespace, &mut out);
         out.extend_from_slice(&(stream.len() as u16).to_be_bytes());
         out.extend_from_slice(stream.as_bytes());
         out.extend_from_slice(key);
         Ok(Self(out))
+    }
+
+    fn encoded_namespace_len(namespace: &[String]) -> crate::error::Result<usize> {
+        if namespace.len() > MAX_NAMESPACE_DEPTH {
+            return Err(crate::error::LivenError::Query(format!(
+                "namespace depth {} exceeds the maximum of {MAX_NAMESPACE_DEPTH}",
+                namespace.len()
+            )));
+        }
+        let mut len = 1usize;
+        for component in namespace {
+            if component.len() > MAX_ENCODED_COMPONENT_BYTES {
+                return Err(crate::error::LivenError::KeyTooLong {
+                    len: component.len(),
+                    key: component.chars().take(64).collect(),
+                    max: MAX_ENCODED_COMPONENT_BYTES,
+                });
+            }
+            len += 2 + component.len();
+        }
+        Ok(len)
     }
 
     /// Prefix covering every key in `(namespace, stream)`.
@@ -150,27 +182,57 @@ impl IndexKey {
         Self::encode_namespace(namespace).map(Self)
     }
 
-    fn encode_namespace(namespace: &[String]) -> crate::error::Result<Vec<u8>> {
-        if namespace.len() > MAX_NAMESPACE_DEPTH {
-            return Err(crate::error::LivenError::Query(format!(
-                "namespace depth {} exceeds the maximum of {MAX_NAMESPACE_DEPTH}",
-                namespace.len()
-            )));
+    /// Encode the `(namespace, stream)` prefix into a reusable buffer. Used by
+    /// replay to look up per-stream state without allocating a key per frame.
+    pub(crate) fn encode_stream_prefix_into(
+        namespace: &[String],
+        stream: &str,
+        out: &mut Vec<u8>,
+    ) -> crate::error::Result<()> {
+        if stream.len() > MAX_ENCODED_COMPONENT_BYTES {
+            return Err(crate::error::LivenError::KeyTooLong {
+                len: stream.len(),
+                key: stream.chars().take(64).collect(),
+                max: MAX_ENCODED_COMPONENT_BYTES,
+            });
         }
-        let mut out = Vec::with_capacity(1 + namespace.iter().map(|c| c.len() + 2).sum::<usize>());
+        out.clear();
+        Self::encode_namespace_into(namespace, out)?;
+        out.extend_from_slice(&(stream.len() as u16).to_be_bytes());
+        out.extend_from_slice(stream.as_bytes());
+        Ok(())
+    }
+
+    /// Append caller key bytes to this stream prefix to form a full index key.
+    pub(crate) fn append_key(&self, key: &[u8]) -> Self {
+        let mut out = Vec::with_capacity(self.0.len() + key.len());
+        out.extend_from_slice(&self.0);
+        out.extend_from_slice(key);
+        Self(out)
+    }
+
+    fn encode_namespace(namespace: &[String]) -> crate::error::Result<Vec<u8>> {
+        let len = Self::encoded_namespace_len(namespace)?;
+        let mut out = Vec::with_capacity(len);
+        Self::write_namespace(namespace, &mut out);
+        Ok(out)
+    }
+
+    fn encode_namespace_into(namespace: &[String], out: &mut Vec<u8>) -> crate::error::Result<()> {
+        let len = Self::encoded_namespace_len(namespace)?;
+        out.clear();
+        out.reserve(len);
+        Self::write_namespace(namespace, out);
+        Ok(())
+    }
+
+    /// Writes an already validated namespace encoding.
+    fn write_namespace(namespace: &[String], out: &mut Vec<u8>) {
         out.push(namespace.len() as u8);
         for component in namespace {
-            if component.len() > MAX_ENCODED_COMPONENT_BYTES {
-                return Err(crate::error::LivenError::KeyTooLong {
-                    len: component.len(),
-                    key: component.chars().take(64).collect(),
-                    max: MAX_ENCODED_COMPONENT_BYTES,
-                });
-            }
             out.extend_from_slice(&(component.len() as u16).to_be_bytes());
             out.extend_from_slice(component.as_bytes());
         }
-        Ok(out)
     }
 
     /// Rebuild a key from its on-disk encoded bytes. Validates the namespace
@@ -328,5 +390,74 @@ impl std::fmt::Debug for IndexKey {
             Some((ns, stream)) => write!(f, "IndexKey({ns:?}, {stream:?})"),
             None => write!(f, "IndexKey({} bytes)", self.0.len()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_encodes_exact_layout_and_preserves_validation_order() {
+        let key = IndexKey::new(&[], "s", b"k").unwrap();
+        assert_eq!(key.as_bytes(), &[0, 0, 1, b's', b'k']);
+
+        let nested = vec!["org".to_string(), "user".to_string()];
+        let key = IndexKey::new(&nested, "stream", b"key").unwrap();
+        let mut expected = vec![2u8];
+        expected.extend_from_slice(&[0, 3, b'o', b'r', b'g']);
+        expected.extend_from_slice(&[0, 4, b'u', b's', b'e', b'r']);
+        expected.extend_from_slice(&[0, 6]);
+        expected.extend_from_slice(b"stream");
+        expected.extend_from_slice(b"key");
+        assert_eq!(key.as_bytes(), expected.as_slice());
+        assert_eq!(
+            key.decode_stream().unwrap(),
+            (nested.clone(), "stream".to_string())
+        );
+        assert_eq!(key.key_bytes().unwrap(), b"key");
+
+        // Namespace validation still runs before stream validation.
+        let too_deep: Vec<String> = (0..=MAX_NAMESPACE_DEPTH).map(|i| format!("n{i}")).collect();
+        let too_long_stream = "x".repeat(MAX_ENCODED_COMPONENT_BYTES + 1);
+        let err = IndexKey::new(&too_deep, &too_long_stream, b"k").unwrap_err();
+        assert!(matches!(err, crate::error::LivenError::Query(_)), "{err:?}");
+
+        let long_component = "c".repeat(MAX_ENCODED_COMPONENT_BYTES + 1);
+        let err = IndexKey::new(&[long_component.clone()], &too_long_stream, b"k").unwrap_err();
+        match err {
+            crate::error::LivenError::KeyTooLong { len, .. } => {
+                assert_eq!(len, long_component.len());
+            }
+            other => panic!("expected component KeyTooLong, got {other:?}"),
+        }
+
+        let err = IndexKey::new(&nested, &too_long_stream, b"k").unwrap_err();
+        match err {
+            crate::error::LivenError::KeyTooLong { len, .. } => {
+                assert_eq!(len, too_long_stream.len());
+            }
+            other => panic!("expected stream KeyTooLong, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stream_prefixes_and_ordering_are_unchanged() {
+        let ns = vec!["org".to_string()];
+        let prefix = IndexKey::stream_prefix(&ns, "s").unwrap();
+        let a = IndexKey::new(&ns, "s", b"a").unwrap();
+        let b = IndexKey::new(&ns, "s", b"b").unwrap();
+        let other = IndexKey::new(&ns, "ss", b"a").unwrap();
+
+        assert!(prefix.is_prefix_of(&a));
+        assert!(prefix.is_prefix_of(&b));
+        assert!(!prefix.is_prefix_of(&other));
+        assert!(a < b);
+        assert_eq!(a.stream_prefix_of(), prefix);
+        assert_eq!(prefix.stream_prefix_of(), prefix);
+        assert_eq!(
+            IndexKey::namespace_prefix(&ns).unwrap().as_bytes(),
+            &[1, 0, 3, b'o', b'r', b'g']
+        );
     }
 }

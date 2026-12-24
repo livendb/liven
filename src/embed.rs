@@ -183,6 +183,7 @@ impl Liven {
             .commit_drain_window_us(config.commit_drain_window_us)
             .commit_max_batch_size(config.commit_max_batch_size)
             .format_version(config.format_version)
+            .snapshot_interval_secs(config.snapshot_interval_secs)
             .scan_threads(config.scan_threads)
             .integrity(config.integrity.clone());
         #[cfg_attr(not(feature = "crypto"), allow(unused_mut))]
@@ -224,7 +225,6 @@ impl Liven {
         engine.compaction_threshold_segments = config.compaction_threshold_segments;
         engine.compaction_threshold_bytes = config.compaction_threshold_bytes;
         let engine = Arc::new(engine);
-        engine.start_snapshot_thread(Duration::from_secs(config.snapshot_interval_secs));
         Ok(Self { engine })
     }
 
@@ -859,7 +859,7 @@ impl LivenNamespace {
         max_records: usize,
     ) -> crate::error::Result<Vec<Record>> {
         self.engine
-            .scan_live_stream_ns(&self.namespace, &stream_name.into(), max_records)
+            .scan_live_stream_ns(&self.namespace, &stream_name.into(), max_records, None)
     }
 
     pub fn list_keys(&self, stream_name: impl Into<String>) -> Vec<String> {

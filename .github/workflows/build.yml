@@ -8,10 +8,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
 
 # Ensure only one workflow runs per branch at a time to optimize resources
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -56,6 +57,9 @@ jobs:
 
       - name: Verify code formatting
         run: cargo fmt --all -- --check
+
+      - name: Test release installer offline
+        run: sh scripts/test-install-offline.sh
 
       - name: Lint with clippy (lib + tests, no benches)
         run: cargo clippy --lib --tests -- -D warnings

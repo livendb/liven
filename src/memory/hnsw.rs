@@ -3,14 +3,18 @@
 //!
 //! Approximate nearest-neighbour search in roughly O(log n) instead of scoring
 //! every vector. Deletions are tombstones: a deleted node stays in the graph
-//! (so the graph stays connected) but is never returned. A filter predicate is
-//! applied *inside* the search, so results that fail it do not use up `k`.
+//! until cleanup (so the graph stays connected) but is never returned. A
+//! caller can widen the beam after verifying candidates outside the lock.
 //!
 //! The index is a cache: it can always be rebuilt from the records it points
 //! at, so it is not persisted.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+
+// One default base-layer neighbourhood. Avoid rebuilding tiny graphs for
+// each deletion; larger graphs also require at least half the nodes dead.
+const MIN_TOMBSTONES: usize = 32;
 
 /// Index parameters. The defaults suit embeddings up to a few thousand
 /// dimensions and up to millions of vectors.
@@ -35,6 +39,8 @@ impl Default for HnswParams {
 }
 
 struct Node {
+    // Durable version that supplied this vector, including in-place updates.
+    sequence: u64,
     key: String,
     vector: Vec<i8>,
     norm: f32,
@@ -80,6 +86,13 @@ pub struct Hnsw {
     rng: u64,
 }
 
+pub(super) struct Plan {
+    pub growth: u64,
+    pub compact: u64,
+    pub rebuild: bool,
+    pub reserve: u64,
+}
+
 fn norm(v: &[i8]) -> f32 {
     (v.iter().map(|&x| (x as i32 * x as i32) as i64).sum::<i64>() as f32).sqrt()
 }
@@ -122,12 +135,16 @@ impl Hnsw {
     }
 
     fn random_level(&mut self) -> usize {
+        Self::next_level(self.params, &mut self.rng)
+    }
+
+    fn next_level(params: HnswParams, rng: &mut u64) -> usize {
         // Geometric distribution with p = 1/m.
-        let ml = 1.0 / (self.params.m.max(2) as f64).ln();
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        let uniform = ((self.rng >> 11) as f64 + 1.0) / ((1u64 << 53) as f64 + 1.0);
+        let ml = 1.0 / (params.m.max(2) as f64).ln();
+        *rng ^= *rng << 13;
+        *rng ^= *rng >> 7;
+        *rng ^= *rng << 17;
+        let uniform = ((*rng >> 11) as f64 + 1.0) / ((1u64 << 53) as f64 + 1.0);
         ((-uniform.ln()) * ml).floor().min(16.0) as usize
     }
 
@@ -139,9 +156,131 @@ impl Hnsw {
         }
     }
 
+    /// Estimate retained capacity rather than logical vector length. Cover Vec
+    /// growth (including the first four slots), hash buckets/control bytes,
+    /// both key copies, and link growth up to pruning on every assigned layer.
+    /// Precharging neighbours' spare links keeps ordinary mutation O(1) here.
+    fn node_bytes(&self, key: &str, dim: usize, level: usize) -> Option<usize> {
+        let slots = 4 * (size_of::<Node>() + size_of::<(String, u32)>() + 8);
+        let links = self
+            .params
+            .m
+            .checked_mul(level + 2)?
+            .checked_add(2 * (level + 1))?;
+        slots
+            .checked_add(key.len().checked_mul(2)?)?
+            .checked_add(dim)?
+            .checked_add((level + 1) * size_of::<Vec<u32>>())?
+            .checked_add(links.checked_mul(2 * size_of::<u32>())?)
+    }
+
+    #[cfg(test)]
+    pub(super) fn allocated_bytes(&self) -> usize {
+        self.nodes.capacity() * size_of::<Node>()
+            + self.by_key.capacity() * size_of::<(String, u32)>()
+            + self.by_key.keys().map(String::capacity).sum::<usize>()
+            + self
+                .nodes
+                .iter()
+                .map(|n| {
+                    n.vector.capacity()
+                        + n.key.capacity()
+                        + n.links.capacity() * size_of::<Vec<u32>>()
+                        + n.links
+                            .iter()
+                            .map(|v| v.capacity() * size_of::<u32>())
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+
+    #[cfg(test)]
+    pub(super) fn physical_len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// `dim == None` means removal. Simulate levels without advancing the
+    /// graph RNG. A fresh graph uses the first `live` deterministic levels of
+    /// the current one. Link costs are additive and independent of key length,
+    /// so adjusting the last level and the changed key predicts a rebuild in
+    /// O(1), even after a denied cleanup. `compact` excludes registry metadata.
+    pub(super) fn plan(&self, key: &str, dim: Option<usize>, compact: u64) -> Option<Plan> {
+        let present = self.by_key.contains_key(key);
+        let singleton = self.nodes.len() == 1 && present;
+        let mut rng = self.rng;
+        let next = Self::next_level(self.params, &mut rng);
+        let growth = match dim {
+            Some(d) if !singleton => self.node_bytes(key, d, next)?,
+            _ => 0,
+        };
+        let live = self
+            .live
+            .checked_sub(usize::from(present))?
+            .checked_add(usize::from(dim.is_some()))?;
+        let physical = self.nodes.len().checked_add(usize::from(growth != 0))?;
+        if physical > u32::MAX as usize {
+            return None;
+        }
+        let compact = match (present, dim) {
+            (false, Some(d)) => {
+                let layer = self
+                    .nodes
+                    .get(self.live)
+                    .map_or(next, |n| n.links.len() - 1);
+                compact.checked_add(self.node_bytes(key, d, layer)? as u64)?
+            }
+            (true, None) => compact.checked_sub(self.node_bytes(
+                key,
+                self.dimensions?,
+                self.nodes[live].links.len() - 1,
+            )? as u64)?,
+            _ => compact,
+        };
+        let rebuild = live > 0 && physical - live >= MIN_TOMBSTONES.max(live);
+        // Visited set + frontier can span the graph. Candidate heaps, scored
+        // links, neighbour buffers and two vector copies are construction-only.
+        let scratch = if growth == 0 && !rebuild {
+            dim.unwrap_or(0)
+        } else {
+            let d = dim.or(self.dimensions)?;
+            let candidates = physical.min(
+                self.params
+                    .ef_construction
+                    .max(self.params.m.checked_mul(2)?),
+            );
+            physical
+                .checked_mul(64)?
+                .checked_add(candidates.checked_mul(128)?)?
+                .checked_add(d.checked_mul(3)?)?
+                .checked_add(512)?
+        };
+        let reserve = (growth as u64)
+            .checked_add(scratch as u64)?
+            .checked_add(if rebuild { compact } else { 0 })?;
+        Some(Plan {
+            growth: growth as u64,
+            compact,
+            rebuild,
+            reserve,
+        })
+    }
+
     /// Insert or replace `key`. Fails if the dimension differs from the
     /// index's.
+    #[cfg(test)]
     pub fn insert(&mut self, key: &str, vector: Vec<i8>) -> Result<(), String> {
+        self.append(key, vector, 0)?;
+        self.compact_if_needed();
+        Ok(())
+    }
+
+    // MemoryIndex coordinates cleanup after releasing its write guards.
+    pub(super) fn append(
+        &mut self,
+        key: impl AsRef<str> + Into<String>,
+        vector: Vec<i8>,
+        sequence: u64,
+    ) -> Result<(), String> {
         match self.dimensions {
             Some(d) if d != vector.len() => {
                 return Err(format!(
@@ -153,18 +292,28 @@ impl Hnsw {
             None => self.dimensions = Some(vector.len()),
             _ => {}
         }
-        self.remove(key);
+        // A singleton has no edges to repair. Avoid even a transient empty
+        // graph (and a full reset) for repeated writes to one memory.
+        if self.nodes.len() == 1 && self.nodes[0].key == key.as_ref() {
+            self.nodes[0].sequence = sequence;
+            self.nodes[0].norm = norm(&vector);
+            self.nodes[0].vector = vector;
+            return Ok(());
+        }
+        let key = key.into();
+        self.mark_deleted(&key);
         let level = self.random_level();
         let id = self.nodes.len() as u32;
         let vnorm = norm(&vector);
         self.nodes.push(Node {
-            key: key.to_string(),
+            sequence,
+            key: key.clone(),
             vector,
             norm: vnorm,
             links: vec![Vec::new(); level + 1],
             deleted: false,
         });
-        self.by_key.insert(key.to_string(), id);
+        self.by_key.insert(key, id);
         self.live += 1;
 
         let Some(mut entry) = self.entry else {
@@ -304,8 +453,98 @@ impl Hnsw {
         out
     }
 
+    pub(super) fn position(&self, key: &str) -> Option<u32> {
+        self.by_key.get(key).copied()
+    }
+
+    pub(super) fn reset_empty(&mut self) {
+        debug_assert_eq!(self.live, 0);
+        let dimensions = self.dimensions;
+        *self = Self::new(self.params);
+        self.dimensions = dimensions;
+    }
+
+    // Positions stay stable across appends and tombstoning until a complete
+    // reset. Capture only live positions, in physical insertion order.
+    pub(super) fn capture(&self) -> Option<(Self, Vec<u32>)> {
+        let mut positions = Vec::new();
+        positions.try_reserve_exact(self.live).ok()?;
+        for (i, node) in self.nodes.iter().enumerate() {
+            if !node.deleted {
+                positions.push(i as u32);
+            }
+        }
+        Some((Self::new(self.params), positions))
+    }
+
+    pub(super) fn payload(&self, position: u32) -> Option<(String, Vec<i8>, u64)> {
+        self.nodes
+            .get(position as usize)
+            .map(|n| (n.key.clone(), n.vector.clone(), n.sequence))
+    }
+
+    // The replay level depends on earlier coalesced writes. Reserve the
+    // generator's maximum level plus incremental frontier/heap scratch.
+    pub(super) fn replay_bytes(&self, key: &str, dim: usize) -> Option<u64> {
+        self.node_bytes(key, dim, 16)?
+            .checked_add(64 + 128)
+            .map(|n| n as u64)
+    }
+
+    pub(super) fn replay(&mut self, source: &Self, pos: u32, retained: &mut u64) -> Option<()> {
+        let node = source.nodes.get(pos as usize)?;
+        match source.position(&node.key) {
+            None => {
+                self.mark_deleted(&node.key);
+            }
+            Some(latest) if latest == pos => {
+                let mut rng = self.rng;
+                let level = Self::next_level(self.params, &mut rng);
+                if self.nodes.len() != 1 || self.position(&node.key).is_none() {
+                    *retained = retained.checked_add(self.node_bytes(
+                        &node.key,
+                        node.vector.len(),
+                        level,
+                    )? as u64)?;
+                }
+                self.append(node.key.clone(), node.vector.clone(), node.sequence)
+                    .ok()?;
+            }
+            _ => {} // Superseded: the last append for this key is also tracked.
+        }
+        Some(())
+    }
+
     /// Tombstone `key`. Returns whether it was present.
+    #[cfg(test)]
     pub fn remove(&mut self, key: &str) -> bool {
+        if !self.mark_deleted(key) {
+            return false;
+        }
+        self.compact_if_needed();
+        true
+    }
+
+    // Standalone graph tests drive the same capture and append operations
+    // without a storage engine or concurrent writers.
+    #[cfg(test)]
+    fn compact_if_needed(&mut self) {
+        if self.live == 0 {
+            self.reset_empty();
+        } else if self.nodes.len() - self.live >= MIN_TOMBSTONES.max(self.live)
+            && let Some((mut graph, positions)) = self.capture()
+        {
+            for pos in positions {
+                let (key, vector, sequence) = self.payload(pos).unwrap();
+                if graph.append(key, vector, sequence).is_err() {
+                    return;
+                }
+            }
+            *self = graph;
+        }
+    }
+
+    pub(super) fn mark_deleted(&mut self, key: &str) -> bool {
         if let Some(id) = self.by_key.remove(key) {
             let node = &mut self.nodes[id as usize];
             if !node.deleted {
@@ -317,45 +556,85 @@ impl Hnsw {
         false
     }
 
-    /// Up to `k` nearest live vectors that pass `keep`, best first, as
-    /// `(key, cosine similarity)`.
-    pub fn search(
+    pub(super) fn matches(&self, key: &str, sequence: u64, vector: &[i8]) -> bool {
+        self.position(key).is_some_and(|id| {
+            let node = &self.nodes[id as usize];
+            node.sequence == sequence && node.vector == vector
+        })
+    }
+
+    pub(super) fn sequence(&self, key: &str) -> Option<u64> {
+        self.position(key)
+            .map(|id| self.nodes[id as usize].sequence)
+    }
+
+    // One search round. The caller must check the graph layout before
+    // resolving positions again after releasing its guard.
+    pub(super) fn beam(&self, query: &[i8], width: usize) -> Beam {
+        let ef = self.params.ef_search.max(width);
+        let Some(mut entry) = self.entry else {
+            return Beam::default();
+        };
+        let qnorm = norm(query);
+        for layer in (1..=self.max_level).rev() {
+            entry = self.greedy(query, qnorm, entry, layer);
+        }
+        let mut found = self.search_layer(query, qnorm, &[entry], ef, 0);
+        // Full width must also reach components disconnected by pruning.
+        if ef >= self.nodes.len() && found.len() < self.nodes.len() {
+            found.clear();
+            found.extend(self.by_key.values().map(|&id| Candidate {
+                distance: self.distance(query, qnorm, id),
+                id,
+            }));
+            found.sort();
+        }
+        Beam {
+            found: found.into_iter(),
+            next: (ef < self.nodes.len()).then(|| ef.saturating_mul(2).min(self.nodes.len())),
+        }
+    }
+
+    #[cfg(test)]
+    fn search(
         &self,
         query: &[i8],
         k: usize,
         mut keep: impl FnMut(&str) -> bool,
     ) -> Vec<(String, f32)> {
-        let Some(mut entry) = self.entry else {
-            return Vec::new();
-        };
         if k == 0 || Some(query.len()) != self.dimensions {
             return Vec::new();
         }
-        let qnorm = norm(query);
-        for layer in (1..=self.max_level).rev() {
-            entry = self.greedy(query, qnorm, entry, layer);
-        }
-        // Widen the beam until enough live, accepted results are found (or
-        // the whole graph has been considered).
-        let mut ef = self.params.ef_search.max(k);
+        let mut width = k;
         loop {
-            let found = self.search_layer(query, qnorm, &[entry], ef, 0);
-            let mut out = Vec::with_capacity(k);
-            for c in &found {
-                let node = &self.nodes[c.id as usize];
-                if node.deleted || !keep(&node.key) {
-                    continue;
+            let mut beam = self.beam(query, width);
+            let mut out = Vec::new();
+            while let Some((id, _, score)) = beam.pop(self) {
+                if keep(&id) {
+                    out.push((id, score));
                 }
-                out.push((node.key.clone(), 1.0 - c.distance));
                 if out.len() == k {
                     return out;
                 }
             }
-            if ef >= self.nodes.len() {
-                return out;
-            }
-            ef = (ef * 2).min(self.nodes.len());
+            let Some(next) = beam.next else { return out };
+            width = next;
         }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Beam {
+    found: std::vec::IntoIter<Candidate>,
+    pub(super) next: Option<usize>,
+}
+
+impl Beam {
+    pub(super) fn pop(&mut self, graph: &Hnsw) -> Option<(String, u64, f32)> {
+        self.found.find_map(|candidate| {
+            let node = &graph.nodes[candidate.id as usize];
+            (!node.deleted).then(|| (node.key.clone(), node.sequence, 1.0 - candidate.distance))
+        })
     }
 }
 
@@ -439,6 +718,199 @@ mod tests {
             assert!(n >= 250 && k.ends_with('7'), "{k}");
         }
         assert!(index.insert("bad", vec![1; 15]).is_err());
+    }
+
+    #[test]
+    fn churn_single_key_keeps_latest_vector() {
+        let mut index = Hnsw::new(HnswParams::default());
+        for n in 0..=400 {
+            index.insert("hot", vec![1, (n % 99) as i8, 1]).unwrap();
+        }
+        assert_eq!(index.len(), 1);
+        assert_eq!(index.nodes.len(), 1, "physical nodes for one live key");
+        assert_eq!(index.nodes[0].vector, [1, 4, 1]);
+        assert!(index.search(&[1, 4, 1], 1, |_| true)[0].1 > 0.999);
+    }
+
+    #[test]
+    fn churn_mixed_bounded_cardinality() {
+        let mut seed = 42;
+        let mut index = Hnsw::new(HnswParams::default());
+        for i in 0..32 {
+            index
+                .insert(&i.to_string(), rand_vec(&mut seed, 8))
+                .unwrap();
+        }
+        for i in 0..256 {
+            assert!(index.remove(&i.to_string()));
+            assert!(index.nodes.len() - index.len() < 32);
+            index
+                .insert(&(i + 32).to_string(), rand_vec(&mut seed, 8))
+                .unwrap();
+        }
+        assert_eq!(index.len(), 32);
+        assert!(
+            index.nodes.len() <= 64,
+            "physical nodes: {}",
+            index.nodes.len()
+        );
+        assert!(
+            index
+                .search(&[1; 8], 32, |_| true)
+                .iter()
+                .all(|(k, _)| k.parse::<usize>().unwrap() >= 256)
+        );
+    }
+
+    #[test]
+    fn churn_empty_releases_graph_and_retains_dimensions() {
+        let mut index = Hnsw::new(HnswParams::default());
+        for i in 0..12 {
+            index.insert(&i.to_string(), vec![i, 1]).unwrap();
+        }
+        for i in 0..12 {
+            assert!(index.remove(&i.to_string()));
+        }
+        assert_eq!(index.len(), 0);
+        assert!(
+            index.entry.is_none(),
+            "stale entry {:?}, {} nodes",
+            index.entry,
+            index.nodes.len()
+        );
+        assert_eq!(index.nodes.capacity(), 0);
+        assert_eq!(index.by_key.capacity(), 0);
+        assert_eq!(index.max_level, 0);
+        assert_eq!(index.dimensions(), Some(2));
+        assert!(index.insert("bad", vec![1]).is_err());
+        index.insert("new", vec![0, 1]).unwrap();
+        assert_eq!(index.search(&[0, 1], 1, |_| true)[0].0, "new");
+    }
+
+    #[test]
+    fn churn_thresholds_and_recall_quality() {
+        let mut seed = 42;
+        for n in [8, 160] {
+            let params = HnswParams {
+                m: 12,
+                ef_construction: 96,
+                ef_search: 48,
+            };
+            let mut h = Hnsw::new(params);
+            let mut all = Vec::new();
+            for i in 0..n {
+                let key = format!("k{i}");
+                let v = rand_vec(&mut seed, 32);
+                h.insert(&key, v.clone()).unwrap();
+                all.push((key, v));
+            }
+            let threshold = n.max(32);
+            for i in 1..=threshold * 3 {
+                let (key, v) = &mut all[i % n];
+                *v = rand_vec(&mut seed, 32);
+                h.insert(key, v.clone()).unwrap();
+                assert_eq!(h.len(), n);
+                assert_eq!(h.nodes.len(), n + i % threshold);
+            }
+            assert_eq!(h.params.m, params.m);
+            assert_eq!(h.params.ef_search, params.ef_search);
+            assert_eq!(h.params.ef_construction, params.ef_construction);
+            assert_eq!(
+                h.nodes[h.entry.unwrap() as usize].links.len(),
+                h.max_level + 1
+            );
+            for (key, v) in &all {
+                let node = &h.nodes[h.by_key[key] as usize];
+                assert_eq!(&node.vector, v);
+                assert!(!node.deleted);
+                assert_eq!(node.norm, norm(v));
+            }
+            let mut hits = 0;
+            for _ in 0..30 {
+                let q = rand_vec(&mut seed, 32);
+                let truth = brute(&all, &q, 5);
+                let got = h.search(&q, 5, |_| true);
+                hits += got.iter().filter(|(key, _)| truth.contains(key)).count();
+            }
+            assert!(hits >= 135, "recall@5: {hits}/150");
+        }
+    }
+
+    #[test]
+    fn churn_delete_threshold_preserves_connectivity_and_filtering() {
+        let mut h = Hnsw::new(Default::default());
+        let mut seed = 7;
+        for i in 0..80 {
+            h.insert(&i.to_string(), rand_vec(&mut seed, 16)).unwrap();
+        }
+        let entry = h.nodes[h.entry.unwrap() as usize].key.clone();
+        let mut removed = HashSet::from([entry.clone()]);
+        assert!(h.remove(&entry));
+        for i in 0..80 {
+            if removed.len() == 40 {
+                break;
+            }
+            if removed.insert(i.to_string()) {
+                assert!(h.remove(&i.to_string()));
+            }
+            if removed.len() == 39 {
+                assert_eq!(h.nodes.len(), 80);
+            }
+        }
+        assert_eq!(h.nodes.len(), 40);
+        let hits = h.search(&[1; 16], 80, |key| !key.ends_with('9'));
+        assert_eq!(
+            hits.len(),
+            h.by_key.keys().filter(|k| !k.ends_with('9')).count()
+        );
+        assert!(
+            hits.iter()
+                .all(|(key, _)| !removed.contains(key) && !key.ends_with('9'))
+        );
+    }
+
+    #[test]
+    fn churn_failed_validation_never_publishes_partial_graph() {
+        let mut h = Hnsw::new(Default::default());
+        h.insert("anchor", vec![1, 0]).unwrap();
+        for _ in 0..32 {
+            h.insert("hot", vec![0, 1]).unwrap();
+        }
+        // Deliberately inject a malformed second live vector at the rebuild
+        // boundary; normal insertion would reject it before graph mutation.
+        let hot = h.by_key["hot"] as usize;
+        h.nodes[hot].vector.push(0);
+        h.insert("anchor", vec![-1, 0]).unwrap();
+        assert_eq!(h.len(), 2);
+        assert_eq!(h.nodes.len(), 34);
+        assert_eq!(h.by_key["hot"] as usize, hot);
+        h.nodes[hot].vector.pop();
+        h.compact_if_needed();
+        assert_eq!(h.nodes.len(), 2);
+        assert_eq!(h.search(&[-1, 0], 1, |_| true)[0].0, "anchor");
+    }
+
+    #[test]
+    fn full_width_search_includes_live_keys_without_inbound_links() {
+        let mut h = Hnsw::new(Default::default());
+        h.insert("anchor", vec![1, 0]).unwrap();
+        h.insert("hot", vec![0, 1]).unwrap();
+        h.insert("hot", vec![0, -1]).unwrap();
+        // Reproduce the directed component observed just before cleanup.
+        let anchor = h.by_key["anchor"];
+        h.entry = Some(h.by_key["hot"]);
+        for node in &mut h.nodes {
+            for layer in &mut node.links {
+                layer.retain(|&id| id != anchor);
+            }
+        }
+        let hits = h.search(&[1, 0], 10, |_| true);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].0, "anchor");
+        assert_eq!(
+            h.search(&[1, 0], 10, |id| id != "anchor"),
+            [("hot".into(), 0.0)]
+        );
     }
 
     #[test]

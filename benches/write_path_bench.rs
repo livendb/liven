@@ -1,10 +1,12 @@
 //! Per-decision write-path benchmark.
 //!
 //! Measures single-record appends from N concurrent writers through:
-//!   * the embedded `StorageEngine::append` path (no global write lock)
+//!   * the embedded `StorageEngine::append` path (no write lock)
 //!   * the executor with the *old* behavior (write_lock held across the ack)
 //!   * the executor with the narrowed lock (released before the ack wait)
 //!   * the native TCP server (parser + executor + codec + socket)
+//!
+//! Writers can be spread across 1, 4 or 16 streams with `--streams`.
 //!
 //! It also reports flusher fsyncs/second and the average batch size observed by
 //! the group-commit flusher, which is the direct evidence for whether callers
@@ -30,6 +32,7 @@ enum Mode {
 
 struct Args {
     writers: Vec<usize>,
+    streams: Vec<usize>,
     ops: usize,
     value_size: usize,
     modes: Vec<Mode>,
@@ -45,6 +48,7 @@ impl Default for Args {
     fn default() -> Self {
         Self {
             writers: vec![1, 8, 32, 128],
+            streams: vec![1],
             ops: 200,
             value_size: 128,
             modes: vec![
@@ -91,6 +95,9 @@ fn parse_args() -> Result<Args, String> {
         match arg.as_str() {
             "--writers" => {
                 args.writers = parse_list(&iter.next().ok_or("--writers needs a value")?)?
+            }
+            "--streams" => {
+                args.streams = parse_list(&iter.next().ok_or("--streams needs a value")?)?
             }
             "--ops" => {
                 args.ops = iter
@@ -143,7 +150,7 @@ fn parse_args() -> Result<Args, String> {
             "--bench" => {}
             "--help" | "-h" => {
                 println!(
-                    "write_path_bench --writers 1,8,32,128 --ops 200 --modes embedded,executor-hold,executor-narrow,tcp [--encrypted] [--with-backup] [--sync always|off]"
+                    "write_path_bench --writers 1,8,32,128 --streams 1,4,16 --ops 200 --modes embedded,executor-hold,executor-narrow,tcp [--encrypted] [--with-backup] [--sync always|off]"
                 );
                 std::process::exit(0);
             }
@@ -212,6 +219,14 @@ fn worker_key(writer: usize, op: usize) -> String {
     format!("w{writer}-{op}")
 }
 
+fn worker_stream(streams: usize, writer: usize) -> String {
+    if streams <= 1 {
+        STREAM.to_string()
+    } else {
+        format!("{STREAM}-{}", writer % streams)
+    }
+}
+
 fn merge_histograms(
     handles: Vec<std::thread::JoinHandle<(Histogram<u64>, Duration)>>,
 ) -> (Histogram<u64>, Duration) {
@@ -229,6 +244,7 @@ fn run_embedded(
     engine: &Arc<StorageEngine>,
     args: &Args,
     writers: usize,
+    streams: usize,
 ) -> (Histogram<u64>, Duration) {
     let stop = Arc::new(AtomicBool::new(false));
     let backup_thread = if args.with_backup {
@@ -257,6 +273,7 @@ fn run_embedded(
         let barrier = barrier.clone();
         let ops = args.ops;
         let value_size = args.value_size;
+        let stream = worker_stream(streams, writer);
         handles.push(std::thread::spawn(move || {
             let mut hist = Histogram::<u64>::new(3).expect("histogram");
             let mut value = String::new();
@@ -271,7 +288,7 @@ fn run_embedded(
                 let op_start = Instant::now();
                 let _ = std::hint::black_box(
                     engine
-                        .append(STREAM, &key, DataValue::String(value.clone()), false)
+                        .append(&stream, &key, DataValue::String(value.clone()), false)
                         .expect("append"),
                 );
                 hist.record(op_start.elapsed().as_nanos() as u64).ok();
@@ -292,6 +309,7 @@ fn run_executor_hold(
     engine: &Arc<StorageEngine>,
     args: &Args,
     writers: usize,
+    streams: usize,
 ) -> (Histogram<u64>, Duration) {
     let barrier = Arc::new(Barrier::new(writers + 1));
     let mut handles = Vec::with_capacity(writers);
@@ -300,6 +318,7 @@ fn run_executor_hold(
         let barrier = barrier.clone();
         let ops = args.ops;
         let value_size = args.value_size;
+        let stream = worker_stream(streams, writer);
         handles.push(std::thread::spawn(move || {
             let mut hist = Histogram::<u64>::new(3).expect("histogram");
             let mut value = String::new();
@@ -312,12 +331,12 @@ fn run_executor_hold(
             for op in 0..ops {
                 let key = worker_key(writer, op);
                 let op_start = Instant::now();
-                // Old behavior: the global lock is held across the ack wait.
-                let _guard = engine.write_lock.lock().unwrap();
-                assert!(engine.get(STREAM, &key).expect("get").is_none());
+                // Old behavior: the stream write lock is held across the ack wait.
+                let _guard = engine.lock_stream_writes(&[], &stream);
+                assert!(engine.get(&stream, &key).expect("get").is_none());
                 let _ = std::hint::black_box(
                     engine
-                        .append(STREAM, &key, DataValue::String(value.clone()), false)
+                        .append(&stream, &key, DataValue::String(value.clone()), false)
                         .expect("append"),
                 );
                 drop(_guard);
@@ -334,6 +353,7 @@ fn run_executor_narrow(
     engine: &Arc<StorageEngine>,
     args: &Args,
     writers: usize,
+    streams: usize,
 ) -> (Histogram<u64>, Duration) {
     let barrier = Arc::new(Barrier::new(writers + 1));
     let mut handles = Vec::with_capacity(writers);
@@ -342,6 +362,7 @@ fn run_executor_narrow(
         let barrier = barrier.clone();
         let ops = args.ops;
         let value_size = args.value_size;
+        let stream = worker_stream(streams, writer);
         handles.push(std::thread::spawn(move || {
             let mut hist = Histogram::<u64>::new(3).expect("histogram");
             let mut value = String::new();
@@ -358,7 +379,7 @@ fn run_executor_narrow(
                     execute_query(
                         engine.as_ref(),
                         &Query::Insert {
-                            stream_name: STREAM.to_string(),
+                            stream_name: stream.clone(),
                             key: key.clone(),
                             value: serde_json::json!(value),
                         },
@@ -458,6 +479,7 @@ fn run_tcp(
     engine: &Arc<StorageEngine>,
     args: &Args,
     writers: usize,
+    streams: usize,
     data_dir: &std::path::Path,
 ) -> (Histogram<u64>, Duration) {
     use liven::client::LivenClient;
@@ -485,6 +507,7 @@ fn run_tcp(
             let barrier = barrier.clone();
             let ops = args.ops;
             let value_size = args.value_size;
+            let stream = worker_stream(streams, writer);
             handles.push(tokio::spawn(async move {
                 let mut hist = Histogram::<u64>::new(3).expect("histogram");
                 let mut value = String::new();
@@ -499,7 +522,7 @@ fn run_tcp(
                     let op_start = Instant::now();
                     let _ = std::hint::black_box(
                         client
-                            .insert(STREAM, &key, serde_json::json!(value))
+                            .insert(&stream, &key, serde_json::json!(value))
                             .await
                             .expect("tcp insert"),
                     );
@@ -521,6 +544,7 @@ fn run_tcp(
 
 fn print_row(
     mode: &str,
+    streams: usize,
     writers: usize,
     hist: &Histogram<u64>,
     wall: Duration,
@@ -530,7 +554,7 @@ fn print_row(
     let secs = wall.as_secs_f64().max(1e-9);
     let total = (writers * ops) as f64;
     println!(
-        "| {mode} | {writers} | {:.0} | {:.2} | {:.2} | {:.0} | {:.2} |",
+        "| {mode} | {streams} | {writers} | {:.0} | {:.2} | {:.2} | {:.0} | {:.2} |",
         total / secs,
         hist.value_at_quantile(0.5) as f64 / 1000.0,
         hist.value_at_quantile(0.99) as f64 / 1000.0,
@@ -546,52 +570,56 @@ fn main() {
     });
 
     println!("# Liven write-path benchmark\n");
-    println!("| mode | writers | ops/s | p50 µs | p99 µs | fsync/s | avg batch |");
-    println!("|---|---:|---:|---:|---:|---:|---:|");
+    println!("| mode | streams | writers | ops/s | p50 µs | p99 µs | fsync/s | avg batch |");
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|");
 
     for mode in &args.modes {
-        for &writers in &args.writers {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let engine = make_engine(&args, dir.path());
-            engine.reset_flush_metrics();
+        for &streams in &args.streams {
+            for &writers in &args.writers {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let engine = make_engine(&args, dir.path());
+                engine.reset_flush_metrics();
 
-            let (hist, wall) = match mode {
-                Mode::Embedded => run_embedded(&engine, &args, writers),
-                Mode::ExecutorHold => run_executor_hold(&engine, &args, writers),
-                Mode::ExecutorNarrow => run_executor_narrow(&engine, &args, writers),
-                #[cfg(feature = "server")]
-                Mode::Tcp => run_tcp(&engine, &args, writers, dir.path()),
-                #[cfg(not(feature = "server"))]
-                Mode::Tcp => panic!("tcp mode requires the server feature"),
-            };
-            let metrics = engine.flush_metrics();
-            let label = match mode {
-                Mode::Embedded => "embedded",
-                Mode::ExecutorHold => "executor-hold",
-                Mode::ExecutorNarrow => "executor-narrow",
-                Mode::Tcp => "tcp",
-            };
-            print_row(label, writers, &hist, wall, metrics, args.ops);
-            if args.with_backup && *mode == Mode::Embedded {
-                println!(
-                    "  with-backup max latency: {:.2} µs",
-                    hist.max() as f64 / 1000.0
-                );
-            }
-            if *mode == Mode::Tcp {
-                // The server thread owns the engine; keep the data dir alive.
-                std::mem::forget(dir);
+                let (hist, wall) = match mode {
+                    Mode::Embedded => run_embedded(&engine, &args, writers, streams),
+                    Mode::ExecutorHold => run_executor_hold(&engine, &args, writers, streams),
+                    Mode::ExecutorNarrow => run_executor_narrow(&engine, &args, writers, streams),
+                    #[cfg(feature = "server")]
+                    Mode::Tcp => run_tcp(&engine, &args, writers, streams, dir.path()),
+                    #[cfg(not(feature = "server"))]
+                    Mode::Tcp => panic!("tcp mode requires the server feature"),
+                };
+                let metrics = engine.flush_metrics();
+                let label = match mode {
+                    Mode::Embedded => "embedded",
+                    Mode::ExecutorHold => "executor-hold",
+                    Mode::ExecutorNarrow => "executor-narrow",
+                    Mode::Tcp => "tcp",
+                };
+                print_row(label, streams, writers, &hist, wall, metrics, args.ops);
+                if args.with_backup && *mode == Mode::Embedded {
+                    println!(
+                        "  with-backup max latency: {:.2} µs",
+                        hist.max() as f64 / 1000.0
+                    );
+                }
+                if *mode == Mode::Tcp {
+                    // The server thread owns the engine; keep the data dir alive.
+                    std::mem::forget(dir);
+                }
             }
         }
     }
 
     println!("\nNotes:");
-    println!("- executor-hold reproduces the old behavior: write_lock held across the ack wait.");
+    println!(
+        "- executor-hold reproduces the old behavior: the stream write lock is held across the ack wait."
+    );
     println!(
         "- executor-narrow is the current executor path: lock held only through validation and enqueue."
     );
     println!(
         "- `avg batch` is flusher entries / flusher batches; fsync/s is successful fsyncs / wall time."
     );
-    println!("- embedded has no global write lock and is the engine ceiling.");
+    println!("- embedded has no stream write lock and is the engine ceiling.");
 }

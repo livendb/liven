@@ -8,7 +8,9 @@ use std::process::{Command, exit};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::{env, fs};
-use tracing::{info, warn};
+#[cfg(feature = "server")]
+use tracing::info;
+use tracing::warn;
 
 static CONFIG_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 
@@ -141,6 +143,7 @@ fn build_storage_options(
         .commit_drain_window_us(5_000)
         .commit_max_batch_size(2_048)
         .format_version(config.storage.format_version)
+        .snapshot_interval_secs(config.storage.snapshot_interval_secs)
         .scan_threads(config.limits.scan_threads);
     if !config.backup.root.trim().is_empty() {
         options = options.backup_root(config.backup.root.trim());
@@ -293,8 +296,6 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
     let _ = CONFIG_PATH.set(config_path_from_args(&args));
 
-    info!("Starting Liven CLI with arguments: {:?}", args);
-
     if args.len() < 2 {
         warn!("No command provided");
         print_usage();
@@ -302,6 +303,8 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     match args[1].as_str() {
+        "--version" | "-V" => println!("liven {}", env!("CARGO_PKG_VERSION")),
+        "--help" | "-h" => print_usage(),
         #[cfg(any(feature = "crypto", feature = "integrity"))]
         "keys" => {
             if args.len() < 3 {
@@ -865,6 +868,9 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         }
         #[cfg(feature = "server")]
         "reset-key" => {
+            use liven::security::AUTH_SYSTEM_STREAM;
+            // Reject invalid auth settings before stopping a server or opening storage.
+            let config = load_config(&args)?;
             // Check if server is running
             let running_pid = if is_server_running() {
                 read_pid().ok()
@@ -908,19 +914,19 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 println!("\x1b[32m✔ LIVEN stopped.\x1b[0m");
             }
 
-            let max_segment_size = match liven::config::AppConfig::load() {
-                Ok(cfg) => cfg.storage.max_segment_size_mb * 1024 * 1024,
-                Err(_) => 10 * 1024 * 1024,
-            };
+            let max_segment_size = config.storage.max_segment_size_mb * 1024 * 1024;
 
             let raw_key = {
                 // Open direct engine (scoped block ensures lock is released before restart)
-                let engine = storage::StorageEngine::new(get_data_dir(), max_segment_size as u64)?;
+                let engine = storage::StorageEngine::new(
+                    &config.storage.data_directory,
+                    max_segment_size as u64,
+                )?;
 
                 // 1. Remove all keys by listing keys and appending tombstones
-                let keys = engine.list_keys("auth_keys");
+                let keys = engine.list_keys(AUTH_SYSTEM_STREAM);
                 for key_id in keys {
-                    let _ = engine.append("auth_keys", &key_id, DataValue::Null, true);
+                    let _ = engine.append(AUTH_SYSTEM_STREAM, &key_id, DataValue::Null, true);
                 }
 
                 // 2. Generate a fresh default root administrative key
@@ -937,11 +943,12 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     auth_key: hash_hex,
                     status: "active".to_string(),
                     allowed_tags: Vec::new(),
+                    stream_rules: Vec::new(),
                 };
 
                 let json_val = serde_json::to_string(&auth_rec)?;
                 engine.append(
-                    "auth_keys",
+                    AUTH_SYSTEM_STREAM,
                     "default-admin",
                     DataValue::String(json_val),
                     false,
@@ -968,6 +975,9 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 let current_exe = env::current_exe()?;
                 let mut cmd = Command::new(current_exe);
                 cmd.arg("start");
+                if let Some(path) = configured_path() {
+                    cmd.arg("--config").arg(path);
+                }
                 cmd.stdout(std::process::Stdio::null());
                 cmd.stderr(std::process::Stdio::null());
                 cmd.spawn()?;
@@ -1374,6 +1384,16 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 exit(0);
             }
 
+            let config = load_config(&args)?;
+            // A fresh database cannot already contain an administrator. Existing
+            // databases are checked after recovery, not by the presence of a key file.
+            if config.security.mode == "auth_key"
+                && config.security.master_key.is_none()
+                && !liven::config::contains_segments(Path::new(&config.storage.data_directory))
+            {
+                return Err("security.auth_key.allow_local_auto_generation = false: provision LIVEN_SECURITY_MASTER_KEY or a local liven.key before starting a new database".into());
+            }
+
             // Check if already running
             if is_server_running()
                 && let Ok(pid) = read_pid()
@@ -1386,8 +1406,6 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             info!("Starting LIVEN Server...");
-
-            let config = load_config(&args)?;
 
             // The engine creates and fsyncs the data directory before the
             // first segment is acknowledged.
@@ -1424,7 +1442,18 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 warn!("{}", issue.message);
             }
 
-            // Save PID of the current process
+            // Initialize StorageEngine with threshold from config
+            let recovery_mode = if is_strict {
+                storage::RecoveryMode::Strict
+            } else {
+                storage::RecoveryMode::Default
+            };
+            // Pass the configured limits into construction so *recovery* honours
+            // them; otherwise a DB with >32 streams or a >16 MB index fails to open.
+            let mut engine = build_storage_options(&config, recovery_mode, true)?.open()?;
+
+            // Opening storage creates the directory even when bootstrap does
+            // not write a local key. Publish the PID only after taking the lock.
             let current_pid = std::process::id();
             fs::write(get_pid_file(), current_pid.to_string())?;
             info!(
@@ -1436,16 +1465,6 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             // Setup a clean deletion of the PID file on exit
             let _pid_cleanup = PidCleanup;
 
-            // Initialize StorageEngine with threshold from config
-            let recovery_mode = if is_strict {
-                storage::RecoveryMode::Strict
-            } else {
-                storage::RecoveryMode::Default
-            };
-            // Pass the configured limits into construction so *recovery* honours
-            // them; otherwise a DB with >32 streams or a >16 MB index fails to open.
-            let mut engine = build_storage_options(&config, recovery_mode, true)?.open()?;
-
             // max_scan_results is a query-time limit, not a recovery limit.
             engine.set_max_scan_results(config.limits.max_scan_results);
             engine.set_index_high_water_percent(config.limits.index_high_water_percent);
@@ -1456,9 +1475,6 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let engine = Arc::new(engine);
-            engine.start_snapshot_thread(std::time::Duration::from_secs(
-                config.storage.snapshot_interval_secs,
-            ));
 
             // Start embedded Axum web servers
             server::run_server(engine, config, run_ui).await?;

@@ -85,6 +85,32 @@ fn test_unsupported_sync_mode_is_rejected() {
 }
 
 #[test]
+fn test_unknown_security_mode_is_rejected() {
+    for mode in ["auth-key", "AUTH_KEY", "disabled", ""] {
+        let mut config = AppConfig::from_embedded("./data", 32, 16, 16, 64, 4096);
+        config.security.mode = mode.to_string();
+        config.security.encryption.mode = "off".to_string();
+        let err = config.validate_security_with(true).unwrap_err();
+        assert!(
+            err.contains("security.mode"),
+            "unexpected error for {mode:?}: {err}"
+        );
+        let err = config.validate().unwrap_err();
+        assert!(
+            err.contains("security.mode"),
+            "unexpected validate error for {mode:?}: {err}"
+        );
+    }
+
+    let mut config = AppConfig::from_embedded("./data", 32, 16, 16, 64, 4096);
+    config.security.encryption.mode = "off".to_string();
+    config.security.mode = "auth_key".to_string();
+    assert!(config.validate_security_with(false).is_ok());
+    config.security.mode = "none".to_string();
+    assert!(config.validate_security_with(true).is_ok());
+}
+
+#[test]
 fn test_relative_paths_resolve_against_config_directory() {
     let temp_dir = tempdir().unwrap();
     let config_dir = temp_dir.path();
@@ -347,4 +373,249 @@ fn new_folder_gets_a_master_key_path_next_to_the_config() {
         Some(dir.path().join("master.key").to_string_lossy().as_ref())
     );
     assert!(config.validate().is_ok());
+}
+
+#[cfg(feature = "server")]
+fn run_auth_command(dir: &std::path::Path, command: &str, settings: &str) -> std::process::Output {
+    let path = dir.join("custom.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+[server]
+host = "127.0.0.1"
+db_port = 0
+webui_port = 0
+[storage]
+data_directory = "./isolated"
+[security]
+mode = "auth_key"
+[security.encryption]
+mode = "off"
+[security.auth_key]
+{settings}
+"#
+        ),
+    )
+    .unwrap();
+    std::process::Command::new(env!("CARGO_BIN_EXE_liven"))
+        .current_dir(dir)
+        .env_clear()
+        .args([command, "--config", "custom.toml"])
+        .output()
+        .unwrap()
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn auth_policy_rejects_custom_stream_before_reset() {
+    let dir = tempdir().unwrap();
+    let output = run_auth_command(
+        dir.path(),
+        "reset-key",
+        "system_stream = \"other\"\nallow_local_auto_generation = true",
+    );
+    assert!(
+        !output.status.success(),
+        "reset accepted a custom auth stream"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("security.auth_key.system_stream"));
+    assert!(!dir.path().join("isolated").exists());
+    assert!(!dir.path().join("data").exists());
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn auth_policy_explicit_reset_needs_no_automatic_key() {
+    let dir = tempdir().unwrap();
+    let output = run_auth_command(
+        dir.path(),
+        "reset-key",
+        "system_stream = \"auth_keys\"\nallow_local_auto_generation = false",
+    );
+    assert!(output.status.success());
+    let data = dir.path().join("isolated");
+    assert!(!data.join("liven.key").exists(), "unexpected automatic key");
+    assert!(!dir.path().join("data").exists());
+    let e = StorageEngine::new(&data, 1024 * 1024).unwrap();
+    assert_eq!(e.list_keys("auth_keys"), ["default-admin"]);
+}
+
+#[test]
+fn auth_policy_defaults_and_validation() {
+    use liven::config::SecurityConfig;
+    let parse = |settings: &str| {
+        config::Config::builder()
+            .add_source(config::File::from_str(settings, config::FileFormat::Toml))
+            .build()
+            .unwrap()
+            .try_deserialize::<SecurityConfig>()
+    };
+    let mut app = AppConfig::from_embedded("unused", 32, 16, 16, 64, 4096);
+    app.security = parse("mode = 'auth_key'").unwrap();
+    assert!(app.security.auth_key.is_none());
+    assert!(app.validate_security_with(false).is_ok());
+    for (settings, allowed) in [
+        ("", true),
+        ("system_stream = 'auth_keys'", true),
+        ("allow_local_auto_generation = false", false),
+        ("allow_local_auto_generation = true", true),
+    ] {
+        app.security = parse(&format!("mode='auth_key'\n[auth_key]\n{settings}")).unwrap();
+        let auth = app.security.auth_key.as_ref().unwrap();
+        assert_eq!(auth.system_stream, "auth_keys");
+        assert_eq!(auth.allow_local_auto_generation, allowed);
+        assert!(app.validate_security_with(false).is_ok());
+    }
+    for mode in ["auth_key", "none"] {
+        for stream in [
+            "",
+            "other",
+            "AUTH_KEYS",
+            "Auth_Keys",
+            " auth_keys",
+            "auth_keys ",
+        ] {
+            app.security.mode = mode.into();
+            app.security.auth_key.as_mut().unwrap().system_stream = stream.into();
+            assert!(
+                app.validate_security_with(true)
+                    .unwrap_err()
+                    .contains("security.auth_key.system_stream")
+            );
+        }
+    }
+    for setting in [
+        "system_stream = {}",
+        "allow_local_auto_generation = 'invalid'",
+        "allow_local_auto_generation = 2",
+    ] {
+        assert!(
+            parse(&format!("mode='auth_key'\n[auth_key]\n{setting}")).is_err(),
+            "accepted {setting}"
+        );
+    }
+}
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn auth_policy_server_fails_closed_before_bootstrap() {
+    use liven::config::AuthKeyConfig;
+    let dir = tempdir().unwrap();
+    let e = std::sync::Arc::new(StorageEngine::new(dir.path(), 1 << 20).unwrap());
+    let mut app = AppConfig::from_embedded(dir.path().to_str().unwrap(), 32, 16, 16, 64, 4096);
+    app.server.db_port = 0;
+    app.server.webui_port = 0;
+    app.security.mode = "auth_key".into();
+    app.security.encryption.mode = "off".into();
+    for (stream, allowed, field) in [
+        ("other", true, "system_stream"),
+        ("auth_keys", false, "allow_local_auto_generation"),
+    ] {
+        app.security.auth_key = Some(AuthKeyConfig {
+            system_stream: stream.into(),
+            allow_local_auto_generation: allowed,
+        });
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            liven::server::run_server(e.clone(), app.clone(), false),
+        )
+        .await
+        .expect("server should not start")
+        .unwrap_err();
+        assert!(err.to_string().contains(field), "{err}");
+        assert!(e.list_streams().is_empty());
+    }
+}
+
+#[test]
+fn cli_information_is_successful_and_does_not_log_arguments() {
+    let dir = tempdir().unwrap();
+    for (flag, expected) in [
+        ("--version", env!("CARGO_PKG_VERSION")),
+        ("--help", "Usage:"),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_liven"))
+            .current_dir(dir.path())
+            .env_clear()
+            .args([flag, "--auth-key", "disposable-probe"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains(expected));
+        for bytes in [output.stdout, output.stderr] {
+            assert!(!String::from_utf8_lossy(&bytes).contains("disposable-probe"));
+        }
+    }
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn supplied_bootstrap_key_is_not_printed() {
+    const MARKER: &str = "RC_BOOTSTRAP_OUTPUT_CHILD";
+    const SECRET: &str = "disposable-supplied-credential";
+    if std::env::var_os(MARKER).is_some() {
+        let dir = tempdir().unwrap();
+        let engine = StorageEngine::new(dir.path(), 1 << 20).unwrap();
+        liven::server::bootstrap_auth_keys_table(&engine, Some(SECRET)).unwrap();
+        assert!(engine.get("auth_keys", "default-admin").unwrap().is_some());
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "supplied_bootstrap_key_is_not_printed",
+            "--nocapture",
+        ])
+        .env(MARKER, "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    for bytes in [output.stdout, output.stderr] {
+        assert!(!String::from_utf8_lossy(&bytes).contains(SECRET));
+    }
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn failed_local_key_persistence_rejects_config_load() {
+    const MARKER: &str = "RC_KEY_PERSISTENCE_CHILD";
+    if std::env::var_os(MARKER).is_some() {
+        let err = AppConfig::load_from(Some(std::path::Path::new("custom.toml")))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("could not persist liven.key"), "{err}");
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let blocker = dir.path().join("not-a-directory");
+    std::fs::write(&blocker, "file").unwrap();
+    std::fs::write(
+        dir.path().join("custom.toml"),
+        format!(
+            "[storage]\ndata_directory = {:?}\n[security]\nmode = \"auth_key\"\n",
+            blocker.join("db")
+        ),
+    )
+    .unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .current_dir(dir.path())
+        .env_clear()
+        .env(MARKER, "1")
+        .args([
+            "--exact",
+            "failed_local_key_persistence_rejects_config_load",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    assert!(!blocker.join("db").exists());
 }

@@ -2,8 +2,16 @@ use crate::storage::key::StreamKey;
 use crate::types::DataValue;
 use crate::types::Record;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(crate) fn now_ms_u64() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
 
 /// Acknowledgement failure. Kept structured so the flusher's authoritative
 /// index-budget rejection survives the channel as `IndexRamLimitExceeded`
@@ -82,11 +90,28 @@ pub(crate) enum LogEntry {
 #[derive(Clone)]
 pub struct LogRingBuffer {
     tx: std::sync::mpsc::SyncSender<LogEntry>,
+    pending: Arc<AtomicU64>,
+    last_progress_ms: Arc<AtomicU64>,
 }
 
 impl LogRingBuffer {
-    pub(crate) fn new(tx: std::sync::mpsc::SyncSender<LogEntry>) -> Self {
-        Self { tx }
+    pub(crate) fn new(
+        tx: std::sync::mpsc::SyncSender<LogEntry>,
+        pending: Arc<AtomicU64>,
+        last_progress_ms: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            tx,
+            pending,
+            last_progress_ms,
+        }
+    }
+
+    fn note_enqueued(&self) {
+        let previous = self.pending.fetch_add(1, Ordering::SeqCst);
+        if previous == 0 {
+            self.last_progress_ms.store(now_ms_u64(), Ordering::SeqCst);
+        }
     }
 
     /// Enqueues a write transaction and blocks until execution by the background flusher.
@@ -109,9 +134,7 @@ impl LogRingBuffer {
             response_tx,
         };
 
-        self.tx
-            .send(entry)
-            .map_err(|_| crate::error::LivenError::FlusherTerminated)?;
+        self.tx_send(entry)?;
 
         rx.recv()
             .map_err(|e| {
@@ -125,9 +148,11 @@ impl LogRingBuffer {
 
     /// Enqueues a transaction without waiting for response.
     pub(crate) fn tx_send(&self, entry: LogEntry) -> crate::error::Result<()> {
-        self.tx
-            .send(entry)
-            .map_err(|_| crate::error::LivenError::FlusherTerminated)
+        self.note_enqueued();
+        self.tx.send(entry).map_err(|_| {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+            crate::error::LivenError::FlusherTerminated
+        })
     }
 
     /// Sends the shutdown sentinel to the flusher thread.

@@ -21,12 +21,14 @@ fn timestamp_index_is_included_in_the_index_charge() {
         .append("s", "k0", DataValue::String("v0".to_string()), false)
         .unwrap();
     // IndexKey = 1 (ns count) + 2 (stream len) + 1 ("s") + 2 ("k0") = 6
-    // bytes; primary node = 64; timestamp node = 64.
-    assert_eq!(
-        engine
-            .index_ram_bytes
-            .load(std::sync::atomic::Ordering::SeqCst),
-        134
+    // bytes; primary node = 64; timestamp node = 64 = 134, plus the active
+    // segment's summary (charged at its actual size, not per frame).
+    let used = engine
+        .index_ram_bytes
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        used > 134,
+        "timestamp index and summary must be charged: {used}"
     );
 }
 
@@ -34,7 +36,10 @@ fn timestamp_index_is_included_in_the_index_charge() {
 fn high_water_mark_flips_before_the_hard_limit() {
     let dir = tempfile::tempdir().unwrap();
     let mut engine = StorageEngine::new(dir.path(), 1024 * 1024).unwrap();
-    engine.set_max_index_ram_bytes(1000);
+    // Each new key charges 134 live-index bytes; the per-segment summary is
+    // charged once at its actual size. Four keys plus the summary exceed 50%
+    // of 2000 (1000) while staying below the hard limit.
+    engine.set_max_index_ram_bytes(2000);
     engine.set_index_high_water_percent(50);
 
     for i in 0..4 {
@@ -92,6 +97,9 @@ fn retention_deletes_fully_expired_inactive_segments() {
         assert!(segment_count(dir.path()) >= 2, "need a rollover");
         engine.set_stream_retention("s", Some(1));
         std::thread::sleep(Duration::from_millis(20));
+        let used_before_retention = engine
+            .index_ram_bytes
+            .load(std::sync::atomic::Ordering::SeqCst);
 
         let report = engine.enforce_retention().unwrap();
         assert!(
@@ -102,18 +110,26 @@ fn retention_deletes_fully_expired_inactive_segments() {
         // The active segment is never deleted, so the newest keys remain.
         assert!(engine.get("s", "k0").unwrap().is_none());
         assert!(engine.get("s", "k5").unwrap().is_some());
-        // The charge must match the live keys that remain: each IndexKey is
-        // 1 (ns count) + 2 (stream len) + 1 ("s") + 2 ("k0") = 6 bytes, plus
-        // 64 for the primary node and 64 for the timestamp node.
+        // The charge covers the live keys that remain plus the history metadata
+        // for frames in surviving segments. Refreshing history scans the removed
+        // segment out of the cache.
         let remaining = (0..6)
             .filter(|i| engine.get("s", &format!("k{i}")).unwrap().is_some())
             .count();
         assert!(remaining > 0);
-        assert_eq!(
-            engine
-                .index_ram_bytes
-                .load(std::sync::atomic::Ordering::SeqCst),
-            remaining as u64 * 134
+        let used_after_retention = engine
+            .index_ram_bytes
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            used_after_retention < used_before_retention,
+            "retention must release deleted live keys and summaries"
+        );
+        assert!(used_after_retention >= remaining as u64 * 134);
+        assert!(
+            !engine
+                .scan_history_stream("s", usize::MAX)
+                .unwrap()
+                .is_empty()
         );
     }
 

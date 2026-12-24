@@ -592,6 +592,38 @@ impl FilterExpr {
     }
 }
 
+/// Combine filter operands into a balanced tree. This keeps evaluation,
+/// serialization, and drop recursion logarithmic in the number of sibling
+/// operands instead of growing a left-deep chain.
+pub(crate) fn combine_filter_exprs(mut exprs: Vec<FilterExpr>, and: bool) -> FilterExpr {
+    debug_assert!(!exprs.is_empty());
+    while exprs.len() > 1 {
+        let mut next = Vec::with_capacity(exprs.len().div_ceil(2));
+        let mut iter = exprs.into_iter();
+        while let Some(left) = iter.next() {
+            if let Some(right) = iter.next() {
+                next.push(if and {
+                    FilterExpr::And {
+                        left: Box::new(left),
+                        right: Box::new(right),
+                    }
+                } else {
+                    FilterExpr::Or {
+                        left: Box::new(left),
+                        right: Box::new(right),
+                    }
+                });
+            } else {
+                next.push(left);
+            }
+        }
+        exprs = next;
+    }
+    exprs
+        .pop()
+        .expect("combine_filter_exprs needs at least one operand")
+}
+
 impl DataValue {
     /// Serialize this data value to its DSL string representation.
     pub fn to_dsl_string(&self) -> String {

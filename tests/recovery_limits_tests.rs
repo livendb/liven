@@ -213,16 +213,16 @@ fn retention_and_deletes_clear_the_live_high_water_flag() {
     let keys: Vec<String> = (0..100_000u32).map(key).collect();
     e.append_tombstone_batch(&sname, &keys).unwrap();
 
+    // Deletes release the live-key charge. Summaries are bounded per segment
+    // (not charged per tombstone frame), so deleting the live keys brings usage
+    // back down and a new key fits again.
     let usage = e.index_usage();
     assert!(
-        !usage.high_water_reached,
-        "deletes must clear high-water: {usage:?}"
+        usage.used_bytes < usage.limit_bytes,
+        "deletes must free the budget: {usage:?}"
     );
-    assert!(usage.used_bytes < usage.high_water_bytes);
-
-    // Below the limit again, a new key is accepted.
     e.append(&sname, "after-delete", DataValue::String("z".into()), false)
-        .unwrap();
+        .expect("a new key fits after deletes free the live charge");
 }
 
 #[test]

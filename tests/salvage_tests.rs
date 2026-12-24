@@ -587,6 +587,11 @@ fn repair_mid_file_crc_keeps_later_frames_and_backs_up() {
                 .unwrap();
         }
     }
+    // A clean close writes a snapshot, which makes open deliberately cheap and
+    // defers sealed-segment corruption to read (see snapshot_tests). This test
+    // covers the full-scan path, so remove the snapshot first.
+    let _ = fs::remove_dir_all(dir.path().join("snapshots"));
+
     let segs = segment_files(dir.path());
     assert!(segs.len() >= 2, "need an inactive segment");
     let seg = segs.first().unwrap().clone();

@@ -8,12 +8,12 @@ use crate::types::{DataValue, LogPointer, Record};
 use crossbeam_skiplist::SkipMap;
 use fs2::FileExt;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
@@ -117,8 +117,10 @@ pub(crate) mod derived_index;
 pub(crate) mod footer;
 #[allow(unsafe_code)]
 pub mod key;
+mod log_reader;
 pub mod ring_buffer;
 pub(crate) mod snapshot;
+mod summary;
 pub mod timestamp_index;
 
 /// # Safety
@@ -403,6 +405,584 @@ impl FlushMetrics {
     }
 }
 
+/// Fixed-stripe table of write locks keyed by `(namespace, stream)`.
+///
+/// One stream maps to one stripe, so same-stream operations serialize.
+/// Different streams normally map to different stripes; a hash collision only
+/// adds contention and never changes correctness. A fixed array keeps
+/// acquisition allocation-free and lets whole-namespace operations take every
+/// stripe in ascending index order (a single documented lock order).
+const WRITE_LOCK_STRIPES: usize = 1024;
+
+struct WriteLockTable {
+    stripes: Vec<Mutex<()>>,
+}
+
+impl WriteLockTable {
+    fn new() -> Self {
+        Self {
+            stripes: (0..WRITE_LOCK_STRIPES).map(|_| Mutex::new(())).collect(),
+        }
+    }
+
+    fn stripe(&self, namespace: &[String], stream: &str) -> usize {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        namespace.hash(&mut hasher);
+        stream.hash(&mut hasher);
+        (hasher.finish() as usize) % self.stripes.len()
+    }
+
+    fn lock_stream(&self, namespace: &[String], stream: &str) -> std::sync::MutexGuard<'_, ()> {
+        self.stripes[self.stripe(namespace, stream)].lock().unwrap()
+    }
+
+    fn lock_all(&self) -> Vec<std::sync::MutexGuard<'_, ()>> {
+        self.stripes
+            .iter()
+            .map(|stripe| stripe.lock().unwrap())
+            .collect()
+    }
+}
+
+/// Derived in-memory lookup index for the protected authentication stream.
+///
+/// Estimated per-entry overhead for `HashMap<Arc<str>, AuthKeySet>` entries
+/// (hash table slot/control plus inline `One` variant).
+const AUTH_INDEX_MAP_ENTRY_BYTES: u64 = 80;
+/// Estimated overhead for each additional storage-key candidate in a duplicate
+/// BTreeSet beyond the first inline reference.
+const AUTH_INDEX_EXTRA_REF_BYTES: u64 = 48;
+/// Estimated overhead for `HashMap<Arc<str>, AuthIndexFields>` entries.
+const AUTH_INDEX_RECORD_ENTRY_BYTES: u64 = 64;
+/// Estimated `Arc<str>` allocation header charged once per unique string.
+const AUTH_INDEX_ARC_OVERHEAD_BYTES: u64 = 16;
+
+fn auth_string_charge(s: &str) -> u64 {
+    s.len() as u64 + AUTH_INDEX_ARC_OVERHEAD_BYTES
+}
+
+fn auth_extra_refs(len: usize) -> u64 {
+    if len > 1 {
+        (len - 1) as u64 * AUTH_INDEX_EXTRA_REF_BYTES
+    } else {
+        0
+    }
+}
+
+/// Maps the durable credential hash and the record's `key_id` field to the
+/// storage key holding the current record. The primary index and the stored
+/// record remain authoritative; lookups still read the record through the
+/// normal primary-index path and validate the decoded fields.
+///
+/// Its estimated allocation cost is included in `index_ram_bytes` and charged
+/// to the record's namespace, matching the primary/timestamp indexes.
+#[derive(Default)]
+struct AuthLookupIndex {
+    by_hash: HashMap<Arc<str>, AuthKeySet>,
+    by_key_id: HashMap<Arc<str>, AuthKeySet>,
+    by_storage_key: HashMap<Arc<str>, AuthIndexFields>,
+    charged_bytes: u64,
+}
+
+#[derive(Default)]
+struct AuthIndexFields {
+    hash: Option<Arc<str>>,
+    key_id: Option<Arc<str>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum AuthFieldKind {
+    Hash,
+    KeyId,
+}
+
+enum AuthKeySet {
+    One(Arc<str>),
+    Many(BTreeSet<Arc<str>>),
+}
+
+impl AuthKeySet {
+    fn insert(&mut self, key: Arc<str>) {
+        match self {
+            Self::One(existing) => {
+                if *existing != key {
+                    let mut set = BTreeSet::new();
+                    set.insert(std::mem::take(existing));
+                    set.insert(key);
+                    *self = Self::Many(set);
+                }
+            }
+            Self::Many(set) => {
+                set.insert(key);
+            }
+        }
+    }
+
+    /// Returns true when the set became empty.
+    fn remove(&mut self, key: &str) -> bool {
+        match self {
+            Self::One(existing) => existing.as_ref() == key,
+            Self::Many(set) => {
+                set.remove(key);
+                if set.is_empty() {
+                    true
+                } else {
+                    if set.len() == 1 {
+                        let only = set.iter().next().cloned();
+                        if let Some(only) = only {
+                            *self = Self::One(only);
+                        }
+                    }
+                    false
+                }
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Many(set) => set.len(),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    fn first(&self) -> Option<&str> {
+        match self {
+            Self::One(key) => Some(key.as_ref()),
+            Self::Many(set) => set.iter().next().map(|key| key.as_ref()),
+        }
+    }
+}
+
+type AuthFields = (Option<Arc<str>>, Option<Arc<str>>);
+
+impl AuthLookupIndex {
+    fn charged_bytes(&self) -> u64 {
+        self.charged_bytes
+    }
+
+    fn adjust_charge(&mut self, delta: i64) {
+        if delta >= 0 {
+            self.charged_bytes = self.charged_bytes.saturating_add(delta as u64);
+        } else {
+            self.charged_bytes = self.charged_bytes.saturating_sub((-delta) as u64);
+        }
+    }
+
+    fn extract_fields(value: &DataValue) -> Option<AuthFields> {
+        let DataValue::String(json) = value else {
+            return None;
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json) else {
+            return None;
+        };
+        let hash: Option<Arc<str>> = parsed
+            .get("auth_key")
+            .and_then(serde_json::Value::as_str)
+            .map(Arc::from);
+        let key_id: Option<Arc<str>> = parsed
+            .get("key_id")
+            .and_then(serde_json::Value::as_str)
+            .map(Arc::from);
+        if hash.is_none() && key_id.is_none() {
+            None
+        } else {
+            Some((hash, key_id))
+        }
+    }
+
+    fn clear(&mut self) -> i64 {
+        let delta = -(self.charged_bytes as i64);
+        self.by_hash.clear();
+        self.by_key_id.clear();
+        self.by_storage_key.clear();
+        self.charged_bytes = 0;
+        delta
+    }
+
+    fn remove_mapping(
+        map: &mut HashMap<Arc<str>, AuthKeySet>,
+        field: &str,
+        storage_key: &str,
+    ) -> i64 {
+        let Some(set) = map.get_mut(field) else {
+            return 0;
+        };
+        let before = set.len();
+        let became_empty = set.remove(storage_key);
+        let after = set.len();
+        let mut delta = auth_extra_refs(after) as i64 - auth_extra_refs(before) as i64;
+        if became_empty {
+            map.remove(field);
+            delta -= (AUTH_INDEX_MAP_ENTRY_BYTES + auth_string_charge(field)) as i64;
+        }
+        delta
+    }
+
+    fn insert_mapping(
+        map: &mut HashMap<Arc<str>, AuthKeySet>,
+        field: Arc<str>,
+        storage_key: Arc<str>,
+    ) -> (Arc<str>, i64) {
+        if let Some((existing_key, _)) = map.get_key_value(field.as_ref()) {
+            let canonical = existing_key.clone();
+            let set = map
+                .get_mut(field.as_ref())
+                .expect("auth field mapping exists");
+            let before = set.len();
+            set.insert(storage_key);
+            let after = set.len();
+            (
+                canonical,
+                auth_extra_refs(after) as i64 - auth_extra_refs(before) as i64,
+            )
+        } else {
+            let delta = (AUTH_INDEX_MAP_ENTRY_BYTES + auth_string_charge(&field)) as i64;
+            map.insert(field.clone(), AuthKeySet::One(storage_key));
+            (field, delta)
+        }
+    }
+
+    fn remove_storage_key_no_charge(&mut self, storage_key: &str) -> i64 {
+        let mut delta = 0i64;
+        if let Some(old) = self.by_storage_key.remove(storage_key) {
+            delta -= (AUTH_INDEX_RECORD_ENTRY_BYTES + auth_string_charge(storage_key)) as i64;
+            if let Some(hash) = old.hash {
+                delta += Self::remove_mapping(&mut self.by_hash, &hash, storage_key);
+            }
+            if let Some(key_id) = old.key_id {
+                delta += Self::remove_mapping(&mut self.by_key_id, &key_id, storage_key);
+            }
+        }
+        delta
+    }
+
+    fn remove_storage_key(&mut self, storage_key: &str) -> i64 {
+        let delta = self.remove_storage_key_no_charge(storage_key);
+        self.adjust_charge(delta);
+        delta
+    }
+
+    fn apply_record(&mut self, storage_key: &str, value: &DataValue, is_tombstone: bool) -> i64 {
+        let mut delta = self.remove_storage_key_no_charge(storage_key);
+        if !is_tombstone && let Some((hash, key_id)) = Self::extract_fields(value) {
+            let storage_key_arc: Arc<str> = Arc::from(storage_key);
+            let mut canonical_hash = None;
+            if let Some(hash) = hash {
+                let (canonical, mapping_delta) =
+                    Self::insert_mapping(&mut self.by_hash, hash, storage_key_arc.clone());
+                canonical_hash = Some(canonical);
+                delta += mapping_delta;
+            }
+            let mut canonical_key_id = None;
+            if let Some(key_id) = key_id {
+                let (canonical, mapping_delta) =
+                    Self::insert_mapping(&mut self.by_key_id, key_id, storage_key_arc.clone());
+                canonical_key_id = Some(canonical);
+                delta += mapping_delta;
+            }
+            delta += (AUTH_INDEX_RECORD_ENTRY_BYTES + auth_string_charge(storage_key)) as i64;
+            self.by_storage_key.insert(
+                storage_key_arc,
+                AuthIndexFields {
+                    hash: canonical_hash,
+                    key_id: canonical_key_id,
+                },
+            );
+        }
+        self.adjust_charge(delta);
+        delta
+    }
+}
+
+/// Projected auth-index charge for one flusher batch. Base facts are cached
+/// lazily; the flusher is the only writer, so they stay stable for the batch.
+#[derive(Clone)]
+struct AuthChargeOverlay {
+    base_charged: u64,
+    cleared: bool,
+    cumulative_delta: i64,
+    base_records: HashMap<Arc<str>, Option<AuthFields>>,
+    records: HashMap<Arc<str>, Option<AuthFields>>,
+    base_lens: HashMap<(AuthFieldKind, Arc<str>), usize>,
+    field_delta: HashMap<(AuthFieldKind, Arc<str>), AuthFieldChanges>,
+}
+
+#[derive(Clone, Default)]
+struct AuthFieldChanges {
+    added: HashSet<Arc<str>>,
+    removed: HashSet<Arc<str>>,
+}
+
+impl AuthChargeOverlay {
+    fn new(base_charged: u64) -> Self {
+        Self {
+            base_charged,
+            cleared: false,
+            cumulative_delta: 0,
+            base_records: HashMap::new(),
+            records: HashMap::new(),
+            base_lens: HashMap::new(),
+            field_delta: HashMap::new(),
+        }
+    }
+
+    fn ensure_record(&mut self, index: &AuthLookupIndex, storage_key: &str) {
+        let sk: Arc<str> = Arc::from(storage_key);
+        if self.records.contains_key(&sk) {
+            return;
+        }
+        let base = if self.cleared {
+            None
+        } else {
+            index
+                .by_storage_key
+                .get(storage_key)
+                .map(|fields| (fields.hash.clone(), fields.key_id.clone()))
+        };
+        self.base_records.insert(sk.clone(), base.clone());
+        self.records.insert(sk, base);
+    }
+
+    fn base_len(
+        &mut self,
+        index: &AuthLookupIndex,
+        kind: AuthFieldKind,
+        field: &Arc<str>,
+    ) -> usize {
+        let key = (kind, field.clone());
+        if let Some(&len) = self.base_lens.get(&key) {
+            return len;
+        }
+        let len = if self.cleared {
+            0
+        } else {
+            match kind {
+                AuthFieldKind::Hash => index
+                    .by_hash
+                    .get(field.as_ref())
+                    .map(AuthKeySet::len)
+                    .unwrap_or(0),
+                AuthFieldKind::KeyId => index
+                    .by_key_id
+                    .get(field.as_ref())
+                    .map(AuthKeySet::len)
+                    .unwrap_or(0),
+            }
+        };
+        self.base_lens.insert(key, len);
+        len
+    }
+
+    fn base_contains(&self, storage_key: &Arc<str>, kind: AuthFieldKind, field: &Arc<str>) -> bool {
+        if self.cleared {
+            return false;
+        }
+        self.base_records
+            .get(storage_key)
+            .and_then(|record| record.as_ref())
+            .is_some_and(|(hash, key_id)| match kind {
+                AuthFieldKind::Hash => hash
+                    .as_ref()
+                    .is_some_and(|existing| existing.as_ref() == field.as_ref()),
+                AuthFieldKind::KeyId => key_id
+                    .as_ref()
+                    .is_some_and(|existing| existing.as_ref() == field.as_ref()),
+            })
+    }
+
+    fn current_len(
+        &mut self,
+        index: &AuthLookupIndex,
+        kind: AuthFieldKind,
+        field: &Arc<str>,
+    ) -> usize {
+        let base = self.base_len(index, kind, field);
+        let key = (kind, field.clone());
+        let changes = self.field_delta.get(&key);
+        let added = changes.map(|c| c.added.len()).unwrap_or(0);
+        let removed = changes.map(|c| c.removed.len()).unwrap_or(0);
+        base.saturating_add(added).saturating_sub(removed)
+    }
+
+    fn current_contains(
+        &self,
+        storage_key: &Arc<str>,
+        kind: AuthFieldKind,
+        field: &Arc<str>,
+    ) -> bool {
+        let base = self.base_contains(storage_key, kind, field);
+        if let Some(changes) = self.field_delta.get(&(kind, field.clone())) {
+            if changes.added.contains(storage_key) {
+                return true;
+            }
+            if changes.removed.contains(storage_key) {
+                return false;
+            }
+        }
+        base
+    }
+
+    fn removal_field_delta(current_len: usize, field: &str) -> i64 {
+        if current_len == 0 {
+            0
+        } else if current_len == 1 {
+            -((AUTH_INDEX_MAP_ENTRY_BYTES + auth_string_charge(field)) as i64)
+        } else {
+            -(AUTH_INDEX_EXTRA_REF_BYTES as i64)
+        }
+    }
+
+    fn addition_field_delta(current_len: usize, field: &str) -> i64 {
+        if current_len == 0 {
+            (AUTH_INDEX_MAP_ENTRY_BYTES + auth_string_charge(field)) as i64
+        } else {
+            AUTH_INDEX_EXTRA_REF_BYTES as i64
+        }
+    }
+
+    fn compute_delta(
+        &mut self,
+        index: &AuthLookupIndex,
+        storage_key: &str,
+        new_fields: Option<AuthFields>,
+    ) -> i64 {
+        self.ensure_record(index, storage_key);
+        let sk: Arc<str> = Arc::from(storage_key);
+        let old_fields = self.records.get(&sk).cloned().unwrap_or(None);
+        let mut delta = 0i64;
+        let mut old_hash = None;
+        let mut old_key_id = None;
+        if let Some((old_hash_value, old_key_id_value)) = old_fields {
+            delta -= (AUTH_INDEX_RECORD_ENTRY_BYTES + auth_string_charge(storage_key)) as i64;
+            if let Some(hash) = old_hash_value {
+                let len = self.current_len(index, AuthFieldKind::Hash, &hash);
+                delta += Self::removal_field_delta(len, &hash);
+                old_hash = Some(hash);
+            }
+            if let Some(key_id) = old_key_id_value {
+                let len = self.current_len(index, AuthFieldKind::KeyId, &key_id);
+                delta += Self::removal_field_delta(len, &key_id);
+                old_key_id = Some(key_id);
+            }
+        }
+        if let Some((hash, key_id)) = new_fields {
+            delta += (AUTH_INDEX_RECORD_ENTRY_BYTES + auth_string_charge(storage_key)) as i64;
+            if let Some(hash) = hash {
+                let mut len = self.current_len(index, AuthFieldKind::Hash, &hash);
+                if old_hash
+                    .as_ref()
+                    .is_some_and(|old| old.as_ref() == hash.as_ref())
+                {
+                    len = len.saturating_sub(1);
+                }
+                delta += Self::addition_field_delta(len, &hash);
+            }
+            if let Some(key_id) = key_id {
+                let mut len = self.current_len(index, AuthFieldKind::KeyId, &key_id);
+                if old_key_id
+                    .as_ref()
+                    .is_some_and(|old| old.as_ref() == key_id.as_ref())
+                {
+                    len = len.saturating_sub(1);
+                }
+                delta += Self::addition_field_delta(len, &key_id);
+            }
+        }
+        delta
+    }
+
+    fn note_remove(&mut self, storage_key: &Arc<str>, kind: AuthFieldKind, field: &Arc<str>) {
+        let base_contains = self.base_contains(storage_key, kind, field);
+        let key = (kind, field.clone());
+        let empty = {
+            let entry = self.field_delta.entry(key.clone()).or_default();
+            if entry.added.remove(storage_key) {
+                // Pending insertion cancelled.
+            } else if base_contains {
+                entry.removed.insert(storage_key.clone());
+            }
+            entry.added.is_empty() && entry.removed.is_empty()
+        };
+        if empty {
+            self.field_delta.remove(&key);
+        }
+    }
+
+    fn note_add(&mut self, storage_key: &Arc<str>, kind: AuthFieldKind, field: &Arc<str>) {
+        if self.current_contains(storage_key, kind, field) {
+            return;
+        }
+        let base_contains = self.base_contains(storage_key, kind, field);
+        let key = (kind, field.clone());
+        let empty = {
+            let entry = self.field_delta.entry(key.clone()).or_default();
+            if base_contains && entry.removed.remove(storage_key) {
+                // Restored to the base membership.
+            } else {
+                entry.added.insert(storage_key.clone());
+            }
+            entry.added.is_empty() && entry.removed.is_empty()
+        };
+        if empty {
+            self.field_delta.remove(&key);
+        }
+    }
+
+    fn commit_apply(&mut self, storage_key: &str, new_fields: Option<AuthFields>, delta: i64) {
+        let sk: Arc<str> = Arc::from(storage_key);
+        let old_fields = self.records.get(&sk).cloned().unwrap_or(None);
+        if let Some((old_hash, old_key_id)) = old_fields {
+            if let Some(hash) = old_hash {
+                self.note_remove(&sk, AuthFieldKind::Hash, &hash);
+            }
+            if let Some(key_id) = old_key_id {
+                self.note_remove(&sk, AuthFieldKind::KeyId, &key_id);
+            }
+        }
+        if let Some((hash, key_id)) = new_fields {
+            if let Some(ref hash) = hash {
+                self.note_add(&sk, AuthFieldKind::Hash, hash);
+            }
+            if let Some(ref key_id) = key_id {
+                self.note_add(&sk, AuthFieldKind::KeyId, key_id);
+            }
+            self.records.insert(sk, Some((hash, key_id)));
+        } else {
+            self.records.insert(sk, None);
+        }
+        self.cumulative_delta += delta;
+    }
+
+    fn clear_delta(&mut self) -> i64 {
+        let current = self.base_charged as i64 + self.cumulative_delta;
+        let delta = -current;
+        self.cleared = true;
+        self.base_records.clear();
+        self.records.clear();
+        self.base_lens.clear();
+        self.field_delta.clear();
+        self.cumulative_delta = -(self.base_charged as i64);
+        delta
+    }
+}
+
+fn adjust_signed_charge(counter: &AtomicU64, delta: i64) {
+    if delta >= 0 {
+        counter.fetch_add(delta as u64, Ordering::SeqCst);
+    } else {
+        counter.fetch_sub((-delta) as u64, Ordering::SeqCst);
+    }
+}
+
+fn is_auth_stream_key(key: &IndexKey) -> bool {
+    key.decode_stream().is_some_and(|(namespace, stream)| {
+        namespace.is_empty() && stream == crate::security::AUTH_SYSTEM_STREAM
+    })
+}
+
 pub struct StorageEngine {
     data_dir: PathBuf,
     /// Exclusive advisory lock on `<data_dir>/LOCK`, held for the engine's
@@ -416,7 +996,7 @@ pub struct StorageEngine {
     active_size: Arc<Mutex<u64>>,
     pub(crate) skipmap: Arc<SkipMap<IndexKey, LogPointer>>,
     broadcast_tx: broadcast::Sender<Record>,
-    file_handles: Arc<Mutex<HashMap<u64, Arc<File>>>>,
+    file_handles: Arc<RwLock<HashMap<u64, Arc<File>>>>,
     ring_buffer: ring_buffer::LogRingBuffer,
     #[allow(dead_code)]
     sync_mode: String,
@@ -439,6 +1019,10 @@ pub struct StorageEngine {
     ns_quota: Arc<AtomicU64>,
     max_fds: usize,
     max_index_ram_bytes: u64,
+    /// Estimated memory of the in-memory index structures: primary skipmap
+    /// entries, timestamp-index entries, the derived authentication lookup
+    /// index, history summaries and retained or reserved memory graphs. Bounded globally by
+    /// `max_index_ram_bytes` and per namespace by `namespace_index_ram_bytes`.
     pub index_ram_bytes: Arc<AtomicU64>,
     /// Percentage of `max_index_ram_bytes` at which the high-water metric flips.
     pub index_high_water_percent: AtomicU8,
@@ -447,14 +1031,27 @@ pub struct StorageEngine {
     flush_fsyncs: Arc<AtomicU64>,
     flush_batches: Arc<AtomicU64>,
     flush_entries: Arc<AtomicU64>,
-    pub(crate) streams_set: Arc<Mutex<HashSet<IndexKey>>>,
+    /// Enqueued look entries not yet processed by the flusher.
+    pending_flush_entries: Arc<AtomicU64>,
+    /// Unix milliseconds of the last commit-queue progress (enqueue when the
+    /// queue was empty, or batch completion).
+    last_flush_progress_ms: Arc<AtomicU64>,
+    streams_set: Arc<Mutex<StreamRegistry>>,
+    // Raw writers need not hold a stream stripe. Order admission through
+    // enqueue against drops through acknowledgement so a slot cannot be
+    // reused while an earlier admission can still enqueue a recreation.
+    // The flusher never acquires this guard.
+    stream_admission: RwLock<()>,
     /// Keys with an in-flight `insert` that has been enqueued but not yet
     /// acknowledged. Used to preserve insert uniqueness after the executor
-    /// releases `write_lock` before the ack wait.
+    /// releases the per-stream write lock before the ack wait.
     pending_inserts: Arc<Mutex<HashSet<IndexKey>>>,
     /// Serializes compaction and retention, which both rewrite/delete inactive
     /// segments and move index pointers.
     maintenance_lock: Arc<Mutex<()>>,
+    /// True while compaction's pointer-swap loop is replacing index entries.
+    /// Readers that briefly see a missing key consult this before retrying.
+    compaction_swapping: AtomicBool,
     /// Hot-backup reader/writer lock. A backup holds the read side for the whole
     /// copy; compaction and retention take the write side only around the step
     /// that unlinks segments.
@@ -483,15 +1080,27 @@ pub struct StorageEngine {
     /// Dedicated monotonic counter for segment file IDs.
     /// Incremented on each segment rollover, independent of the sequence ID.
     pub segment_id_counter: Arc<AtomicU64>,
-    /// Serialises operations that do a read-check-then-write.
-    /// Held by Insert, InsertBatch, Update, DeleteKey, Empty, Drop,
-    /// PipelineUpdate and PipelineDelete. Upsert and UpsertBatch do **not**
-    /// take it: they are last-writer-wins and replace a key with a single
-    /// active frame. All writers still serialise on the flusher thread and the
-    /// `active_file` mutex, so writes are globally ordered regardless.
-    pub write_lock: Arc<Mutex<()>>,
+    /// Per-`(namespace, stream)` write locks for read-check-then-write
+    /// operations. Held by Insert, InsertBatch, Update, DeleteKey, Empty,
+    /// Drop, PipelineUpdate, PipelineDelete and `insert_ns`. Upsert,
+    /// UpsertBatch and Replace do **not** take it: they are last-writer-wins
+    /// and replace a key with a single active frame. All writers still
+    /// serialize on the flusher thread and the `active_file` mutex, so writes
+    /// remain globally ordered on disk regardless.
+    ///
+    /// Lock order: a single stream lock, or every stripe in ascending index
+    /// order for whole-tenant purge. Never acquire a stream lock while holding
+    /// another stream lock.
+    write_locks: WriteLockTable,
     pub(crate) timestamp_indexes:
         Arc<Mutex<HashMap<IndexKey, Arc<timestamp_index::TimestampIndex>>>>,
+    auth_lookup_index: Arc<Mutex<AuthLookupIndex>>,
+    /// Per-segment history metadata (all frames, including superseded versions and
+    /// tombstones), keyed by segment id. Rebuilt on startup/lazily when a segment
+    /// file is new, changed or missing from the cache.
+    history_segments: Arc<RwLock<HashMap<u64, SegmentHistoryMeta>>>,
+    // Only one temporary summary per engine. Other readers scan without pruning.
+    history_build: Mutex<()>,
     /// Highest log sequence applied to derived indexes.
     derived_watermark: Arc<AtomicU64>,
     /// Exact per-namespace index-RAM counters. Looked up once per handle/write so
@@ -549,8 +1158,8 @@ pub struct StorageEngine {
     /// Used to seed the rollover counter without ever entering the reserved
     /// compaction range.
     max_normal_segment_id: u64,
-    /// Highest segment ID observed across both ranges. Used only to seed the
-    /// compaction counter so a leftover compacted file is never reused.
+    /// Highest segment ID observed at recovery. Seeds the compaction counter
+    /// and distinguishes new compaction outputs from recovered files.
     max_segment_id: u64,
     /// Phase 2 integrity manifest and anchors. `None` when disabled.
     integrity: Option<Arc<Integrity>>,
@@ -571,6 +1180,46 @@ pub struct StorageEngine {
     snapshot_requested: Arc<AtomicBool>,
     /// Watermark of the snapshot loaded during this open, if any.
     loaded_snapshot_watermark: Option<u64>,
+    /// Highest watermark of any snapshot loaded or successfully written. Used
+    /// by clean shutdown to avoid rewriting an unchanged cut.
+    last_snapshot_watermark: Arc<AtomicU64>,
+    /// Periodic snapshot worker (if configured).
+    snapshot_worker: Mutex<Option<SnapshotWorker>>,
+    /// False for offline repair engines, which must not write snapshots.
+    shutdown_snapshot_allowed: bool,
+}
+
+struct SnapshotWorker {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+// Admission reserves a namespace slot before a write is validated or queued.
+// Only the flusher (or recovery) can make that registration snapshot-visible.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Registration {
+    Admitted,
+    Committed,
+}
+
+type StreamRegistry = HashMap<IndexKey, Registration>;
+
+/// Everything a periodic or explicit snapshot write needs, cloned so the
+/// background thread does not need an `Arc<StorageEngine>`.
+#[derive(Clone)]
+struct SnapshotWriter {
+    data_dir: PathBuf,
+    maintenance_lock: Arc<Mutex<()>>,
+    active_file: Arc<Mutex<Option<File>>>,
+    active_segment_id: Arc<AtomicU64>,
+    current_sequence_id: Arc<AtomicU64>,
+    streams: Arc<Mutex<StreamRegistry>>,
+    skipmap: Arc<SkipMap<IndexKey, LogPointer>>,
+    history_segments: Arc<RwLock<HashMap<u64, SegmentHistoryMeta>>>,
+    integrity: Option<Arc<Integrity>>,
+    encryption_mode: EncryptionMode,
+    cipher: Option<Arc<dyn Cipher>>,
+    last_snapshot_watermark: Arc<AtomicU64>,
 }
 
 use std::cell::RefCell;
@@ -582,6 +1231,148 @@ use std::cell::RefCell;
 struct FooterState {
     enabled: bool,
     entries: Vec<footer::FooterEntry>,
+}
+
+/// Per-segment history summary and segment metadata. The summary is optional:
+/// sealed segments with no snapshot summary (v2 snapshot, no snapshot, after
+/// compaction/retention) and an existing active segment get one built lazily on
+/// the first history query. `first_seq`/`last_seq`/`file_len` describe the
+/// segment at the snapshot cut and are used by snapshot v3's segment list.
+struct SegmentHistoryMeta {
+    file_len: u64,
+    first_seq: Option<u64>,
+    last_seq: Option<u64>,
+    summary: Option<summary::SegmentSummary>,
+    charged_bytes: u64,
+}
+
+impl SegmentHistoryMeta {
+    fn new(file_len: u64) -> Self {
+        Self {
+            file_len,
+            first_seq: None,
+            last_seq: None,
+            summary: None,
+            charged_bytes: 0,
+        }
+    }
+
+    fn set_summary(&mut self, summary: summary::SegmentSummary) -> i64 {
+        let old = self.charged_bytes as i64;
+        self.charged_bytes = summary.charged_bytes();
+        self.summary = Some(summary);
+        self.charged_bytes as i64 - old
+    }
+
+    fn take_summary(&mut self) -> u64 {
+        let old = self.charged_bytes;
+        self.charged_bytes = 0;
+        self.summary = None;
+        old
+    }
+}
+
+fn adjust_history_charge(index_ram_bytes: &Arc<AtomicU64>, delta: i64) {
+    if delta > 0 {
+        index_ram_bytes.fetch_add(delta as u64, Ordering::SeqCst);
+    } else if delta < 0 {
+        let _ = index_ram_bytes.try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+            Some(value.saturating_sub((-delta) as u64))
+        });
+    }
+}
+
+// Like retained segment summaries, lazy candidates span namespaces and
+// charge only the global index counter. A failed or stale scan rolls back.
+struct SummaryReservation<'a> {
+    engine: &'a StorageEngine,
+    bytes: u64,
+}
+
+impl SummaryReservation<'_> {
+    fn grow(&mut self, added: u64) -> bool {
+        if added == 0 {
+            return true;
+        }
+        // Respect headroom promised to an in-flight batch. Optional growth
+        // must not queue the scan behind an fsync for every new Bloom layer.
+        let Ok(_barrier) = self.engine.active_file.try_lock() else {
+            return false;
+        };
+        let reserved =
+            self.engine
+                .index_ram_bytes
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+                    used.checked_add(added).filter(|&total| {
+                        total <= self.engine.max_index_ram_bytes && total <= i64::MAX as u64
+                    })
+                });
+        if reserved.is_err() {
+            return false;
+        }
+        self.bytes += added;
+        true
+    }
+}
+
+impl Drop for SummaryReservation<'_> {
+    fn drop(&mut self) {
+        self.engine
+            .index_ram_bytes
+            .fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
+/// Update a newly appended active-segment frame in its summary. If the segment
+/// already has a summary it is updated incrementally; if the summary is
+/// missing (an active segment opened without a snapshot summary) it is left
+/// missing so the first history query builds it from the whole segment, never
+/// from a partial tail.
+fn record_summary_frame(
+    headroom: &mut u64,
+    history_segments: &Arc<RwLock<HashMap<u64, SegmentHistoryMeta>>>,
+    index_ram_bytes: &Arc<AtomicU64>,
+    pointer: LogPointer,
+    index_key: &IndexKey,
+    stream_prefix: &IndexKey,
+) {
+    let LogPointer {
+        segment_id,
+        timestamp,
+        seq_id,
+        ..
+    } = pointer;
+    let mut map = history_segments.write().unwrap();
+    let entry = map
+        .entry(segment_id)
+        .or_insert_with(|| SegmentHistoryMeta::new(0));
+    entry.first_seq = Some(entry.first_seq.map_or(seq_id, |s| s.min(seq_id)));
+    entry.last_seq = Some(entry.last_seq.map_or(seq_id, |s| s.max(seq_id)));
+    let delta = if let Some(summary) = entry.summary.as_mut() {
+        let added = summary.insert_frame(index_key, stream_prefix, timestamp);
+        entry.charged_bytes = entry.charged_bytes.saturating_add(added);
+        added as i64
+    } else if entry.first_seq == Some(seq_id) {
+        // First frame in a brand-new segment (the map entry was absent before
+        // this call): create an empty summary and include this frame.
+        let mut summary = summary::SegmentSummary::new();
+        summary.insert_frame(index_key, stream_prefix, timestamp);
+        entry.set_summary(summary)
+    } else {
+        0
+    };
+    if delta > 0 {
+        // An optional Bloom layer must not consume a reservation or space
+        // already promised to the rest of the batch. Never keep a partial
+        // summary: a missing one means the segment must be scanned.
+        if delta as u64 > *headroom {
+            let previous = entry.take_summary() - delta as u64;
+            adjust_history_charge(index_ram_bytes, -(previous as i64));
+        } else {
+            *headroom -= delta as u64;
+            adjust_history_charge(index_ram_bytes, delta);
+        }
+    }
 }
 
 thread_local! {
@@ -730,6 +1521,7 @@ pub struct StorageOptions {
     commit_drain_window_us: u64,
     commit_max_batch_size: usize,
     format_version: u8,
+    snapshot_interval_secs: u64,
     encryption_mode: EncryptionMode,
     encrypt_metadata: bool,
     scan_threads: usize,
@@ -740,6 +1532,7 @@ pub struct StorageOptions {
     sync_mode: String,
     integrity: IntegrityOptions,
     backup_root: Option<PathBuf>,
+    shutdown_snapshot: bool,
 }
 
 impl std::fmt::Debug for StorageOptions {
@@ -773,6 +1566,7 @@ impl StorageOptions {
             commit_drain_window_us: 5_000,
             commit_max_batch_size: 2_048,
             format_version: 2,
+            snapshot_interval_secs: 600,
             encryption_mode: EncryptionMode::Off,
             encrypt_metadata: false,
             scan_threads: 0,
@@ -781,6 +1575,7 @@ impl StorageOptions {
             sync_mode: "always".to_string(),
             integrity: IntegrityOptions::default(),
             backup_root: None,
+            shutdown_snapshot: true,
         }
     }
 
@@ -868,6 +1663,14 @@ impl StorageOptions {
         self
     }
 
+    /// How often the periodic snapshot thread writes a snapshot, in seconds.
+    /// `0` disables the periodic thread (rollover/compaction/retention and
+    /// clean shutdown still write snapshots). Default: 600.
+    pub fn snapshot_interval_secs(mut self, secs: u64) -> Self {
+        self.snapshot_interval_secs = secs;
+        self
+    }
+
     /// Select whether new writes are encrypted. `Off` (the default) still
     /// decrypts existing `0x08` frames when a [`cipher`](Self::cipher) is set.
     pub fn encryption_mode(mut self, mode: EncryptionMode) -> Self {
@@ -911,6 +1714,14 @@ impl StorageOptions {
         self
     }
 
+    /// Internal: suppress the best-effort snapshot on clean shutdown. Used by
+    /// restore's strict verification open, which must not leave a snapshot
+    /// cache in the restored directory.
+    pub(crate) fn shutdown_snapshot(mut self, enabled: bool) -> Self {
+        self.shutdown_snapshot = enabled;
+        self
+    }
+
     /// **Benchmark/test only.** `"always"` (the only durable setting) fsyncs
     /// before acknowledging; any other value skips the per-batch `sync_data` and
     /// must never be used outside `cargo bench`/tests.
@@ -934,6 +1745,7 @@ impl StorageOptions {
             self.commit_drain_window_us,
             self.commit_max_batch_size,
             self.format_version,
+            self.snapshot_interval_secs,
             self.encryption_mode,
             self.encrypt_metadata,
             self.scan_threads,
@@ -959,6 +1771,7 @@ impl StorageOptions {
             Ordering::SeqCst,
         );
         engine.backup_root = self.backup_root;
+        engine.shutdown_snapshot_allowed = self.shutdown_snapshot;
         // Catch up the backup shred ledger (a crash may have hit between a shred
         // and its ledger write). Never blocks startup: the backup root may be on
         // storage that is not mounted yet.
@@ -966,6 +1779,294 @@ impl StorageOptions {
             warn!("could not sync the backup shred ledger: {e}");
         }
         Ok(engine)
+    }
+}
+
+fn referenced_snapshot_ids(
+    primary: &[(IndexKey, LogPointer)],
+    timestamps: &snapshot::StreamTimestamps,
+) -> std::collections::BTreeSet<u64> {
+    let mut ids = std::collections::BTreeSet::new();
+    for (_, pointer) in primary {
+        ids.insert(pointer.segment_id);
+    }
+    for (_, entries) in timestamps {
+        for (_, _, pointer) in entries {
+            ids.insert(pointer.segment_id);
+        }
+    }
+    ids
+}
+
+fn snapshot_segment_set_hash_for(
+    data_dir: &Path,
+    integrity: Option<&Integrity>,
+    ids: &std::collections::BTreeSet<u64>,
+) -> crate::error::Result<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new();
+    for id in ids {
+        let path = data_dir.join(format!("{id:020}.liven"));
+        let len = match fs::metadata(&path) {
+            Ok(meta) => meta.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(LivenError::Integrity(format!(
+                    "snapshot references missing segment {id}"
+                )));
+            }
+            Err(e) => return Err(LivenError::Io(e)),
+        };
+        let content_hash = integrity
+            .and_then(|integrity| integrity.latest_sealed(*id))
+            .map_or([0u8; 32], |(_, hash)| hash);
+        hasher.update(&id.to_be_bytes());
+        hasher.update(&len.to_be_bytes());
+        hasher.update(&content_hash);
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
+fn build_snapshot_sealed_segments(
+    data_dir: &Path,
+    active_id: u64,
+    history_segments: &Arc<RwLock<HashMap<u64, SegmentHistoryMeta>>>,
+    integrity: Option<&Integrity>,
+) -> crate::error::Result<Vec<snapshot::SnapshotSegment>> {
+    let meta_map = history_segments.read().unwrap();
+    let mut files = Vec::new();
+    for entry in fs::read_dir(data_dir).map_err(LivenError::Io)? {
+        let entry = entry.map_err(LivenError::Io)?;
+        let path = entry.path();
+        if path.is_file()
+            && path.extension().and_then(|s| s.to_str()) == Some("liven")
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            && let Ok(id) = stem.parse::<u64>()
+        {
+            files.push((id, path));
+        }
+    }
+    files.sort_by_key(|(id, _)| *id);
+    let sealed_ranges = integrity.map(|i| i.sealed_ranges());
+    let mut out = Vec::new();
+    for (id, path) in files {
+        if id == active_id {
+            continue;
+        }
+        let file_len = match fs::metadata(&path) {
+            Ok(meta) => meta.len(),
+            Err(_) => continue,
+        };
+        let meta = meta_map.get(&id);
+        let first_seq = meta
+            .and_then(|m| m.first_seq)
+            .or_else(|| log_reader::first_seq_in_segment_file(&path, id));
+        let last_seq = meta.and_then(|m| m.last_seq).or_else(|| {
+            sealed_ranges
+                .as_ref()
+                .and_then(|ranges| ranges.get(&id).copied().flatten())
+        });
+        let (Some(first_seq), Some(last_seq)) = (first_seq, last_seq) else {
+            continue;
+        };
+        out.push(snapshot::SnapshotSegment {
+            id,
+            file_len,
+            first_seq,
+            last_seq,
+            compacted: id >= COMPACTION_ID_BASE,
+            summary: meta.and_then(|m| m.summary.clone()),
+        });
+    }
+    Ok(out)
+}
+
+/// Discovery needs only the watermark. Recovery still validates the entire
+/// snapshot in `load_snapshot_file` before trusting any payload data.
+fn snapshot_candidate(entry: std::io::Result<fs::DirEntry>) -> Option<(u64, PathBuf)> {
+    let path = entry.ok()?.path();
+    if path.extension().and_then(|s| s.to_str()) != Some("snap") {
+        return None;
+    }
+    let file = File::open(&path).ok()?;
+    let mut header_buf = [0u8; snapshot::SNAPSHOT_HEADER_LEN];
+    file.read_exact_at(&mut header_buf, 0).ok()?;
+    let header = snapshot::SnapshotHeader::decode(&header_buf).ok()?;
+    Some((header.watermark, path))
+}
+
+impl SnapshotWriter {
+    fn snapshots_dir(&self) -> PathBuf {
+        self.data_dir.join("snapshots")
+    }
+
+    fn write_snapshot(&self) -> crate::error::Result<Option<PathBuf>> {
+        // Block compaction/retention pointer swaps. Ordinary writes do not take
+        // this lock, so they continue while the index is iterated.
+        let _maintenance = self.maintenance_lock.lock().unwrap();
+        // Brief barrier: the flusher holds `active_file` for a whole batch and
+        // publishes `current_sequence_id` only after every frame in the batch is
+        // indexed and acknowledged. Reading both under the lock gives a cut
+        // below which everything is durable and already in the index.
+        #[cfg(feature = "test-hooks")]
+        let hold_barrier = std::env::var_os("LIVEN_SNAPSHOT_HOLD_BARRIER").is_some();
+        #[cfg(not(feature = "test-hooks"))]
+        let hold_barrier = false;
+        let barrier_guard = self.active_file.lock().unwrap();
+        let active_id = self.active_segment_id.load(Ordering::SeqCst);
+        let active_offset = barrier_guard
+            .as_ref()
+            .and_then(|file| file.metadata().ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let cut = self.current_sequence_id.load(Ordering::SeqCst);
+        // A drop has no live primary key to consult after the cut. Freeze
+        // membership here, before later commits can remove or recreate it.
+        let mut streams: Vec<_> = self
+            .streams
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, state)| **state == Registration::Committed)
+            .map(|(prefix, _)| prefix.clone())
+            .collect();
+        if !hold_barrier {
+            drop(barrier_guard);
+            #[cfg(test)]
+            if let Some(after_cut) = stream_registry_tests::AFTER_CUT.take() {
+                after_cut();
+            }
+        }
+        let watermark = cut.saturating_sub(1);
+        let mut primary = Vec::new();
+        let mut highest_timestamp = 0i64;
+        // Iterate without the barrier. Entries at or below the cut are captured
+        // as they were at the cut; concurrent writes have a higher seq and are
+        // excluded here, then applied by tail replay.
+        for entry in self.skipmap.iter() {
+            let pointer = *entry.value();
+            if pointer.seq_id > watermark {
+                continue;
+            }
+            highest_timestamp = highest_timestamp.max(pointer.timestamp);
+            primary.push((entry.key().clone(), pointer));
+        }
+        // Even an empty cut must supersede older registrations after the last
+        // drop or tenant purge: compaction can remove the corresponding frames.
+        if watermark == 0 && primary.is_empty() && streams.is_empty() {
+            return Ok(None);
+        }
+        let timestamps: snapshot::StreamTimestamps = Vec::new();
+        primary.sort_by(|a, b| a.0.cmp(&b.0));
+        streams.sort_unstable();
+        let mut ids = referenced_snapshot_ids(&primary, &timestamps);
+        // The active segment keeps accepting appends, so its length is not part
+        // of the immutable segment-set hash. Only its existence is checked.
+        ids.remove(&active_id);
+        let segment_set_hash =
+            snapshot_segment_set_hash_for(&self.data_dir, self.integrity.as_deref(), &ids)?;
+        let created_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let sealed_segments = build_snapshot_sealed_segments(
+            &self.data_dir,
+            active_id,
+            &self.history_segments,
+            self.integrity.as_deref(),
+        )?;
+        let data = snapshot::SnapshotData {
+            version: snapshot::SNAPSHOT_VERSION,
+            watermark,
+            active_id,
+            active_offset,
+            created_ms,
+            highest_timestamp,
+            segment_set_hash,
+            primary,
+            streams,
+            timestamps,
+            sealed_segments,
+        };
+        let plain = snapshot::encode_payload(&data);
+        let plain_len = plain.len();
+        let mut flags = 0u8;
+        let mut suite = 0u8;
+        let mut payload = plain;
+        if self.encryption_mode.encrypts_writes()
+            && let Some(cipher) = self.cipher.as_deref()
+        {
+            flags = snapshot::SNAPSHOT_FLAG_ENCRYPTED;
+            suite = 1;
+            // `Cipher::encrypt` binds the AAD payload_len to the metadata plus
+            // the full encrypted envelope (prefix + plaintext + tag).
+            let envelope_len = ENVELOPE_PREFIX_LEN + plain_len + AEAD_TAG_LEN;
+            let aad = AadContext {
+                seq_id: watermark,
+                timestamp: created_ms,
+                type_tag: 0,
+                flags,
+                payload_len: (segment_set_hash.len() + envelope_len) as u32,
+                metadata: &segment_set_hash,
+            };
+            payload = cipher.encrypt("liven/snapshot", &aad, &payload)?;
+        }
+        let header = snapshot::SnapshotHeader {
+            version: snapshot::SNAPSHOT_VERSION,
+            flags,
+            suite,
+            watermark,
+            created_ms,
+            highest_timestamp,
+            segment_set_hash,
+            payload_len: payload.len() as u32,
+            payload_crc32: 0,
+            payload_hash: *blake3::hash(&payload).as_bytes(),
+        };
+        let mut file = Vec::with_capacity(snapshot::SNAPSHOT_HEADER_LEN + payload.len());
+        file.extend_from_slice(&header.encode());
+        file.extend_from_slice(&payload);
+        let file_hash = *blake3::hash(&file).as_bytes();
+
+        let dir = self.snapshots_dir();
+        fs::create_dir_all(&dir).map_err(LivenError::Io)?;
+        let path = dir.join(format!("index-{watermark:020}.snap"));
+        let tmp = dir.join(format!(".index-{watermark:020}.tmp.{}", std::process::id()));
+        {
+            let mut out = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp)
+                .map_err(LivenError::Io)?;
+            out.write_all(&file).map_err(LivenError::Io)?;
+            out.sync_all().map_err(LivenError::Io)?;
+        }
+        fs::rename(&tmp, &path).map_err(LivenError::Io)?;
+        sync_data_dir(&dir).map_err(LivenError::Io)?;
+        if let Some(integrity) = &self.integrity {
+            integrity.append_snapshot(watermark, file_hash)?;
+        }
+        self.last_snapshot_watermark
+            .store(watermark, Ordering::SeqCst);
+        self.prune_snapshots(&path);
+        info!(
+            "wrote integrity snapshot {} (watermark {watermark})",
+            path.display()
+        );
+        Ok(Some(path))
+    }
+
+    fn prune_snapshots(&self, keep: &Path) {
+        let dir = self.snapshots_dir();
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return;
+        };
+        let mut snapshots: Vec<_> = entries.filter_map(snapshot_candidate).collect();
+        snapshots.sort_by_key(|(watermark, _)| std::cmp::Reverse(*watermark));
+        for (_, path) in snapshots.into_iter().skip(2) {
+            if path != keep {
+                let _ = fs::remove_file(path);
+            }
+        }
     }
 }
 
@@ -1086,6 +2187,7 @@ impl StorageEngine {
             commit_drain_window_us,
             commit_max_batch_size,
             format_version,
+            600,
             EncryptionMode::Off,
             false,
             0,
@@ -1112,6 +2214,7 @@ impl StorageEngine {
         commit_drain_window_us: u64,
         commit_max_batch_size: usize,
         format_version: u8,
+        snapshot_interval_secs: u64,
         encryption_mode: EncryptionMode,
         encrypt_metadata: bool,
         scan_threads: usize,
@@ -1154,31 +2257,37 @@ impl StorageEngine {
         let active_file = Arc::new(Mutex::new(None));
         let active_size = Arc::new(Mutex::new(0));
         let skipmap = Arc::new(SkipMap::new());
-        let file_handles = Arc::new(Mutex::new(HashMap::new()));
+        let file_handles = Arc::new(RwLock::new(HashMap::new()));
         let is_running = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         let (tx, rx) = std::sync::mpsc::sync_channel(2048);
-        let ring_buffer = ring_buffer::LogRingBuffer::new(tx);
+        let pending_flush_entries = Arc::new(AtomicU64::new(0));
+        let last_flush_progress_ms = Arc::new(AtomicU64::new(ring_buffer::now_ms_u64()));
+        let ring_buffer = ring_buffer::LogRingBuffer::new(
+            tx,
+            pending_flush_entries.clone(),
+            last_flush_progress_ms.clone(),
+        );
 
         let index_ram_bytes = Arc::new(AtomicU64::new(0));
         let index_high_water_reached = Arc::new(AtomicBool::new(false));
         let flush_fsyncs = Arc::new(AtomicU64::new(0));
         let flush_batches = Arc::new(AtomicU64::new(0));
         let flush_entries = Arc::new(AtomicU64::new(0));
-        let streams_set = Arc::new(Mutex::new(HashSet::new()));
+        let streams_set = Arc::new(Mutex::new(StreamRegistry::new()));
         let pending_inserts = Arc::new(Mutex::new(HashSet::new()));
         let maintenance_lock = Arc::new(Mutex::new(()));
         let backup_lock = Arc::new(RwLock::new(()));
         let retention = Arc::new(Mutex::new(RetentionPolicy::default()));
         let compaction_counter = Arc::new(AtomicU64::new(u64::MAX / 2));
-        let write_lock = Arc::new(Mutex::new(()));
         // Auto-compaction defaults: trigger after 4 inactive segments or 64 MB of inactive data
         // These can be overridden via config or LivenConfig before the engine is used.
         let compaction_threshold_segments = 4;
         let compaction_threshold_bytes = 64 * 1024 * 1024;
         let segment_id_counter = Arc::new(AtomicU64::new(1));
         let timestamp_indexes = Arc::new(Mutex::new(HashMap::new()));
+        let history_segments = Arc::new(RwLock::new(HashMap::new()));
         let derived_watermark = Arc::new(AtomicU64::new(0));
         let namespace_ram = Arc::new(Mutex::new(HashMap::new()));
         let ns_high_water = Arc::new(Mutex::new(HashSet::new()));
@@ -1212,9 +2321,13 @@ impl StorageEngine {
             flush_fsyncs: flush_fsyncs.clone(),
             flush_batches: flush_batches.clone(),
             flush_entries: flush_entries.clone(),
+            pending_flush_entries: pending_flush_entries.clone(),
+            last_flush_progress_ms: last_flush_progress_ms.clone(),
             streams_set: streams_set.clone(),
+            stream_admission: RwLock::new(()),
             pending_inserts: pending_inserts.clone(),
             maintenance_lock: maintenance_lock.clone(),
+            compaction_swapping: AtomicBool::new(false),
             backup_lock: backup_lock.clone(),
             backup_root: None,
             memory_indexes: Default::default(),
@@ -1226,8 +2339,11 @@ impl StorageEngine {
             compaction_threshold_segments,
             compaction_threshold_bytes,
             segment_id_counter: segment_id_counter.clone(),
-            write_lock: write_lock.clone(),
+            write_locks: WriteLockTable::new(),
             timestamp_indexes: timestamp_indexes.clone(),
+            auth_lookup_index: Arc::new(Mutex::new(AuthLookupIndex::default())),
+            history_segments: history_segments.clone(),
+            history_build: Mutex::new(()),
             derived_watermark: derived_watermark.clone(),
             namespace_ram: namespace_ram.clone(),
             ns_high_water: ns_high_water.clone(),
@@ -1257,6 +2373,9 @@ impl StorageEngine {
             scrub_handle: None,
             snapshot_requested: Arc::new(AtomicBool::new(false)),
             loaded_snapshot_watermark: None,
+            last_snapshot_watermark: Arc::new(AtomicU64::new(0)),
+            snapshot_worker: Mutex::new(None),
+            shutdown_snapshot_allowed: true,
         };
 
         engine.recover()?;
@@ -1291,6 +2410,11 @@ impl StorageEngine {
         // Complete any shred whose key was destroyed but whose frames were not
         // yet purged. Runs before the flusher starts, so purges are serialized.
         engine.resume_pending_purges()?;
+        // Build the derived authentication lookup index from the recovered live
+        // state (including snapshot-installed entries).
+        engine.rebuild_auth_lookup_index()?;
+        // History summaries are loaded from snapshot v3 when present and built
+        // lazily on the first history query; never at open.
 
         let flusher_data_dir = engine.data_dir.clone();
         let flusher_max_size = engine.max_segment_size;
@@ -1315,7 +2439,11 @@ impl StorageEngine {
         let flusher_fsyncs = flush_fsyncs.clone();
         let flusher_batches = flush_batches.clone();
         let flusher_entries = flush_entries.clone();
+        let flusher_pending_entries = engine.pending_flush_entries.clone();
+        let flusher_last_progress = engine.last_flush_progress_ms.clone();
         let flusher_timestamp_indexes = engine.timestamp_indexes.clone();
+        let flusher_auth_lookup_index = engine.auth_lookup_index.clone();
+        let flusher_history_segments = engine.history_segments.clone();
         let flusher_derived_watermark = engine.derived_watermark.clone();
         let flusher_drain_window_us = engine.commit_drain_window_us;
         let flusher_max_batch = engine.commit_max_batch_size;
@@ -1341,6 +2469,7 @@ impl StorageEngine {
                 flusher_file,
                 flusher_size,
                 flusher_skipmap,
+                streams_set,
                 flusher_broadcast,
                 flusher_handles,
                 flusher_sync_mode,
@@ -1353,7 +2482,11 @@ impl StorageEngine {
                 flusher_fsyncs,
                 flusher_batches,
                 flusher_entries,
+                flusher_pending_entries,
+                flusher_last_progress,
                 flusher_timestamp_indexes,
+                flusher_auth_lookup_index,
+                flusher_history_segments,
                 flusher_derived_watermark,
                 flusher_drain_window_us,
                 flusher_max_batch,
@@ -1371,6 +2504,9 @@ impl StorageEngine {
         });
 
         engine.flusher_handle = Some(flusher_handle);
+        if snapshot_interval_secs > 0 {
+            engine.start_snapshot_worker(Duration::from_secs(snapshot_interval_secs));
+        }
 
         Ok(engine)
     }
@@ -1596,9 +2732,10 @@ impl StorageEngine {
         // Minimal engine construction — only what recover() needs.
         let skipmap = Arc::new(SkipMap::new());
         let index_ram_bytes = Arc::new(AtomicU64::new(0));
-        let streams_set = Arc::new(Mutex::new(HashSet::new()));
-        let file_handles = Arc::new(Mutex::new(HashMap::new()));
+        let streams_set = Arc::new(Mutex::new(StreamRegistry::new()));
+        let file_handles = Arc::new(RwLock::new(HashMap::new()));
         let timestamp_indexes = Arc::new(Mutex::new(HashMap::new()));
+        let history_segments = Arc::new(RwLock::new(HashMap::new()));
         let derived_watermark = Arc::new(AtomicU64::new(0));
         let namespace_ram = Arc::new(Mutex::new(HashMap::new()));
         let ns_high_water = Arc::new(Mutex::new(HashSet::new()));
@@ -1617,7 +2754,11 @@ impl StorageEngine {
             file_handles,
             ring_buffer: {
                 let (tx, _rx) = std::sync::mpsc::sync_channel(2048);
-                ring_buffer::LogRingBuffer::new(tx)
+                ring_buffer::LogRingBuffer::new(
+                    tx,
+                    Arc::new(AtomicU64::new(0)),
+                    Arc::new(AtomicU64::new(ring_buffer::now_ms_u64())),
+                )
             },
             sync_mode: String::new(),
             is_running: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -1636,9 +2777,13 @@ impl StorageEngine {
             flush_fsyncs: Arc::new(AtomicU64::new(0)),
             flush_batches: Arc::new(AtomicU64::new(0)),
             flush_entries: Arc::new(AtomicU64::new(0)),
+            pending_flush_entries: Arc::new(AtomicU64::new(0)),
+            last_flush_progress_ms: Arc::new(AtomicU64::new(ring_buffer::now_ms_u64())),
             streams_set: streams_set.clone(),
+            stream_admission: RwLock::new(()),
             pending_inserts: Arc::new(Mutex::new(HashSet::new())),
             maintenance_lock: Arc::new(Mutex::new(())),
+            compaction_swapping: AtomicBool::new(false),
             backup_lock: Arc::new(RwLock::new(())),
             backup_root: None,
             memory_indexes: Default::default(),
@@ -1650,8 +2795,11 @@ impl StorageEngine {
             compaction_threshold_segments: 4,
             compaction_threshold_bytes: 64 * 1024 * 1024,
             segment_id_counter: Arc::new(AtomicU64::new(1)),
-            write_lock: Arc::new(Mutex::new(())),
+            write_locks: WriteLockTable::new(),
             timestamp_indexes,
+            auth_lookup_index: Arc::new(Mutex::new(AuthLookupIndex::default())),
+            history_segments,
+            history_build: Mutex::new(()),
             derived_watermark,
             namespace_ram,
             ns_high_water,
@@ -1685,6 +2833,9 @@ impl StorageEngine {
             scrub_handle: None,
             snapshot_requested: Arc::new(AtomicBool::new(false)),
             loaded_snapshot_watermark: None,
+            last_snapshot_watermark: Arc::new(AtomicU64::new(0)),
+            snapshot_worker: Mutex::new(None),
+            shutdown_snapshot_allowed: false,
         };
 
         engine.recover()?;
@@ -1702,31 +2853,11 @@ impl StorageEngine {
         self.active_segment_id.load(Ordering::SeqCst)
     }
 
-    /// Start a best-effort snapshot scheduler. The thread holds only a `Weak`
-    /// reference, so it exits after the engine is dropped. Snapshots are written
-    /// after a rollover request and at most once per `interval`.
+    /// Start (or replace) the periodic snapshot worker. Snapshots are written
+    /// after a rollover request and at least once per `interval`; `0` stops the
+    /// periodic worker and disables it.
     pub fn start_snapshot_thread(self: &Arc<Self>, interval: Duration) {
-        if interval.is_zero() {
-            return;
-        }
-        let weak = Arc::downgrade(self);
-        let requested = self.snapshot_requested.clone();
-        std::thread::spawn(move || {
-            let mut last = Instant::now();
-            loop {
-                std::thread::sleep(Duration::from_secs(1));
-                let Some(engine) = weak.upgrade() else {
-                    break;
-                };
-                let due = requested.swap(false, Ordering::SeqCst) || last.elapsed() >= interval;
-                if due {
-                    if let Err(e) = engine.write_snapshot() {
-                        warn!("scheduled snapshot failed: {e}");
-                    }
-                    last = Instant::now();
-                }
-            }
-        });
+        self.start_snapshot_worker(interval);
     }
 
     /// Current integrity state (`disabled`, `bootstrapping`, `ready` or
@@ -1754,7 +2885,11 @@ impl StorageEngine {
     }
 
     fn get_or_load_file_handle(&self, segment_id: u64) -> crate::error::Result<Arc<File>> {
-        let mut handles_guard = self.file_handles.lock().unwrap();
+        if let Some(file_ref) = self.file_handles.read().unwrap().get(&segment_id).cloned() {
+            return Ok(file_ref);
+        }
+
+        let mut handles_guard = self.file_handles.write().unwrap();
         if let Some(file_ref) = handles_guard.get(&segment_id) {
             return Ok(file_ref.clone());
         }
@@ -1777,76 +2912,143 @@ impl StorageEngine {
     }
 
     /// Plan for a snapshot fast open: replay the active segment plus any
-    /// segment that may hold frames written after the snapshot cut. Everything
-    /// else is sealed and covered by the snapshot (validated against the
-    /// integrity manifest by `verify_segments` later in recovery).
+    /// segment that may hold frames written after the snapshot cut. With
+    /// integrity on, sealed segments are validated against the manifest and
+    /// the snapshot's v3 segment list must agree with it. With integrity off,
+    /// the v3 segment list is authoritative: a sealed segment is skipped only
+    /// when its file length matches and its last sequence is at or below the
+    /// watermark.
     fn snapshot_replay_plan(
         &self,
         segments: &[(u64, PathBuf)],
-        watermark: u64,
+        info: &SnapshotRecoveryInfo,
     ) -> Option<SnapshotReplayPlan> {
-        let integrity = self.integrity.as_ref()?;
-        if integrity.verify_on_open() == crate::integrity::VerifyOnOpen::Off {
-            return None;
-        }
-        // `Required` reports how many plaintext frames remain at startup, which
-        // needs every frame inspected; do not hide sealed frames from that.
         if self.encryption_mode == EncryptionMode::Required {
             return None;
         }
-        let sealed = integrity.sealed_ranges();
-        let mut normal_ids: Vec<u64> = segments
+        let watermark = info.watermark;
+        let snapshot_list: HashMap<u64, (u64, u64, u64, bool)> = info
+            .sealed
             .iter()
-            .map(|(id, _)| *id)
-            .filter(|id| *id < COMPACTION_ID_BASE)
+            .map(|(id, len, first, last, compacted)| (*id, (*len, *first, *last, *compacted)))
             .collect();
-        normal_ids.sort_unstable();
-        let max_normal = normal_ids.last().copied().unwrap_or(0);
-        let unsealed: Vec<u64> = normal_ids
-            .iter()
-            .copied()
-            .filter(|id| !sealed.contains_key(id))
-            .collect();
-        let active_id = match unsealed.len() {
-            // Every normal segment is sealed (a crash between `segment_sealed`
-            // and creating the next active): start a fresh segment above them.
-            0 => max_normal + 1,
-            1 => {
-                let candidate = unsealed[0];
-                if candidate != max_normal {
-                    return None;
+        let integrity = self
+            .integrity
+            .as_ref()
+            .filter(|i| i.verify_on_open() != crate::integrity::VerifyOnOpen::Off);
+
+        let (active_id, replay) = if let Some(integrity) = integrity {
+            let sealed = integrity.sealed_ranges();
+            let mut normal_ids: Vec<u64> = segments
+                .iter()
+                .map(|(id, _)| *id)
+                .filter(|id| *id < COMPACTION_ID_BASE)
+                .collect();
+            normal_ids.sort_unstable();
+            let max_normal = normal_ids.last().copied().unwrap_or(0);
+            let unsealed: Vec<u64> = normal_ids
+                .iter()
+                .copied()
+                .filter(|id| !sealed.contains_key(id))
+                .collect();
+            let active_id = match unsealed.len() {
+                // Every normal segment is sealed (a crash between `segment_sealed`
+                // and creating the next active): start a fresh segment above them.
+                0 => max_normal + 1,
+                1 => {
+                    let candidate = unsealed[0];
+                    if candidate != max_normal {
+                        return None;
+                    }
+                    // A footer can close a segment before the manifest records its
+                    // seal (crash between the two). Use the full scan, which
+                    // validates the footer and completes the seal.
+                    let path = self.segment_path(candidate);
+                    let file = File::open(&path).ok()?;
+                    let len = file.metadata().ok()?.len();
+                    if read_segment_footer(&file, len).ok().flatten().is_some() {
+                        return None;
+                    }
+                    candidate
                 }
-                // A footer can close a segment before the manifest records its
-                // seal (crash between the two). Use the full scan, which
-                // validates the footer and completes the seal.
-                let path = self.segment_path(candidate);
-                let file = File::open(&path).ok()?;
-                let len = file.metadata().ok()?.len();
-                if read_segment_footer(&file, len).ok().flatten().is_some() {
-                    return None;
+                // An incomplete manifest or an unusual directory: use the full scan.
+                _ => return None,
+            };
+            let mut replay = HashSet::new();
+            replay.insert(active_id);
+            for (id, _) in segments {
+                if *id == active_id {
+                    continue;
                 }
-                candidate
+                match sealed.get(id) {
+                    // Sealed and entirely at or below the cut: the snapshot covers
+                    // every live frame in it, so it need not be opened.
+                    Some(Some(last_seq)) if *last_seq <= watermark => {}
+                    // Sealed but possibly holding post-cut frames, or with an
+                    // unknown range (repair rebaseline only): replay it.
+                    _ => {
+                        replay.insert(*id);
+                    }
+                }
             }
-            // An incomplete manifest or an unusual directory: use the full scan.
-            _ => return None,
-        };
-        let mut replay = HashSet::new();
-        replay.insert(active_id);
-        for (id, _) in segments {
-            if *id == active_id {
-                continue;
+            // v3 snapshot segment list must agree with the manifest for every
+            // segment the manifest lets us skip; otherwise fall back to a full
+            // scan rather than risk trusting a stale list.
+            if info.version >= snapshot::SNAPSHOT_VERSION {
+                for (id, path) in segments {
+                    if replay.contains(id) {
+                        continue;
+                    }
+                    let (file_len, _first, last_seq, compacted) = snapshot_list.get(id).copied()?;
+                    let len = fs::metadata(path).ok()?.len();
+                    if len != file_len
+                        || last_seq > watermark
+                        || compacted != (*id >= COMPACTION_ID_BASE)
+                        || sealed.get(id) != Some(&Some(last_seq))
+                    {
+                        return None;
+                    }
+                }
             }
-            match sealed.get(id) {
-                // Sealed and entirely at or below the cut: the snapshot covers
-                // every live frame in it, so it need not be opened.
-                Some(Some(last_seq)) if *last_seq <= watermark => {}
-                // Sealed but possibly holding post-cut frames, or with an
-                // unknown range (repair rebaseline only): replay it.
-                _ => {
+            (active_id, replay)
+        } else {
+            // Integrity off: rely on the snapshot's sealed segment list.
+            if info.version < snapshot::SNAPSHOT_VERSION {
+                return None;
+            }
+            let mut normal_ids: Vec<u64> = segments
+                .iter()
+                .map(|(id, _)| *id)
+                .filter(|id| *id < COMPACTION_ID_BASE)
+                .collect();
+            normal_ids.sort_unstable();
+            let active_id = normal_ids
+                .iter()
+                .rev()
+                .copied()
+                .find(|id| !snapshot_list.contains_key(id))
+                .unwrap_or_else(|| normal_ids.last().copied().unwrap_or(0) + 1);
+            let mut replay = HashSet::new();
+            replay.insert(active_id);
+            for (id, path) in segments {
+                if *id == active_id {
+                    continue;
+                }
+                let skip =
+                    if let Some(&(file_len, _first, last_seq, compacted)) = snapshot_list.get(id) {
+                        compacted == (*id >= COMPACTION_ID_BASE)
+                            && last_seq <= watermark
+                            && fs::metadata(path).is_ok_and(|m| m.len() == file_len)
+                    } else {
+                        false
+                    };
+                if !skip {
                     replay.insert(*id);
                 }
             }
-        }
+            (active_id, replay)
+        };
+
         // A footer gap needs frame-level validation, which the fast path skips.
         // Fall back to the full scan so `validate_footer_gap` can run.
         for (id, path) in segments {
@@ -1859,13 +3061,118 @@ impl StorageEngine {
             let Ok(len) = file.metadata().map(|m| m.len()) else {
                 return None;
             };
-            if let Ok(Some((parsed, _))) = read_segment_footer(&file, len)
-                && (parsed.entries.len() as u64) < parsed.frame_count
-            {
-                return None;
+            match read_segment_footer(&file, len) {
+                Ok(Some((parsed, _))) => {
+                    if (parsed.entries.len() as u64) < parsed.frame_count {
+                        return None;
+                    }
+                }
+                Ok(None) => {
+                    // A sealed V3 segment must carry a footer. Fall back to the
+                    // full scan so recovery fails closed instead of silently
+                    // trusting a segment whose footer disappeared.
+                    if let Ok((SegmentFormat::V3, _)) = detect_segment_format(&file, *id) {
+                        return None;
+                    }
+                }
+                Err(_) => return None,
             }
         }
         Some(SnapshotReplayPlan { active_id, replay })
+    }
+
+    /// Drop an uncommitted compacted output left by a crash between publication
+    /// and the integrity manifest append. Only a fully valid V3 segment whose
+    /// footer entries are all covered by manifest-sealed segments still on disk
+    /// is removed; anything else is left for fail-closed recovery.
+    fn remove_uncommitted_compacted_outputs(
+        &self,
+        segments: &mut Vec<(u64, PathBuf)>,
+        manifest_sealed: &HashSet<u64>,
+    ) -> crate::error::Result<()> {
+        let Some(integrity) = self.integrity.as_ref() else {
+            return Ok(());
+        };
+        let candidates: Vec<(u64, PathBuf)> = segments
+            .iter()
+            .filter(|(id, _)| {
+                *id >= COMPACTION_ID_BASE
+                    && !manifest_sealed.contains(id)
+                    && integrity.latest_sealed(*id).is_none()
+            })
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+
+        let mut sealed_entries: HashSet<(u64, u32, [u8; footer::TOKEN_LEN])> = HashSet::new();
+        for (id, path) in segments.iter() {
+            if !manifest_sealed.contains(id) {
+                continue;
+            }
+            let Ok(file) = File::open(path) else {
+                continue;
+            };
+            let Ok(len) = file.metadata().map(|m| m.len()) else {
+                continue;
+            };
+            if let Ok(Some((parsed, _))) = read_segment_footer(&file, len) {
+                for entry in parsed.entries {
+                    sealed_entries.insert((entry.seq_id, entry.key_index, entry.token));
+                }
+            }
+        }
+        if sealed_entries.is_empty() {
+            return Ok(());
+        }
+
+        let mut remove = Vec::new();
+        for (id, path) in candidates {
+            let file = File::open(&path).map_err(LivenError::Io)?;
+            let len = file.metadata().map_err(LivenError::Io)?.len();
+            let (format, _) = detect_segment_format(&file, id)?;
+            if format != SegmentFormat::V3 {
+                continue;
+            }
+            let Some((parsed, footer_start)) = read_segment_footer(&file, len)? else {
+                continue;
+            };
+            if parsed.segment_id != id || parsed.entries.len() as u64 > parsed.frame_count {
+                continue;
+            }
+            self.validate_footer_gap(&file, id, footer_start, &parsed)?;
+            let bytes = fs::read(&path).map_err(LivenError::Io)?;
+            let computed = *blake3::hash(&bytes[..footer_start as usize]).as_bytes();
+            if computed != parsed.frames_hash {
+                return Err(LivenError::Integrity(format!(
+                    "recovery: compacted segment {id} frames hash mismatch"
+                )));
+            }
+            if parsed.entries.len() as u64 != parsed.frame_count {
+                continue;
+            }
+            if parsed
+                .entries
+                .iter()
+                .all(|entry| sealed_entries.contains(&(entry.seq_id, entry.key_index, entry.token)))
+            {
+                remove.push(id);
+            }
+        }
+
+        for id in &remove {
+            let path = self.segment_path(*id);
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(LivenError::Io(e)),
+            }
+        }
+        if !remove.is_empty() {
+            segments.retain(|(id, _)| !remove.contains(id));
+        }
+        Ok(())
     }
 
     /// Scans the directory and rebuilds the concurrent SkipMap index
@@ -1886,6 +3193,63 @@ impl StorageEngine {
 
         segments.sort_by_key(|a| a.0);
 
+        // Segments the manifest already considers sealed (never appended to).
+        let manifest_sealed: HashSet<u64> = self
+            .integrity
+            .as_ref()
+            .map(|integrity| integrity.sealed_ranges().into_keys().collect())
+            .unwrap_or_default();
+        if self.integrity.is_some() && !manifest_sealed.is_empty() {
+            self.remove_uncommitted_compacted_outputs(&mut segments, &manifest_sealed)?;
+        }
+
+        // Segments already removed by a durable manifest event. Compaction
+        // inputs are only skipped when their replacement chain resolves to a
+        // sealed segment still on disk (or an intentional retention delete), so
+        // a lost output cannot discard the only copy of acknowledged records.
+        let mut manifest_deleted: HashSet<u64> = HashSet::new();
+        let mut skipped_deleted: HashSet<u64> = HashSet::new();
+        if let Some(integrity) = self.integrity.as_ref() {
+            let present_ids: HashSet<u64> = segments.iter().map(|(id, _)| *id).collect();
+            let mut compacted_events: Vec<(Vec<u64>, Vec<u64>)> = Vec::new();
+            for entry in integrity.events() {
+                match entry.event {
+                    crate::integrity::IntegrityEvent::Compacted {
+                        inputs, outputs, ..
+                    } => {
+                        manifest_deleted.extend(inputs.iter().copied());
+                        compacted_events.push((inputs, outputs));
+                    }
+                    crate::integrity::IntegrityEvent::RetentionDeleted { ids, .. } => {
+                        manifest_deleted.extend(ids.iter().copied());
+                        skipped_deleted.extend(ids);
+                    }
+                    _ => {}
+                }
+            }
+            let mut covered = present_ids;
+            loop {
+                let mut changed = false;
+                for (inputs, outputs) in &compacted_events {
+                    if outputs.is_empty() || !outputs.iter().all(|output| covered.contains(output))
+                    {
+                        continue;
+                    }
+                    for input in inputs {
+                        if skipped_deleted.insert(*input) {
+                            changed = true;
+                        }
+                        if covered.insert(*input) {
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+
         #[cfg(feature = "test-hooks")]
         let profile = std::env::var_os("LIVEN_PROFILE_RECOVERY").is_some();
         #[cfg(feature = "test-hooks")]
@@ -1894,22 +3258,47 @@ impl StorageEngine {
         // Strict and repair recovery must inspect every frame; a snapshot would
         // let them skip a corrupted frame that the snapshot already covers.
         let snapshot = if self.recovery_mode == RecoveryMode::Default {
-            self.load_snapshot()
+            self.load_snapshot_with_deleted(&manifest_deleted)
         } else {
             None
         };
         let snapshot_watermark = snapshot.as_ref().map_or(0, |s| s.watermark);
+        let snapshot_info = snapshot.as_ref().map(|s| SnapshotRecoveryInfo {
+            version: s.version,
+            watermark: s.watermark,
+            active_id: s.active_id,
+            active_offset: s.active_offset,
+            sealed: s
+                .sealed_segments
+                .iter()
+                .map(|seg| {
+                    (
+                        seg.id,
+                        seg.file_len,
+                        seg.first_seq,
+                        seg.last_seq,
+                        seg.compacted,
+                    )
+                })
+                .collect(),
+        });
         if let Some(data) = snapshot {
             let watermark = data.watermark;
             self.install_snapshot(data)?;
             self.loaded_snapshot_watermark = Some(watermark);
+            self.last_snapshot_watermark
+                .store(watermark, Ordering::SeqCst);
         }
         // With a valid snapshot, only the active segment and any segment that
         // may hold post-cut frames need replaying. Sealed segments fully at or
-        // below the watermark are validated against the integrity manifest by
-        // `verify_segments` later and are not opened here.
-        let replay_plan = if self.loaded_snapshot_watermark.is_some() {
-            self.snapshot_replay_plan(&segments, snapshot_watermark)
+        // below the watermark are validated against the integrity manifest (or
+        // the snapshot's own segment list when integrity is off) and are not
+        // opened here.
+        let replay_plan = if self.loaded_snapshot_watermark.is_some() && skipped_deleted.is_empty()
+        {
+            snapshot_info
+                .as_ref()
+                .and_then(|info| self.snapshot_replay_plan(&segments, info))
         } else {
             None
         };
@@ -1942,12 +3331,6 @@ impl StorageEngine {
         self.max_normal_segment_id = max_normal_segment_id;
         self.max_segment_id = max_segment_id;
 
-        // Segments the manifest already considers sealed (never appended to).
-        let manifest_sealed: HashSet<u64> = self
-            .integrity
-            .as_ref()
-            .map(|integrity| integrity.sealed_ranges().into_keys().collect())
-            .unwrap_or_default();
         let mut closed_normals: HashSet<u64> = manifest_sealed.clone();
         // Footer-bearing segments with no manifest seal yet; the seal is
         // completed after the replay pass (`recovery_seal`).
@@ -1958,6 +3341,7 @@ impl StorageEngine {
         // Per-normal-segment summary collected during the single replay pass:
         // (segment_id, highest complete seq, has at least one complete frame).
         let mut normal_summaries: Vec<(u64, u64, bool)> = Vec::new();
+        let mut replayed_segment_meta: Vec<(u64, SegmentHistoryMeta)> = Vec::new();
         // Tears are deferred until the active segment is known; this is what
         // lets the replay pass be the only pass over each segment file.
         let mut deferred_tears: Vec<DeferredTear> = Vec::new();
@@ -1977,11 +3361,16 @@ impl StorageEngine {
 
         #[cfg(feature = "test-hooks")]
         let mut replayed_segments = 0usize;
+        let mut stream_cache: HashMap<Vec<u8>, StreamReplayState> = HashMap::new();
+        let mut stream_prefix_buf: Vec<u8> = Vec::new();
 
         for (segment_id, path) in &segments {
             if let Some(plan) = &replay_plan
                 && !plan.replay.contains(segment_id)
             {
+                continue;
+            }
+            if skipped_deleted.contains(segment_id) {
                 continue;
             }
             #[cfg(feature = "test-hooks")]
@@ -2013,7 +3402,11 @@ impl StorageEngine {
                         scan_end = start;
                         has_footer = true;
                         closed_normals.insert(*segment_id);
-                        if !manifest_sealed.contains(segment_id) {
+                        let is_manifest_deleted = !manifest_sealed.contains(segment_id)
+                            && self.integrity.as_ref().is_some_and(|integrity| {
+                                integrity.latest_sealed(*segment_id).is_some()
+                            });
+                        if !manifest_sealed.contains(segment_id) && !is_manifest_deleted {
                             recovered_footers.push((*segment_id, parsed, file_len, start));
                         }
                     }
@@ -2057,358 +3450,250 @@ impl StorageEngine {
                 if *segment_id < COMPACTION_ID_BASE {
                     normal_summaries.push((*segment_id, 0, false));
                 }
+                replayed_segment_meta.push((*segment_id, SegmentHistoryMeta::new(0)));
                 continue;
             }
-            let mut offset = frame_start;
-            let mut header_buf = [0u8; 26];
-            // Highest complete seq in this segment (header + payload fits).
-            // Mirrors the removed `segment_scan_summary` and feeds active-id
-            // selection; it intentionally ignores CRC/decode failures.
-            let mut seg_max_seq = 0u64;
-            let mut seg_has_frame = false;
-            // Highest successfully-decoded seq before a tear, used for resync.
-            let mut max_seq_in_prefix = 0u64;
-            // True once a tear is recorded for this segment; suppresses the
-            // trailing-byte check and prevents a second tear being recorded.
-            let mut segment_torn = false;
-
-            while offset + 26 <= scan_end {
-                file.seek(SeekFrom::Start(offset)).map_err(LivenError::Io)?;
-                if file.read_exact(&mut header_buf).is_err() {
-                    // Partial header at end of file — torn write.
-                    if offset < scan_end {
-                        deferred_tears.push(DeferredTear {
-                            segment_id: *segment_id,
-                            file_len,
-                            offset,
-                            max_seq_in_prefix,
-                            kind: TearKind::Header,
-                            declared_payload_len: 0,
-                            parse_error: None,
-                        });
-                        segment_torn = true;
-                    }
-                    break;
-                }
-
-                // A torn footer write leaves the footer magic at a frame
-                // boundary. Never parse it as a frame: truncate here and keep
-                // appending to this (active, unsealed) segment.
-                if allow_partial_footer && header_buf[..8] == footer::FOOTER_MAGIC {
-                    deferred_tears.push(DeferredTear {
-                        segment_id: *segment_id,
-                        file_len,
-                        offset,
-                        max_seq_in_prefix,
-                        kind: TearKind::Trailing,
-                        declared_payload_len: 0,
-                        parse_error: None,
+            let after_seq = snapshot_watermark;
+            let mut scan_from = frame_start;
+            let mut used_active_offset = false;
+            if replay_plan.is_some()
+                && let Some(info) = &snapshot_info
+                && info.version >= snapshot::SNAPSHOT_VERSION
+                && *segment_id == info.active_id
+            {
+                let off = info.active_offset;
+                let valid = off >= frame_start
+                    && off <= scan_end
+                    && (off == frame_start || off == scan_end || {
+                        let mut header = [0u8; 26];
+                        file.read_exact_at(&mut header, off)
+                            .map_err(LivenError::Io)
+                            .is_ok()
+                            && {
+                                let (seq, _, _, _, plen, _) = decode_frame_header(&header);
+                                seq > snapshot_watermark
+                                    && off.saturating_add(26).saturating_add(plen as u64)
+                                        <= scan_end
+                            }
                     });
-                    segment_torn = true;
-                    break;
+                if valid {
+                    scan_from = off;
+                    used_active_offset = true;
                 }
-
-                let seq_id = u64::from_be_bytes([
-                    header_buf[0],
-                    header_buf[1],
-                    header_buf[2],
-                    header_buf[3],
-                    header_buf[4],
-                    header_buf[5],
-                    header_buf[6],
-                    header_buf[7],
-                ]);
-                let _timestamp = i64::from_be_bytes([
-                    header_buf[8],
-                    header_buf[9],
-                    header_buf[10],
-                    header_buf[11],
-                    header_buf[12],
-                    header_buf[13],
-                    header_buf[14],
-                    header_buf[15],
-                ]);
-                let _type_tag = header_buf[16];
-                let flags = header_buf[17];
-                let payload_len = u32::from_be_bytes([
-                    header_buf[18],
-                    header_buf[19],
-                    header_buf[20],
-                    header_buf[21],
-                ]) as u64;
-                let declared_crc = u32::from_be_bytes([
-                    header_buf[22],
-                    header_buf[23],
-                    header_buf[24],
-                    header_buf[25],
-                ]);
-
-                // Incomplete payload — torn write.
-                if offset + 26 + payload_len > scan_end {
-                    deferred_tears.push(DeferredTear {
-                        segment_id: *segment_id,
-                        file_len,
-                        offset,
-                        max_seq_in_prefix,
-                        kind: TearKind::Payload,
-                        declared_payload_len: payload_len,
-                        parse_error: None,
-                    });
-                    segment_torn = true;
-                    break;
-                }
-
-                // A complete frame (header and payload both fit). Count it for
-                // active-id selection before any CRC/decode validation.
-                seg_max_seq = seg_max_seq.max(seq_id);
-                seg_has_frame = true;
-                if seq_id <= snapshot_watermark {
-                    max_seq_in_prefix = max_seq_in_prefix.max(seq_id);
-                    offset += 26 + payload_len;
+            }
+            let first_from_disk = if used_active_offset {
+                log_reader::read_first_frame_seq(&file, frame_start, scan_end)
+            } else {
+                None
+            };
+            let mut scanner = log_reader::SegmentLogScanner::new(
+                file,
+                *segment_id,
+                file_len,
+                scan_end,
+                scan_from,
+                after_seq,
+                allow_partial_footer,
+                self.cipher.clone(),
+            )?;
+            while let Some(frame) = scanner.next_frame()? {
+                let log_reader::LogFrame {
+                    file_offset: offset,
+                    seq_id,
+                    timestamp: _timestamp,
+                    flags,
+                    payload: payload_buf,
+                    parsed,
+                    shredded,
+                    ..
+                } = frame;
+                if shredded {
                     continue;
                 }
-
-                // Read payload and verify CRC
-                let mut payload_buf = vec![0u8; payload_len as usize];
-                file.read_exact(&mut payload_buf).map_err(LivenError::Io)?;
-
-                let actual_crc = crc32fast::hash(&payload_buf);
-                if actual_crc != declared_crc {
-                    deferred_tears.push(DeferredTear {
-                        segment_id: *segment_id,
-                        file_len,
-                        offset,
-                        max_seq_in_prefix,
-                        kind: TearKind::Crc,
-                        declared_payload_len: 0,
-                        parse_error: None,
-                    });
-                    segment_torn = true;
-                    break;
+                let Some(parsed) = parsed else {
+                    continue;
+                };
+                let namespace = parsed.namespace;
+                let stream_name = parsed.stream_name;
+                let key = parsed.key;
+                IndexKey::encode_stream_prefix_into(
+                    &namespace,
+                    &stream_name,
+                    &mut stream_prefix_buf,
+                )?;
+                if !stream_cache.contains_key(stream_prefix_buf.as_slice()) {
+                    let stream_prefix = IndexKey::stream_prefix(&namespace, &stream_name)?;
+                    let ns_ram = self.namespace_counter(&namespace);
+                    let timestamp = TimestampIndexAdapter::new(
+                        self.timestamp_indexes.clone(),
+                        self.index_ram_bytes.clone(),
+                        Some(ns_ram.clone()),
+                        self.derived_watermark.clone(),
+                    );
+                    stream_cache.insert(
+                        stream_prefix_buf.clone(),
+                        StreamReplayState {
+                            stream_prefix,
+                            ns_ram,
+                            timestamp,
+                        },
+                    );
                 }
-
-                // Parse the metadata prefix. With cleartext metadata this needs no
-                // key; with metadata encryption the whole payload is opened first.
-                // Frames whose key was shredded are skipped (unreadable by design;
-                // the next compaction purges them).
-                if flags & FLAG_ENCRYPTED_PAYLOAD == 0 {
-                    plaintext_frames += 1;
-                }
-                let payload_v2 = flags & FLAG_PAYLOAD_V2 != 0;
-                let decrypted: Option<Vec<u8>> = if flags & FLAG_ENCRYPTED_PAYLOAD != 0 {
-                    let Some(cipher) = self.cipher.as_deref() else {
-                        return Err(LivenError::EncryptedPayloadUnsupported {
-                            segment_id: *segment_id,
-                            offset,
+                let stream_state = stream_cache
+                    .get(stream_prefix_buf.as_slice())
+                    .expect("stream cache entry inserted above");
+                let stream_prefix = &stream_state.stream_prefix;
+                let index_key = stream_prefix.append_key(key.as_bytes());
+                let ns_ram = &stream_state.ns_ram;
+                let stream_is_newer =
+                    seq_id > stream_watermarks.get(stream_prefix).copied().unwrap_or(0);
+                // Rebuild the active v3 segment's footer as we replay it,
+                // so its eventual seal carries a full token list.
+                if format == SegmentFormat::V3
+                    && !has_footer
+                    && flags & FLAG_ENCRYPTED_METADATA != 0
+                    && let Some(cipher) = self.cipher.as_deref()
+                    && let Some(key_index) = cipher.key_index(&payload_buf)
+                    && let Some(token) = cipher.footer_token(key_index, index_key.as_bytes())
+                {
+                    footer_entries_by_segment
+                        .entry(*segment_id)
+                        .or_default()
+                        .push(footer::FooterEntry {
+                            seq_id,
+                            key_index,
+                            token,
                         });
-                    };
-                    if flags & FLAG_ENCRYPTED_METADATA != 0 {
-                        if cipher.key_shredded(&payload_buf) {
-                            offset += 26 + payload_len;
-                            continue;
+                }
+                if seq_id > highest_seq {
+                    highest_seq = seq_id;
+                }
+
+                let node_overhead = primary_charge(&index_key);
+
+                // Segments are replayed in ascending segment-id order, but a
+                // compacted segment carries an id in the reserved high range
+                // while holding *older* sequence ids. Merge by sequence id so a
+                // stale compacted frame can never overwrite a newer write, and an
+                // old tombstone can never resurrect or delete a newer record.
+                // The live pointer a newer frame would supersede. Fetched
+                // before any mutation so the derived-index hook sees it.
+                let previous = self.skipmap.get(&index_key).map(|e| *e.value());
+                let current_seq = seq_watermarks
+                    .get(&index_key)
+                    .copied()
+                    .or_else(|| previous.map(|p| p.seq_id));
+                let is_newer = current_seq.is_none_or(|cur| seq_id > cur);
+                if is_newer {
+                    seq_watermarks.insert(index_key.clone(), seq_id);
+                }
+
+                if flags & FLAG_STREAM_DROP != 0 {
+                    if stream_is_newer {
+                        stream_watermarks.insert(stream_prefix.clone(), seq_id);
+                        self.remove_stream_ns(&namespace, &stream_name);
+                    }
+                } else if flags & 0x02 != 0 {
+                    // Tombstone — drop the derived entry, then remove from
+                    // skipmap only; do not add stream to streams_set
+                    if stream_is_newer {
+                        stream_watermarks.insert(stream_prefix.clone(), seq_id);
+                    }
+                    if is_newer && self.skipmap.remove(&index_key).is_some() {
+                        self.index_ram_bytes
+                            .fetch_sub(node_overhead, Ordering::SeqCst);
+                        ns_ram.fetch_sub(node_overhead, Ordering::SeqCst);
+                        if let Some(prev) = previous {
+                            stream_state
+                                .timestamp
+                                .on_tombstone(&index_key, stream_prefix, prev);
                         }
-                        let aad = AadContext {
+                    }
+                } else if flags & 0x01 != 0 {
+                    // Active — register the stream in its namespace and check the cap
+                    if stream_is_newer {
+                        stream_watermarks.insert(stream_prefix.clone(), seq_id);
+                        self.register_stream(&namespace, &stream_name, Registration::Committed)?;
+                    }
+                    if is_newer {
+                        // The configured charge includes the timestamp node;
+                        // `on_recover` removes the superseded entry without
+                        // adding a second charge.
+                        let existed = previous.is_some();
+                        let charge = if existed {
+                            TIMESTAMP_INDEX_NODE_BYTES
+                        } else {
+                            node_overhead + TIMESTAMP_INDEX_NODE_BYTES
+                        };
+                        let current_ram =
+                            self.index_ram_bytes.fetch_add(charge, Ordering::SeqCst) + charge;
+                        ns_ram.fetch_add(charge, Ordering::SeqCst);
+                        if current_ram > self.max_index_ram_bytes {
+                            if self.recovery_mode == RecoveryMode::Strict {
+                                return Err(create_index_ram_limit_error(
+                                    self.max_index_ram_bytes,
+                                    current_ram,
+                                ));
+                            }
+                            let needed_mb = current_ram.div_ceil(1024 * 1024).max(1);
+                            warn!(
+                                "RECOVERY: index RAM limit exceeded: {} bytes used of {} allowed. Loaded anyway; new keys will be rejected until usage drops or the limit is raised. Set limits.max_index_ram_mb to at least {} to clear this.",
+                                current_ram, self.max_index_ram_bytes, needed_mb
+                            );
+                            self.index_high_water_reached.store(true, Ordering::SeqCst);
+                        }
+
+                        let pointer = LogPointer {
+                            segment_id: *segment_id,
+                            file_offset: offset,
                             seq_id,
                             timestamp: _timestamp,
-                            type_tag: _type_tag,
-                            flags,
-                            payload_len: payload_buf.len() as u32,
-                            metadata: &[],
                         };
-                        Some(cipher.decrypt(&aad, &payload_buf)?)
-                    } else {
-                        if let Ok(parsed) = parse_payload_metadata(&payload_buf, payload_v2)
-                            && cipher.key_shredded(&payload_buf[parsed.value_offset..])
-                        {
-                            offset += 26 + payload_len;
-                            continue;
-                        }
-                        None
-                    }
-                } else {
-                    None
-                };
-                let meta_bytes: &[u8] = decrypted.as_deref().unwrap_or(&payload_buf);
-                match parse_payload_metadata(meta_bytes, payload_v2) {
-                    Ok(parsed) => {
-                        let namespace = parsed.namespace;
-                        let stream_name = parsed.stream_name;
-                        let key = parsed.key;
-                        let index_key = IndexKey::new(&namespace, stream_name, key.as_bytes())?;
-                        let stream_prefix = IndexKey::stream_prefix(&namespace, stream_name)?;
-                        let stream_is_newer =
-                            seq_id > stream_watermarks.get(&stream_prefix).copied().unwrap_or(0);
-                        let ns_ram = self.namespace_counter(&namespace);
-                        // Rebuild the active v3 segment's footer as we replay it,
-                        // so its eventual seal carries a full token list.
-                        if format == SegmentFormat::V3
-                            && !has_footer
-                            && flags & FLAG_ENCRYPTED_METADATA != 0
-                            && let Some(cipher) = self.cipher.as_deref()
-                            && let Some(key_index) = cipher.key_index(&payload_buf)
-                            && let Some(token) =
-                                cipher.footer_token(key_index, index_key.as_bytes())
-                        {
-                            footer_entries_by_segment
-                                .entry(*segment_id)
-                                .or_default()
-                                .push(footer::FooterEntry {
-                                    seq_id,
-                                    key_index,
-                                    token,
-                                });
-                        }
-                        if seq_id > highest_seq {
-                            highest_seq = seq_id;
-                        }
+                        self.skipmap.insert(index_key.clone(), pointer);
 
-                        let _timestamp = i64::from_be_bytes([
-                            header_buf[8],
-                            header_buf[9],
-                            header_buf[10],
-                            header_buf[11],
-                            header_buf[12],
-                            header_buf[13],
-                            header_buf[14],
-                            header_buf[15],
-                        ]);
-
-                        let node_overhead = primary_charge(&index_key);
-
-                        // Segments are replayed in ascending segment-id order, but a
-                        // compacted segment carries an id in the reserved high range
-                        // while holding *older* sequence ids. Merge by sequence id so a
-                        // stale compacted frame can never overwrite a newer write, and an
-                        // old tombstone can never resurrect or delete a newer record.
-                        // The live pointer a newer frame would supersede. Fetched
-                        // before any mutation so the derived-index hook sees it.
-                        let previous = self.skipmap.get(&index_key).map(|e| *e.value());
-                        let current_seq = seq_watermarks
-                            .get(&index_key)
-                            .copied()
-                            .or_else(|| previous.map(|p| p.seq_id));
-                        let is_newer = current_seq.is_none_or(|cur| seq_id > cur);
-                        if is_newer {
-                            seq_watermarks.insert(index_key.clone(), seq_id);
-                        }
-
-                        if flags & FLAG_STREAM_DROP != 0 {
-                            if stream_is_newer {
-                                stream_watermarks.insert(stream_prefix.clone(), seq_id);
-                                self.remove_stream_ns(&namespace, stream_name);
-                            }
-                        } else if flags & 0x02 != 0 {
-                            // Tombstone — drop the derived entry, then remove from
-                            // skipmap only; do not add stream to streams_set
-                            if stream_is_newer {
-                                stream_watermarks.insert(stream_prefix.clone(), seq_id);
-                            }
-                            if is_newer && self.skipmap.remove(&index_key).is_some() {
-                                self.index_ram_bytes
-                                    .fetch_sub(node_overhead, Ordering::SeqCst);
-                                ns_ram.fetch_sub(node_overhead, Ordering::SeqCst);
-                                if let Some(prev) = previous {
-                                    self.timestamp_adapter(&stream_prefix).on_tombstone(
-                                        &index_key,
-                                        &stream_prefix,
-                                        prev,
-                                    );
-                                }
-                            }
-                        } else if flags & 0x01 != 0 {
-                            // Active — register the stream in its namespace and check the cap
-                            if stream_is_newer {
-                                stream_watermarks.insert(stream_prefix.clone(), seq_id);
-                                self.register_stream(&namespace, stream_name)?;
-                            }
-                            if is_newer {
-                                // The configured charge includes the timestamp node;
-                                // `on_recover` removes the superseded entry without
-                                // adding a second charge.
-                                let existed = previous.is_some();
-                                let charge = if existed {
-                                    TIMESTAMP_INDEX_NODE_BYTES
-                                } else {
-                                    node_overhead + TIMESTAMP_INDEX_NODE_BYTES
-                                };
-                                let current_ram =
-                                    self.index_ram_bytes.fetch_add(charge, Ordering::SeqCst)
-                                        + charge;
-                                ns_ram.fetch_add(charge, Ordering::SeqCst);
-                                if current_ram > self.max_index_ram_bytes {
-                                    if self.recovery_mode == RecoveryMode::Strict {
-                                        return Err(create_index_ram_limit_error(
-                                            self.max_index_ram_bytes,
-                                            current_ram,
-                                        ));
-                                    }
-                                    let needed_mb = current_ram.div_ceil(1024 * 1024).max(1);
-                                    warn!(
-                                        "RECOVERY: index RAM limit exceeded: {} bytes used of {} allowed. Loaded anyway; new keys will be rejected until usage drops or the limit is raised. Set limits.max_index_ram_mb to at least {} to clear this.",
-                                        current_ram, self.max_index_ram_bytes, needed_mb
-                                    );
-                                    self.index_high_water_reached.store(true, Ordering::SeqCst);
-                                }
-
-                                let pointer = LogPointer {
-                                    segment_id: *segment_id,
-                                    file_offset: offset,
-                                    seq_id,
-                                    timestamp: _timestamp,
-                                };
-                                self.skipmap.insert(index_key.clone(), pointer);
-
-                                // Populate the derived timestamp index through the
-                                // shared hook (removes any superseded entry).
-                                self.timestamp_adapter(&stream_prefix).on_recover(
-                                    &index_key,
-                                    &stream_prefix,
-                                    previous,
-                                    pointer,
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        deferred_tears.push(DeferredTear {
-                            segment_id: *segment_id,
-                            file_len,
-                            offset,
-                            max_seq_in_prefix,
-                            kind: TearKind::Parse,
-                            declared_payload_len: 0,
-                            parse_error: Some(e.to_string()),
-                        });
-                        segment_torn = true;
-                        break;
+                        // Populate the derived timestamp index through the
+                        // shared hook (removes any superseded entry).
+                        stream_state.timestamp.on_recover(
+                            &index_key,
+                            stream_prefix,
+                            previous,
+                            pointer,
+                        );
                     }
                 }
-
-                max_seq_in_prefix = max_seq_in_prefix.max(seq_id);
-                offset += 26 + payload_len;
             }
 
+            let (file, outcome) = scanner.finish();
             file.unlock().map_err(LivenError::Io)?;
-
-            // Detect trailing bytes after the last complete frame (a torn write
-            // that leaves a partial header between frame boundaries). Only the
-            // active segment is truncated; the decision is deferred below.
-            if !segment_torn && offset < scan_end {
-                deferred_tears.push(DeferredTear {
-                    segment_id: *segment_id,
-                    file_len,
-                    offset,
-                    max_seq_in_prefix,
-                    kind: TearKind::Trailing,
-                    declared_payload_len: 0,
-                    parse_error: None,
-                });
+            plaintext_frames += outcome.plaintext_frames;
+            if let Some(tear) = outcome.tear {
+                deferred_tears.push(tear);
             }
-
             if *segment_id < COMPACTION_ID_BASE {
-                normal_summaries.push((*segment_id, seg_max_seq, seg_has_frame));
+                normal_summaries.push((*segment_id, outcome.max_seq, outcome.has_frame));
             }
+            let mut first_seq = outcome.has_frame.then_some(outcome.min_seq);
+            let mut last_seq = outcome.has_frame.then_some(outcome.max_seq);
+            if used_active_offset {
+                if first_from_disk.is_some() {
+                    first_seq = first_from_disk;
+                }
+                if last_seq.is_none() {
+                    last_seq = Some(snapshot_watermark);
+                }
+            }
+            replayed_segment_meta.push((
+                *segment_id,
+                SegmentHistoryMeta {
+                    file_len,
+                    first_seq,
+                    last_seq,
+                    summary: None,
+                    charged_bytes: 0,
+                },
+            ));
         }
+        self.install_replayed_segment_metadata(replayed_segment_meta);
 
         #[cfg(feature = "test-hooks")]
         if profile {
@@ -2706,255 +3991,92 @@ impl StorageEngine {
         self.data_dir.join("snapshots")
     }
 
-    fn snapshot_segment_set_hash(
-        &self,
-        ids: &std::collections::BTreeSet<u64>,
-    ) -> crate::error::Result<[u8; 32]> {
-        let mut hasher = blake3::Hasher::new();
-        for id in ids {
-            let path = self.segment_path(*id);
-            let len = match fs::metadata(&path) {
-                Ok(meta) => meta.len(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(LivenError::Integrity(format!(
-                        "snapshot references missing segment {id}"
-                    )));
-                }
-                Err(e) => return Err(LivenError::Io(e)),
-            };
-            let content_hash = self
-                .integrity
-                .as_ref()
-                .and_then(|integrity| integrity.latest_sealed(*id))
-                .map_or([0u8; 32], |(_, hash)| hash);
-            hasher.update(&id.to_be_bytes());
-            hasher.update(&len.to_be_bytes());
-            hasher.update(&content_hash);
+    fn snapshot_writer(&self) -> SnapshotWriter {
+        SnapshotWriter {
+            data_dir: self.data_dir.clone(),
+            maintenance_lock: self.maintenance_lock.clone(),
+            active_file: self.active_file.clone(),
+            active_segment_id: self.active_segment_id.clone(),
+            current_sequence_id: self.current_sequence_id.clone(),
+            skipmap: self.skipmap.clone(),
+            streams: self.streams_set.clone(),
+            history_segments: self.history_segments.clone(),
+            integrity: self.integrity.clone(),
+            encryption_mode: self.encryption_mode,
+            cipher: self.cipher.clone(),
+            last_snapshot_watermark: self.last_snapshot_watermark.clone(),
         }
-        Ok(*hasher.finalize().as_bytes())
     }
 
-    fn referenced_ids(
-        primary: &[(IndexKey, LogPointer)],
-        timestamps: &snapshot::StreamTimestamps,
-    ) -> std::collections::BTreeSet<u64> {
-        let mut ids = std::collections::BTreeSet::new();
-        for (_, pointer) in primary {
-            ids.insert(pointer.segment_id);
-        }
-        for (_, entries) in timestamps {
-            for (_, _, pointer) in entries {
-                ids.insert(pointer.segment_id);
-            }
-        }
-        ids
-    }
-
-    /// Write a snapshot of the live index as of a brief write barrier. The cut
+    /// Snapshot the live index and committed stream registrations (even
+    /// those with no live keys) as of a brief write barrier. The cut
     /// (`watermark`) is the highest sequence id already applied to the index;
     /// recovery replays only frames with a higher id (plus the active segment).
     /// Entry iteration happens without holding the write path open. Best
     /// effort: failures are logged by callers.
     pub fn write_snapshot(&self) -> crate::error::Result<Option<PathBuf>> {
-        // Block compaction/retention pointer swaps. Ordinary writes do not take
-        // this lock, so they continue while the index is iterated.
-        let _maintenance = self.maintenance_lock.lock().unwrap();
-        // Brief barrier: the flusher holds `active_file` for a whole batch and
-        // publishes `current_sequence_id` only after every frame in the batch is
-        // indexed and acknowledged. Reading both under the lock gives a cut
-        // below which everything is durable and already in the index.
-        #[cfg(feature = "test-hooks")]
-        let hold_barrier = std::env::var_os("LIVEN_SNAPSHOT_HOLD_BARRIER").is_some();
-        #[cfg(not(feature = "test-hooks"))]
-        let hold_barrier = false;
-        let barrier_guard = self.active_file.lock().unwrap();
-        let active_id = self.active_segment_id.load(Ordering::SeqCst);
-        let cut = self.current_sequence_id.load(Ordering::SeqCst);
-        if !hold_barrier {
-            drop(barrier_guard);
-        }
-        let watermark = cut.saturating_sub(1);
-        let mut primary = Vec::new();
-        let mut streams = std::collections::BTreeSet::new();
-        let mut highest_timestamp = 0i64;
-        // Iterate without the barrier. Entries at or below the cut are captured
-        // as they were at the cut; concurrent writes have a higher seq and are
-        // excluded here, then applied by tail replay.
-        for entry in self.skipmap.iter() {
-            let pointer = *entry.value();
-            if pointer.seq_id > watermark {
-                continue;
-            }
-            highest_timestamp = highest_timestamp.max(pointer.timestamp);
-            streams.insert(entry.key().stream_prefix_of());
-            primary.push((entry.key().clone(), pointer));
-        }
-        // Pair each included primary pointer with its timestamp-index entry by
-        // exact (timestamp, seq) lookup. Iterating the two indexes separately
-        // could capture a primary pointer from before a concurrent update and a
-        // timestamp entry from after it, leaving a stale entry after recovery.
-        let timestamps: snapshot::StreamTimestamps = {
-            // Clone the per-stream Arc map under a brief lock so writes are not
-            // blocked while the lookups run. `SkipMap::get` is lock-free.
-            let index_map: HashMap<IndexKey, Arc<timestamp_index::TimestampIndex>> = {
-                let indexes = self.timestamp_indexes.lock().unwrap();
-                indexes
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect()
-            };
-            let mut per_stream: std::collections::BTreeMap<IndexKey, snapshot::TimestampEntries> =
-                std::collections::BTreeMap::new();
-            for (key, pointer) in &primary {
-                let stream = key.stream_prefix_of();
-                if let Some(index) = index_map.get(&stream)
-                    && let Some(ts_pointer) = index.get(pointer.timestamp, pointer.seq_id)
-                {
-                    per_stream.entry(stream).or_default().push((
-                        pointer.timestamp,
-                        pointer.seq_id,
-                        ts_pointer,
-                    ));
-                }
-            }
-            per_stream
-                .into_iter()
-                .map(|(stream, mut entries)| {
-                    entries.sort_by_key(|(ts, seq, _)| (*ts, *seq));
-                    (stream, entries)
-                })
-                .collect()
-        };
-        if primary.is_empty() && timestamps.is_empty() {
-            return Ok(None);
-        }
-        primary.sort_by(|a, b| a.0.cmp(&b.0));
-        let streams: Vec<IndexKey> = streams.into_iter().collect();
-        let mut ids = Self::referenced_ids(&primary, &timestamps);
-        // The active segment keeps accepting appends, so its length is not part
-        // of the immutable segment-set hash. Only its existence is checked.
-        ids.remove(&active_id);
-        let segment_set_hash = self.snapshot_segment_set_hash(&ids)?;
-        let created_ms = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
-        let data = snapshot::SnapshotData {
-            watermark,
-            active_id,
-            created_ms,
-            highest_timestamp,
-            segment_set_hash,
-            primary,
-            streams,
-            timestamps,
-        };
-        let plain = snapshot::encode_payload(&data);
-        let mut flags = 0u8;
-        let mut suite = 0u8;
-        let mut payload = plain;
-        if self.encryption_mode.encrypts_writes()
-            && let Some(cipher) = self.cipher.as_deref()
-        {
-            flags = snapshot::SNAPSHOT_FLAG_ENCRYPTED;
-            suite = 1;
-            let aad = AadContext {
-                seq_id: watermark,
-                timestamp: created_ms,
-                type_tag: 0,
-                flags,
-                payload_len: 0,
-                metadata: &segment_set_hash,
-            };
-            payload = cipher.encrypt("liven/snapshot", &aad, &payload)?;
-        }
-        let header = snapshot::SnapshotHeader {
-            flags,
-            suite,
-            watermark,
-            created_ms,
-            highest_timestamp,
-            segment_set_hash,
-            payload_len: payload.len() as u32,
-            payload_crc32: crc32fast::hash(&payload),
-            payload_hash: *blake3::hash(&payload).as_bytes(),
-        };
-        let mut file = Vec::with_capacity(snapshot::SNAPSHOT_HEADER_LEN + payload.len());
-        file.extend_from_slice(&header.encode());
-        file.extend_from_slice(&payload);
-        let file_hash = *blake3::hash(&file).as_bytes();
-
-        let dir = self.snapshots_dir();
-        fs::create_dir_all(&dir).map_err(LivenError::Io)?;
-        let path = dir.join(format!("index-{watermark:020}.snap"));
-        let tmp = dir.join(format!(".index-{watermark:020}.tmp.{}", std::process::id()));
-        {
-            let mut out = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp)
-                .map_err(LivenError::Io)?;
-            out.write_all(&file).map_err(LivenError::Io)?;
-            out.sync_all().map_err(LivenError::Io)?;
-        }
-        fs::rename(&tmp, &path).map_err(LivenError::Io)?;
-        sync_data_dir(&dir).map_err(LivenError::Io)?;
-        if let Some(integrity) = &self.integrity {
-            integrity.append_snapshot(watermark, file_hash)?;
-        }
-        self.prune_snapshots(&path);
-        info!(
-            "wrote integrity snapshot {} (watermark {watermark})",
-            path.display()
-        );
-        Ok(Some(path))
+        self.snapshot_writer().write_snapshot()
     }
 
-    fn prune_snapshots(&self, keep: &Path) {
-        let dir = self.snapshots_dir();
-        let Ok(entries) = fs::read_dir(&dir) else {
+    /// Start (or replace) the periodic snapshot worker. `interval == 0` stops
+    /// any existing worker and disables the periodic path.
+    fn start_snapshot_worker(&self, interval: Duration) {
+        self.stop_snapshot_worker();
+        if interval.is_zero() {
             return;
-        };
-        let mut snapshots: Vec<(u64, PathBuf)> = entries
-            .filter_map(|e| e.ok())
-            .filter_map(|e| {
-                let path = e.path();
-                if path.extension().and_then(|s| s.to_str()) != Some("snap") {
-                    return None;
+        }
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_stop = stop.clone();
+        let writer = self.snapshot_writer();
+        let requested = self.snapshot_requested.clone();
+        let handle = std::thread::spawn(move || {
+            let mut last = Instant::now();
+            let tick = interval.min(Duration::from_secs(1));
+            loop {
+                let (lock, cv) = &*worker_stop;
+                let guard = lock.lock().unwrap();
+                let (guard, _) = cv.wait_timeout(guard, tick).unwrap();
+                if *guard {
+                    break;
                 }
-                let bytes = fs::read(&path).ok()?;
-                let header = snapshot::SnapshotHeader::decode(&bytes).ok()?;
-                Some((header.watermark, path))
-            })
-            .collect();
-        snapshots.sort_by_key(|(watermark, _)| std::cmp::Reverse(*watermark));
-        for (_, path) in snapshots.into_iter().skip(2) {
-            if path != keep {
-                let _ = fs::remove_file(path);
+                drop(guard);
+                let due = requested.swap(false, Ordering::SeqCst) || last.elapsed() >= interval;
+                if due {
+                    if let Err(e) = writer.write_snapshot() {
+                        warn!("scheduled snapshot failed: {e}");
+                    }
+                    last = Instant::now();
+                }
             }
+        });
+        *self.snapshot_worker.lock().unwrap() = Some(SnapshotWorker { stop, handle });
+    }
+
+    fn stop_snapshot_worker(&self) {
+        let worker = self.snapshot_worker.lock().unwrap().take();
+        if let Some(worker) = worker {
+            {
+                let (lock, cv) = &*worker.stop;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            let _ = worker.handle.join();
         }
     }
 
     /// Load the newest valid snapshot. Invalid snapshots are logged and ignored.
+    #[cfg(test)]
     fn load_snapshot(&self) -> Option<snapshot::SnapshotData> {
+        self.load_snapshot_with_deleted(&HashSet::new())
+    }
+
+    fn load_snapshot_with_deleted(&self, deleted: &HashSet<u64>) -> Option<snapshot::SnapshotData> {
         let dir = self.snapshots_dir();
         let entries = fs::read_dir(&dir).ok()?;
-        let mut snapshots: Vec<(u64, PathBuf)> = entries
-            .filter_map(|e| e.ok())
-            .filter_map(|e| {
-                let path = e.path();
-                if path.extension().and_then(|s| s.to_str()) != Some("snap") {
-                    return None;
-                }
-                let bytes = fs::read(&path).ok()?;
-                let header = snapshot::SnapshotHeader::decode(&bytes).ok()?;
-                Some((header.watermark, path))
-            })
-            .collect();
+        let mut snapshots: Vec<_> = entries.filter_map(snapshot_candidate).collect();
         snapshots.sort_by_key(|(watermark, _)| std::cmp::Reverse(*watermark));
         for (_, path) in snapshots {
-            match self.load_snapshot_file(&path) {
+            match self.load_snapshot_file(&path, deleted) {
                 Ok(data) => return Some(data),
                 Err(e) => warn!("discarding snapshot {}: {e}", path.display()),
             }
@@ -2962,7 +4084,11 @@ impl StorageEngine {
         None
     }
 
-    fn load_snapshot_file(&self, path: &Path) -> crate::error::Result<snapshot::SnapshotData> {
+    fn load_snapshot_file(
+        &self,
+        path: &Path,
+        deleted: &HashSet<u64>,
+    ) -> crate::error::Result<snapshot::SnapshotData> {
         let bytes = fs::read(path).map_err(LivenError::Io)?;
         let header = snapshot::SnapshotHeader::decode(&bytes)?;
         let payload_end = snapshot::SNAPSHOT_HEADER_LEN + header.payload_len as usize;
@@ -2972,8 +4098,11 @@ impl StorageEngine {
             ));
         }
         let payload = &bytes[snapshot::SNAPSHOT_HEADER_LEN..];
-        if crc32fast::hash(payload) != header.payload_crc32
-            || blake3::hash(payload).as_bytes() != &header.payload_hash
+        // v3 writes one strong hash (BLAKE3); v2 also carried a redundant
+        // full-payload CRC32, kept for loading old snapshots.
+        if blake3::hash(payload).as_bytes() != &header.payload_hash
+            || (header.version < snapshot::SNAPSHOT_VERSION
+                && crc32fast::hash(payload) != header.payload_crc32)
         {
             return Err(LivenError::Serialization(
                 "snapshot payload checksum mismatch".to_string(),
@@ -2990,27 +4119,101 @@ impl StorageEngine {
                 timestamp: header.created_ms,
                 type_tag: 0,
                 flags: header.flags,
-                payload_len: 0,
+                payload_len: (header.segment_set_hash.len() + payload.len()) as u32,
                 metadata: &header.segment_set_hash,
             };
-            cipher.decrypt(&aad, payload)?
+            std::borrow::Cow::Owned(cipher.decrypt(&aad, payload)?)
         } else {
-            payload.to_vec()
+            std::borrow::Cow::Borrowed(payload)
         };
-        let mut data = snapshot::decode_payload(&plain)?;
-        let mut ids = Self::referenced_ids(&data.primary, &data.timestamps);
-        // The active segment was mutable when the snapshot was written, so it is
-        // not part of the segment-set hash. If any entry points into it, it must
-        // still exist (a missing file means it was compacted away and this
-        // snapshot is stale).
-        let referenced_active = ids.remove(&data.active_id);
-        if referenced_active && !self.segment_path(data.active_id).exists() {
-            return Err(LivenError::Integrity(format!(
-                "snapshot references missing active segment {}",
-                data.active_id
-            )));
+        let mut data =
+            snapshot::decode_payload_with_watermark(&plain, header.version, header.watermark)?;
+        let mut ids = referenced_snapshot_ids(&data.primary, &data.timestamps);
+        if ids.iter().any(|id| deleted.contains(id))
+            || data
+                .sealed_segments
+                .iter()
+                .any(|segment| deleted.contains(&segment.id))
+        {
+            return Err(LivenError::Integrity(
+                "snapshot references a manifest-deleted segment".to_string(),
+            ));
         }
-        let segment_set_hash = self.snapshot_segment_set_hash(&ids)?;
+        // The mutable active segment is not in the segment-set hash. Even
+        // without a live pointer, a registry can be stale if compaction
+        // removed this segment and the later drop markers it contained.
+        let referenced_active = ids.remove(&data.active_id);
+        if referenced_active || !data.streams.is_empty() {
+            let active_path = self.segment_path(data.active_id);
+            if !active_path.exists() {
+                return Err(LivenError::Integrity(format!(
+                    "snapshot references missing active segment {}",
+                    data.active_id
+                )));
+            }
+            // The active segment may have grown since the cut, but it must not
+            // have been truncated below any frame the snapshot points at. The
+            // highest active offset is sufficient for truncation (only the tail
+            // is removed), but verify the frame itself so a torn or overwritten
+            // header that happens to look valid cannot pass.
+            let max_pointer = data
+                .primary
+                .iter()
+                .map(|(_, p)| p)
+                .chain(
+                    data.timestamps
+                        .iter()
+                        .flat_map(|(_, e)| e.iter().map(|(_, _, p)| p)),
+                )
+                .filter(|p| p.segment_id == data.active_id)
+                .max_by_key(|p| p.file_offset)
+                .copied();
+            if let Some(pointer) = max_pointer {
+                let offset = pointer.file_offset;
+                let file = File::open(&active_path).map_err(LivenError::Io)?;
+                let len = file.metadata().map_err(LivenError::Io)?.len();
+                if offset.saturating_add(26) > len {
+                    return Err(LivenError::Integrity(format!(
+                        "snapshot references active segment {} offset {offset} beyond file length {len}",
+                        data.active_id
+                    )));
+                }
+                let mut header = [0u8; 26];
+                file.read_exact_at(&mut header, offset)
+                    .map_err(LivenError::Io)?;
+                let (seq_id, timestamp, _, flags, payload_len, declared_crc) =
+                    decode_frame_header(&header);
+                if flags & FLAG_ENCRYPTED_PAYLOAD != 0 && self.cipher.is_none() {
+                    return Err(LivenError::EncryptedPayloadUnsupported {
+                        segment_id: data.active_id,
+                        offset,
+                    });
+                }
+                if seq_id != pointer.seq_id || timestamp != pointer.timestamp {
+                    return Err(LivenError::Integrity(format!(
+                        "snapshot references stale frame in active segment {} at offset {offset}",
+                        data.active_id
+                    )));
+                }
+                if offset.saturating_add(26).saturating_add(payload_len as u64) > len {
+                    return Err(LivenError::Integrity(format!(
+                        "snapshot references truncated frame in active segment {} at offset {offset}",
+                        data.active_id
+                    )));
+                }
+                let mut payload = vec![0u8; payload_len];
+                file.read_exact_at(&mut payload, offset + 26)
+                    .map_err(LivenError::Io)?;
+                if crc32fast::hash(&payload) != declared_crc {
+                    return Err(LivenError::Integrity(format!(
+                        "snapshot references corrupted frame in active segment {} at offset {offset}",
+                        data.active_id
+                    )));
+                }
+            }
+        }
+        let segment_set_hash =
+            snapshot_segment_set_hash_for(&self.data_dir, self.integrity.as_deref(), &ids)?;
         if segment_set_hash != header.segment_set_hash {
             return Err(LivenError::Integrity(
                 "snapshot segment set no longer matches the manifest/files".to_string(),
@@ -3020,11 +4223,87 @@ impl StorageEngine {
         data.created_ms = header.created_ms;
         data.highest_timestamp = header.highest_timestamp;
         data.segment_set_hash = header.segment_set_hash;
+        if !data.sealed_segments.is_empty() {
+            self.install_snapshot_segment_metadata(&data.sealed_segments);
+        }
         Ok(data)
+    }
+
+    /// Install segment metadata and sealed summaries carried by a v3 snapshot.
+    /// Summaries are charged to `index_ram_bytes` with their actual size.
+    fn install_snapshot_segment_metadata(&self, segments: &[snapshot::SnapshotSegment]) {
+        let mut delta = 0i64;
+        {
+            let mut map = self.history_segments.write().unwrap();
+            for segment in segments {
+                let mut meta = SegmentHistoryMeta {
+                    file_len: segment.file_len,
+                    first_seq: Some(segment.first_seq),
+                    last_seq: Some(segment.last_seq),
+                    summary: None,
+                    charged_bytes: 0,
+                };
+                if let Some(summary) = &segment.summary {
+                    meta.set_summary(summary.clone());
+                }
+                let old = map
+                    .get_mut(&segment.id)
+                    .map(|existing| existing.take_summary())
+                    .unwrap_or(0);
+                map.insert(segment.id, meta);
+                delta += map
+                    .get(&segment.id)
+                    .map(|m| m.charged_bytes as i64 - old as i64)
+                    .unwrap_or(0);
+            }
+        }
+        self.adjust_summary_charge(delta);
     }
 
     fn install_snapshot(&mut self, data: snapshot::SnapshotData) -> crate::error::Result<()> {
         let _active = self.active_file.lock().unwrap();
+        let timestamps: snapshot::StreamTimestamps = if data.version >= snapshot::SNAPSHOT_VERSION {
+            let mut per_stream: std::collections::BTreeMap<IndexKey, snapshot::TimestampEntries> =
+                std::collections::BTreeMap::new();
+            for (key, pointer) in &data.primary {
+                let stream = key.stream_prefix_of();
+                per_stream.entry(stream).or_default().push((
+                    pointer.timestamp,
+                    pointer.seq_id,
+                    *pointer,
+                ));
+            }
+            per_stream.into_iter().collect()
+        } else {
+            data.timestamps.clone()
+        };
+        {
+            // Replay enforces the per-namespace stream cap through
+            // `register_stream`; a snapshot installs streams directly, so it
+            // must apply the same cap.
+            let mut streams = self.streams_set.lock().unwrap();
+            let mut counts: HashMap<Vec<String>, usize> = HashMap::new();
+            for key in streams.keys() {
+                if let Some((ns, _)) = key.decode_stream() {
+                    *counts.entry(ns).or_default() += 1;
+                }
+            }
+            for key in data.streams {
+                let Some((ns, _)) = key.decode_stream() else {
+                    continue;
+                };
+                if streams.insert(key, Registration::Committed).is_some() {
+                    continue;
+                }
+                let count = counts.entry(ns).or_default();
+                if *count >= self.max_streams_per_namespace {
+                    return Err(LivenError::StreamLimitExceeded {
+                        max: self.max_streams_per_namespace,
+                    });
+                }
+                *count += 1;
+            }
+        }
         for (key, pointer) in data.primary {
             let charge = primary_charge(&key);
             self.index_ram_bytes.fetch_add(charge, Ordering::SeqCst);
@@ -3033,17 +4312,13 @@ impl StorageEngine {
                 .fetch_add(charge, Ordering::SeqCst);
             self.skipmap.insert(key, pointer);
         }
-        {
-            let mut streams = self.streams_set.lock().unwrap();
-            streams.extend(data.streams);
-        }
         // Charge one timestamp node per timestamp entry actually installed, so
         // the counters stay exact when a concurrent update left a primary entry
         // without its matching timestamp entry at the cut.
         let mut timestamp_charges: HashMap<Vec<String>, u64> = HashMap::new();
         {
             let mut indexes = self.timestamp_indexes.lock().unwrap();
-            for (stream, entries) in data.timestamps {
+            for (stream, entries) in timestamps {
                 let ns = stream.decode_stream().map(|(ns, _)| ns).unwrap_or_default();
                 if !entries.is_empty() {
                     *timestamp_charges.entry(ns).or_insert(0) +=
@@ -4016,7 +5291,8 @@ impl StorageEngine {
         self.ensure_writable()?;
         let index_key = self.index_key_ns(namespace, stream_name, key)?;
         self.ensure_key_segment_healthy(&index_key)?;
-        self.register_stream(namespace, stream_name)?;
+        let admission = self.stream_admission.read().unwrap();
+        self.register_stream(namespace, stream_name, Registration::Admitted)?;
         let ns_ram = self.namespace_counter(namespace);
 
         if !is_tombstone && !self.skipmap.contains_key(&index_key) {
@@ -4035,6 +5311,8 @@ impl StorageEngine {
         }
 
         let stream_key = crate::storage::key::StreamKey::from_str(key)?;
+        #[cfg(test)]
+        stream_registry_tests::before_enqueue();
         let (response_tx, rx) = std::sync::mpsc::sync_channel(1);
         self.ring_buffer.tx_send(ring_buffer::LogEntry::Single {
             namespace: namespace.to_vec(),
@@ -4045,6 +5323,7 @@ impl StorageEngine {
             is_tombstone,
             response_tx,
         })?;
+        drop(admission);
         Ok(rx)
     }
 
@@ -4111,7 +5390,8 @@ impl StorageEngine {
         self.ensure_writable()?;
         let index_key = self.index_key_ns(namespace, stream_name, key)?;
         self.ensure_key_segment_healthy(&index_key)?;
-        self.register_stream(namespace, stream_name)?;
+        let admission = self.stream_admission.read().unwrap();
+        self.register_stream(namespace, stream_name, Registration::Admitted)?;
         let ns_ram = self.namespace_counter(namespace);
 
         if !self.skipmap.contains_key(&index_key) {
@@ -4130,6 +5410,8 @@ impl StorageEngine {
         }
 
         let stream_key = crate::storage::key::StreamKey::from_str(key)?;
+        #[cfg(test)]
+        stream_registry_tests::before_enqueue();
         let (response_tx, rx) = std::sync::mpsc::sync_channel(1);
         self.ring_buffer.tx_send(ring_buffer::LogEntry::Replace {
             namespace: namespace.to_vec(),
@@ -4139,6 +5421,7 @@ impl StorageEngine {
             value,
             response_tx,
         })?;
+        drop(admission);
         rx.recv()
             .map_err(|e| LivenError::Internal(format!("LogRingBuffer coordination error: {}", e)))?
             .map_err(Into::into)
@@ -4172,6 +5455,23 @@ impl StorageEngine {
             .map_err(Into::into)
     }
 
+    /// Locks writes for one `(namespace, stream)` pair. Callers that touch
+    /// more than one stream acquire their stripes in ascending stripe-index
+    /// order; whole-namespace operations use the internal all-stripe lock.
+    pub fn lock_stream_writes(
+        &self,
+        namespace: &[String],
+        stream_name: &str,
+    ) -> std::sync::MutexGuard<'_, ()> {
+        self.write_locks.lock_stream(namespace, stream_name)
+    }
+
+    /// Locks every write stripe in ascending index order. Used only by
+    /// whole-namespace (tenant purge) operations.
+    pub(crate) fn lock_all_stream_writes(&self) -> Vec<std::sync::MutexGuard<'_, ()>> {
+        self.write_locks.lock_all()
+    }
+
     /// Unique insert into a namespace: fails if the key is already live or an
     /// insert for the same key is in flight.
     pub(crate) fn insert_ns(
@@ -4183,7 +5483,7 @@ impl StorageEngine {
     ) -> crate::error::Result<Record> {
         let index_key = self.index_key_ns(namespace, stream_name, key)?;
         let rx = {
-            let _guard = self.write_lock.lock().unwrap();
+            let _guard = self.lock_stream_writes(namespace, stream_name);
             if self.skipmap.contains_key(&index_key) || !self.mark_insert_pending(&index_key) {
                 return Err(LivenError::KeyAlreadyExists {
                     key: key.to_string(),
@@ -4235,9 +5535,10 @@ impl StorageEngine {
     ) -> crate::error::Result<std::sync::mpsc::Receiver<Result<Vec<Record>, ring_buffer::AckError>>>
     {
         self.ensure_writable()?;
+        let admission = self.stream_admission.read().unwrap();
         // Register every target stream (per-namespace cap); cheap and idempotent.
         for (stream_name, _, _) in &batch {
-            self.register_stream(namespace, stream_name)?;
+            self.register_stream(namespace, stream_name, Registration::Admitted)?;
         }
         let ns_ram = self.namespace_counter(namespace);
 
@@ -4248,6 +5549,8 @@ impl StorageEngine {
             records.push((stream_name, stream_key, value));
         }
 
+        #[cfg(test)]
+        stream_registry_tests::before_enqueue();
         let (response_tx, rx) = std::sync::mpsc::sync_channel(1);
         self.ring_buffer.tx_send(ring_buffer::LogEntry::Batch {
             namespace: namespace.to_vec(),
@@ -4255,6 +5558,7 @@ impl StorageEngine {
             records,
             response_tx,
         })?;
+        drop(admission);
         Ok(rx)
     }
 
@@ -4275,7 +5579,8 @@ impl StorageEngine {
         keys: &[String],
     ) -> crate::error::Result<Vec<Record>> {
         self.ensure_writable()?;
-        self.register_stream(namespace, stream_name)?;
+        let admission = self.stream_admission.read().unwrap();
+        self.register_stream(namespace, stream_name, Registration::Admitted)?;
         let ns_ram = self.namespace_counter(namespace);
 
         let mut stream_keys = Vec::with_capacity(keys.len());
@@ -4283,6 +5588,8 @@ impl StorageEngine {
             self.check_key_bytes(key)?;
             stream_keys.push(crate::storage::key::StreamKey::from_str(key)?);
         }
+        #[cfg(test)]
+        stream_registry_tests::before_enqueue();
         let (response_tx, rx) = std::sync::mpsc::sync_channel(1);
         let entry = ring_buffer::LogEntry::TombstoneBatch {
             namespace: namespace.to_vec(),
@@ -4292,6 +5599,7 @@ impl StorageEngine {
             response_tx,
         };
         self.ring_buffer.tx_send(entry)?;
+        drop(admission);
         let records = rx.recv().map_err(|e| {
             LivenError::Internal(format!("LogRingBuffer coordination error: {}", e))
         })??;
@@ -4306,6 +5614,7 @@ impl StorageEngine {
         stream_name: &str,
     ) -> crate::error::Result<()> {
         self.ensure_writable()?;
+        let _exclusive = self.stream_admission.write().unwrap();
         let ns_ram = self.namespace_counter(namespace);
         let (response_tx, rx) = std::sync::mpsc::sync_channel(1);
         self.ring_buffer
@@ -4331,6 +5640,41 @@ impl StorageEngine {
             Some(self.namespace_counter(&ns)),
             self.derived_watermark.clone(),
         )
+    }
+
+    /// The flusher holds this barrier from batch projection to publication.
+    /// Reserve under it so a vector allocation cannot spend headroom already
+    /// promised to a batch. Never retain the barrier during construction or I/O.
+    pub(crate) fn reserve_index_bytes(
+        &self,
+        namespace: &[String],
+        bytes: u64,
+    ) -> crate::error::Result<IndexCharge> {
+        let ns = self.namespace_counter(namespace);
+        let _barrier = self.active_file.lock().unwrap();
+        let limit = self.max_index_ram_bytes;
+        let reserve = |counter: &AtomicU64, max| {
+            counter.try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+                used.checked_add(bytes)
+                    .filter(|&next| next <= max && next <= i64::MAX as u64)
+            })
+        };
+        reserve(&self.index_ram_bytes, limit)
+            .map_err(|used| create_index_ram_limit_error(limit, used.saturating_add(bytes)))?;
+        let quota = self.namespace_index_ram_bytes.unwrap_or(u64::MAX);
+        if let Err(used) = reserve(&ns, quota) {
+            self.index_ram_bytes.fetch_sub(bytes, Ordering::SeqCst);
+            return Err(LivenError::NamespaceIndexRamLimitExceeded {
+                namespace: namespace_label(namespace),
+                max_bytes: quota,
+                current_bytes: used.saturating_add(bytes),
+            });
+        }
+        Ok(IndexCharge {
+            global: self.index_ram_bytes.clone(),
+            ns,
+            bytes,
+        })
     }
 
     /// Exact per-namespace index-RAM counter, created on first use.
@@ -4364,6 +5708,26 @@ impl StorageEngine {
                 "shred_tenant requires a configured cipher".to_string(),
             ));
         };
+        // Hold every stream write lock across key destruction and the purge so
+        // no writer can interleave with the tenant-wide operation.
+        let _all_writes = self.lock_all_stream_writes();
+        // Raw writers may not own a stripe, and queued writes have already
+        // released admission. Fence them before destroying the key: otherwise
+        // the flusher could create a fresh key and republish a purged stream.
+        let _exclusive = self.stream_admission.write().unwrap();
+        self.ensure_writable()?;
+        if self.pending_flush_entries.load(Ordering::SeqCst) != 0 {
+            // An empty FIFO batch acknowledges earlier publication without
+            // adding a frame. Do not recursively acquire shared admission.
+            let (response_tx, rx) = std::sync::mpsc::sync_channel(1);
+            self.ring_buffer.tx_send(ring_buffer::LogEntry::Batch {
+                namespace: Vec::new(),
+                ns_ram: self.namespace_counter(&[]),
+                records: Vec::new(),
+                response_tx,
+            })?;
+            rx.recv().map_err(|_| LivenError::FlusherTerminated)??;
+        }
         cipher.shred_tenant(tenant)?;
         // The key is destroyed and `PurgePending` is durable in the manifest.
         // A crash here resumes the purge in `open_engine`.
@@ -4400,6 +5764,7 @@ impl StorageEngine {
     /// segment over, then compact. The rollover is what guarantees the tenant's
     /// frames are no longer in the active segment, so compaction can delete every
     /// segment that held them.
+    /// Caller must hold every stream write lock (`lock_all_stream_writes`).
     fn purge_tenant_frames(&self, tenant: &str) -> crate::error::Result<()> {
         let mut removed: Vec<(IndexKey, Vec<String>, LogPointer)> = Vec::new();
         for entry in self.skipmap.iter() {
@@ -4411,11 +5776,9 @@ impl StorageEngine {
             }
         }
 
-        let mut streams_to_drop: HashSet<IndexKey> = HashSet::new();
         let mut namespaces_to_drop: HashSet<Vec<String>> = HashSet::new();
         for (index_key, namespace, pointer) in &removed {
             let stream_prefix = index_key.stream_prefix_of();
-            streams_to_drop.insert(stream_prefix.clone());
             namespaces_to_drop.insert(namespace.clone());
             if self.skipmap.remove(index_key).is_some() {
                 let charge = primary_charge(index_key);
@@ -4431,14 +5794,25 @@ impl StorageEngine {
         }
         {
             let mut set = self.streams_set.lock().unwrap();
-            for prefix in streams_to_drop {
-                set.remove(&prefix);
-            }
+            // Empty registrations also survive snapshots; purge them even
+            // when the tenant has no live primary entries left.
+            set.retain(|prefix, _| {
+                !prefix
+                    .decode_stream()
+                    .is_some_and(|(ns, _)| ns.first().is_some_and(|root| root == tenant))
+            });
         }
         {
             let mut map = self.namespace_ram.lock().unwrap();
             for namespace in namespaces_to_drop {
-                map.remove(&namespace);
+                // An outstanding memory-index handle can outlive invalidation.
+                // Keep its counter shared until the retained bytes are released.
+                if map
+                    .get(&namespace)
+                    .is_some_and(|ram| ram.load(Ordering::SeqCst) == 0)
+                {
+                    map.remove(&namespace);
+                }
             }
         }
 
@@ -4454,6 +5828,7 @@ impl StorageEngine {
         };
         for tenant in cipher.pending_purges() {
             info!("resuming pending shred purge for tenant {tenant}");
+            let _all_writes = self.lock_all_stream_writes();
             self.purge_tenant_frames(&tenant)?;
             cipher.mark_purge_complete(&tenant)?;
         }
@@ -4566,6 +5941,102 @@ impl StorageEngine {
     pub fn read_record(&self, pointer: LogPointer) -> crate::error::Result<Record> {
         let file = self.get_or_load_file_handle(pointer.segment_id)?;
         self.read_record_with_file(&file, pointer)
+    }
+
+    /// A missing segment file is the signature of a pointer superseded by
+    /// compaction. Other I/O and integrity failures are genuine storage errors.
+    fn is_missing_segment_error(error: &LivenError) -> bool {
+        matches!(error, LivenError::Io(io) if io.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    /// Current primary-index pointer for `key`, stable across compaction and
+    /// writer pointer swaps. `SkipMap::insert` replaces a node by marking the
+    /// old one and inserting a new one, so a concurrent `get` can briefly see
+    /// no entry; pointer writers hold `active_file` across the index update, so
+    /// taking the same barrier on a miss yields a stable answer.
+    fn stable_live_pointer(&self, key: &IndexKey) -> Option<LogPointer> {
+        if let Some(entry) = self.skipmap.get(key) {
+            return Some(*entry.value());
+        }
+        if !self.compaction_swapping.load(Ordering::Acquire) {
+            return None;
+        }
+        let _active = self.active_file.lock().unwrap();
+        self.skipmap.get(key).map(|entry| *entry.value())
+    }
+
+    fn stable_timestamp_pointer(
+        &self,
+        index: &Arc<timestamp_index::TimestampIndex>,
+        timestamp: i64,
+        seq_id: u64,
+    ) -> Option<LogPointer> {
+        if let Some(pointer) = index.get(timestamp, seq_id) {
+            return Some(pointer);
+        }
+        if !self.compaction_swapping.load(Ordering::Acquire) {
+            return None;
+        }
+        let _active = self.active_file.lock().unwrap();
+        index.get(timestamp, seq_id)
+    }
+
+    /// Snapshot up to `limit` live index entries for `prefix` after `after`.
+    /// Holding `active_file` for one chunk prevents compaction's replace-based
+    /// pointer swap from hiding a key from range iteration; chunks keep the
+    /// barrier short and advance by the last key seen.
+    fn collect_live_entries_chunk(
+        &self,
+        prefix: &IndexKey,
+        after: Option<&IndexKey>,
+        limit: usize,
+    ) -> Vec<(IndexKey, LogPointer)> {
+        use std::ops::Bound;
+        let _active = self.active_file.lock().unwrap();
+        let lower = match after {
+            Some(key) => Bound::Excluded(key),
+            None => Bound::Included(prefix),
+        };
+        let mut entries = Vec::with_capacity(limit.min(4096));
+        for entry in self.skipmap.range::<IndexKey, _>((lower, Bound::Unbounded)) {
+            if !prefix.is_prefix_of(entry.key()) {
+                break;
+            }
+            entries.push((entry.key().clone(), *entry.value()));
+            if entries.len() >= limit {
+                break;
+            }
+        }
+        entries
+    }
+
+    /// Read a pointer, following at most a few bounded relocations published by
+    /// compaction. `refresh` returns the current pointer for the same logical
+    /// entry, or `None` when the entry no longer exists. A missing file with no
+    /// relocated pointer is a genuine storage error and is returned unchanged.
+    fn read_record_following_relocation(
+        &self,
+        pointer: LogPointer,
+        mut refresh: impl FnMut() -> Option<LogPointer>,
+    ) -> crate::error::Result<Option<Record>> {
+        const MAX_RELOCATION_RETRIES: usize = 4;
+        let mut current = pointer;
+        for attempt in 0..=MAX_RELOCATION_RETRIES {
+            match self.read_record(current) {
+                Ok(record) => return Ok(Some(record)),
+                Err(error) if Self::is_missing_segment_error(&error) => {
+                    let Some(next) = refresh() else {
+                        return Ok(None);
+                    };
+                    if next == current || attempt == MAX_RELOCATION_RETRIES {
+                        return Err(error);
+                    }
+                    current = next;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("relocation loop always returns")
     }
 
     /// Like [`read_record`](Self::read_record) but with an already-resolved file
@@ -4707,17 +6178,29 @@ impl StorageEngine {
         stream_name: &str,
         key: &str,
     ) -> crate::error::Result<Option<Record>> {
-        let index_key = self.index_key_ns(namespace, stream_name, key)?;
-        if let Some(entry) = self.skipmap.get(&index_key) {
-            Ok(Some(self.read_record(*entry.value())?))
-        } else {
-            Ok(None)
+        if namespace.is_empty() && stream_name == crate::security::AUTH_SYSTEM_STREAM {
+            note_auth_lookup_probe(0, 1);
         }
+        let index_key = self.index_key_ns(namespace, stream_name, key)?;
+        let Some(pointer) = self.stable_live_pointer(&index_key) else {
+            return Ok(None);
+        };
+        run_read_test_hook();
+        self.read_record_following_relocation(pointer, || self.stable_live_pointer(&index_key))
     }
 
     /// Lists all streams in the default (empty) namespace.
     pub fn list_streams(&self) -> Vec<String> {
         self.list_streams_ns(&[])
+    }
+
+    /// True when `stream_name` exists in `namespace`, without materializing
+    /// the stream-name list.
+    pub(crate) fn stream_exists_ns(&self, namespace: &[String], stream_name: &str) -> bool {
+        let Ok(prefix) = IndexKey::stream_prefix(namespace, stream_name) else {
+            return false;
+        };
+        self.streams_set.lock().unwrap().contains_key(&prefix)
     }
 
     /// Lists all streams in `namespace`, decoding them from the stream-prefix set.
@@ -4726,7 +6209,7 @@ impl StorageEngine {
             return Vec::new();
         };
         let set = self.streams_set.lock().unwrap();
-        set.iter()
+        set.keys()
             .filter_map(|k| {
                 if !ns_prefix.is_prefix_of(k) {
                     return None;
@@ -4737,12 +6220,6 @@ impl StorageEngine {
             .collect()
     }
 
-    /// Remove a stream from the default namespace's registry.
-    pub(crate) fn remove_stream(&self, stream: &str) {
-        self.remove_stream_ns(&[], stream);
-    }
-
-    /// Remove a stream from a namespace's registry.
     pub(crate) fn remove_stream_ns(&self, namespace: &[String], stream: &str) {
         if let Ok(prefix) = IndexKey::stream_prefix(namespace, stream) {
             self.streams_set.lock().unwrap().remove(&prefix);
@@ -4751,20 +6228,28 @@ impl StorageEngine {
 
     /// Register `(namespace, stream)`, enforcing the per-namespace stream cap.
     /// Idempotent for an already-registered stream.
-    fn register_stream(&self, namespace: &[String], stream: &str) -> crate::error::Result<()> {
+    fn register_stream(
+        &self,
+        namespace: &[String],
+        stream: &str,
+        state: Registration,
+    ) -> crate::error::Result<()> {
         let prefix = IndexKey::stream_prefix(namespace, stream)?;
         let mut set = self.streams_set.lock().unwrap();
-        if set.contains(&prefix) {
+        if let Some(current) = set.get_mut(&prefix) {
+            if state == Registration::Committed {
+                *current = state;
+            }
             return Ok(());
         }
         let ns_prefix = IndexKey::namespace_prefix(namespace)?;
-        let count = set.iter().filter(|k| ns_prefix.is_prefix_of(k)).count();
+        let count = set.keys().filter(|k| ns_prefix.is_prefix_of(k)).count();
         if count >= self.max_streams_per_namespace {
             return Err(LivenError::StreamLimitExceeded {
                 max: self.max_streams_per_namespace,
             });
         }
-        set.insert(prefix);
+        set.insert(prefix, state);
         Ok(())
     }
 
@@ -4775,19 +6260,107 @@ impl StorageEngine {
 
     /// Namespace-aware [`list_keys`](Self::list_keys).
     pub(crate) fn list_keys_ns(&self, namespace: &[String], stream_name: &str) -> Vec<String> {
+        if namespace.is_empty() && stream_name == crate::security::AUTH_SYSTEM_STREAM {
+            note_auth_lookup_probe(1, 0);
+        }
         let Ok(prefix) = IndexKey::stream_prefix(namespace, stream_name) else {
             return Vec::new();
         };
         let mut keys = Vec::new();
-        for entry in self.skipmap.iter() {
-            if !prefix.is_prefix_of(entry.key()) {
-                continue;
+        let mut after: Option<IndexKey> = None;
+        loop {
+            let chunk = self.collect_live_entries_chunk(&prefix, after.as_ref(), 4096);
+            let count = chunk.len();
+            if count == 0 {
+                break;
             }
-            if let Some(bytes) = entry.key().key_bytes() {
-                keys.push(String::from_utf8_lossy(bytes).into_owned());
+            after = chunk.last().map(|(key, _)| key.clone());
+            for (key, _) in chunk {
+                if let Some(bytes) = key.key_bytes() {
+                    keys.push(String::from_utf8_lossy(bytes).into_owned());
+                }
+            }
+            if count < 4096 {
+                break;
             }
         }
         keys
+    }
+
+    /// Estimated bytes currently charged to the derived authentication index
+    /// (test-hooks).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn auth_index_charged_bytes(&self) -> u64 {
+        self.auth_lookup_index.lock().unwrap().charged_bytes()
+    }
+
+    /// Candidate storage key for an authentication credential hash.
+    #[cfg(feature = "server")]
+    pub(crate) fn auth_storage_key_for_hash(&self, hash: &str) -> Option<String> {
+        let index = self.auth_lookup_index.lock().unwrap();
+        index
+            .by_hash
+            .get(hash)
+            .and_then(|set| set.first())
+            .map(str::to_string)
+    }
+
+    /// Candidate storage key for an authentication record's `key_id` field.
+    #[cfg(feature = "server")]
+    pub(crate) fn auth_storage_key_for_key_id(&self, key_id: &str) -> Option<String> {
+        let index = self.auth_lookup_index.lock().unwrap();
+        index
+            .by_key_id
+            .get(key_id)
+            .and_then(|set| set.first())
+            .map(str::to_string)
+    }
+
+    /// Rebuild the derived authentication lookup index from the recovered
+    /// primary index and stored record values.
+    fn rebuild_auth_lookup_index(&self) -> crate::error::Result<()> {
+        let prefix = IndexKey::stream_prefix(&[], crate::security::AUTH_SYSTEM_STREAM)?;
+        let mut entries = Vec::new();
+        for entry in self.skipmap.iter() {
+            if prefix.is_prefix_of(entry.key())
+                && let Some(bytes) = entry.key().key_bytes()
+                && let Ok(storage_key) = std::str::from_utf8(bytes)
+            {
+                entries.push((storage_key.to_string(), *entry.value()));
+            }
+        }
+        let mut rebuilt = AuthLookupIndex::default();
+        for (storage_key, pointer) in entries {
+            if let Ok(record) = self.read_record(pointer)
+                && record.namespace.is_empty()
+                && record.stream_name == crate::security::AUTH_SYSTEM_STREAM
+            {
+                rebuilt.apply_record(&storage_key, &record.value, false);
+            }
+        }
+        let charge = rebuilt.charged_bytes();
+        *self.auth_lookup_index.lock().unwrap() = rebuilt;
+        if charge > 0 {
+            adjust_history_charge(&self.index_ram_bytes, charge as i64);
+            adjust_signed_charge(&self.namespace_counter(&[]), charge as i64);
+            let current = self.index_ram_bytes.load(Ordering::SeqCst);
+            if current > self.max_index_ram_bytes {
+                if self.recovery_mode == RecoveryMode::Strict {
+                    return Err(create_index_ram_limit_error(
+                        self.max_index_ram_bytes,
+                        current,
+                    ));
+                }
+                let needed_mb = current.div_ceil(1024 * 1024).max(1);
+                warn!(
+                    "RECOVERY: index RAM limit exceeded: {} bytes used of {} allowed. Loaded anyway; new keys will be rejected until usage drops or the limit is raised. Set limits.max_index_ram_mb to at least {} to clear this.",
+                    current, self.max_index_ram_bytes, needed_mb
+                );
+                self.index_high_water_reached.store(true, Ordering::SeqCst);
+            }
+        }
+        Ok(())
     }
 
     /// Scans all historical records from all segments sequentially using safe
@@ -4797,12 +6370,12 @@ impl StorageEngine {
     /// [`StorageEngine::scan_live_stream`]. Kept for the opt-in history view.
     #[tracing::instrument(skip(self))]
     pub fn scan_historical(&self) -> crate::error::Result<Vec<Record>> {
-        self.scan_segment_frames(usize::MAX, None, false, true)
+        self.scan_segment_frames(usize::MAX, None, false, true, None)
     }
 
     /// Like [`StorageEngine::scan_historical`] but stops early after `max_records`.
     pub fn scan_historical_limited(&self, max_records: usize) -> crate::error::Result<Vec<Record>> {
-        self.scan_segment_frames(max_records, None, false, true)
+        self.scan_segment_frames(max_records, None, false, true, None)
     }
 
     /// Segment-scan limited to `stream_name` (latest live version per key, no tombstones).
@@ -4811,30 +6384,684 @@ impl StorageEngine {
         stream_name: &str,
         max_records: usize,
     ) -> crate::error::Result<Vec<Record>> {
-        self.scan_segment_frames(max_records, Some(stream_name), false, true)
+        self.scan_segment_frames(max_records, Some(stream_name), false, true, None)
+    }
+
+    /// Cancellable segment scan used by subscription replay. Returns an empty
+    /// result when `cancel` is set before or during the scan.
+    pub(crate) fn scan_historical_with_cancel(
+        &self,
+        stream_filter: Option<&str>,
+        max_records: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> crate::error::Result<Vec<Record>> {
+        self.scan_segment_frames(max_records, stream_filter, false, true, cancel)
+    }
+
+    fn adjust_summary_charge(&self, delta: i64) {
+        adjust_history_charge(&self.index_ram_bytes, delta);
+    }
+
+    fn list_segment_files(&self) -> crate::error::Result<Vec<(u64, PathBuf, u64)>> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(&self.data_dir).map_err(LivenError::Io)? {
+            let entry = entry.map_err(LivenError::Io)?;
+            let path = entry.path();
+            if path.is_file()
+                && path.extension().and_then(|s| s.to_str()) == Some("liven")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && let Ok(segment_id) = stem.parse::<u64>()
+            {
+                let file_len = path.metadata().map_err(LivenError::Io)?.len();
+                files.push((segment_id, path, file_len));
+            }
+        }
+        files.sort_by_key(|(id, _, _)| *id);
+        Ok(files)
+    }
+
+    /// The caller pins segment files with backup_lock, not the flusher barrier.
+    fn build_history_summary(
+        &self,
+        segment_id: u64,
+        path: &Path,
+        file_len: u64,
+        reservation: &mut SummaryReservation<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> crate::error::Result<Option<SegmentHistoryMeta>> {
+        let mut summary = summary::SegmentSummary::new();
+        if !reservation.grow(summary.charged_bytes()) {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        if let Some(hook) = snapshot_v3_tests::SUMMARY_SCAN.take() {
+            hook();
+        }
+        let file = File::open(path).map_err(LivenError::Io)?;
+        if file.metadata().map_err(LivenError::Io)?.len() < file_len {
+            return Ok(None);
+        }
+        let (format, frame_start) = detect_segment_format(&file, segment_id)?;
+        let mut meta = SegmentHistoryMeta::new(file_len);
+        if format == SegmentFormat::V2TornHeader || frame_start >= file_len {
+            meta.set_summary(summary);
+            return Ok(Some(meta));
+        }
+        let mut scan_end = file_len;
+        let mut has_footer = false;
+        if format == SegmentFormat::V3
+            && let Some((_, start)) = read_segment_footer(&file, file_len)?
+        {
+            scan_end = start.min(file_len);
+            has_footer = true;
+        }
+        let allow_partial_footer = format == SegmentFormat::V3 && !has_footer;
+        let mut scanner = log_reader::SegmentLogScanner::new(
+            file,
+            segment_id,
+            file_len,
+            scan_end,
+            frame_start,
+            0,
+            allow_partial_footer,
+            self.cipher.clone(),
+        )?;
+        while let Some(frame) = scanner.next_frame()? {
+            if scan_cancelled(cancel) {
+                return Ok(None);
+            }
+            if frame.flags & FLAG_STREAM_DROP != 0 || frame.shredded {
+                continue;
+            }
+            let Some(parsed) = frame.parsed.as_ref() else {
+                continue;
+            };
+            let index_key = IndexKey::new(
+                &parsed.namespace,
+                &parsed.stream_name,
+                parsed.key.as_bytes(),
+            )?;
+            let stream_prefix = index_key.stream_prefix_of();
+            if !reservation.grow(summary.insertion_charge(&stream_prefix)) {
+                return Ok(None);
+            }
+            summary.insert_frame(&index_key, &stream_prefix, frame.timestamp);
+        }
+        let (_file, outcome) = scanner.finish();
+        if outcome.tear.is_some() {
+            return Ok(None);
+        }
+        if outcome.has_frame {
+            meta.first_seq = Some(outcome.min_seq);
+            meta.last_seq = Some(outcome.max_seq);
+        }
+        meta.set_summary(summary);
+        Ok(Some(meta))
+    }
+
+    fn remove_history_metas(&self, segment_ids: &[u64]) {
+        let mut subtract = 0u64;
+        {
+            let mut map = self.history_segments.write().unwrap();
+            for id in segment_ids {
+                if let Some(meta) = map.remove(id) {
+                    subtract += meta.charged_bytes;
+                }
+            }
+        }
+        if subtract > 0 {
+            self.adjust_summary_charge(-(subtract as i64));
+        }
+    }
+
+    fn install_replayed_segment_metadata(&self, entries: Vec<(u64, SegmentHistoryMeta)>) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut delta = 0i64;
+        {
+            let mut map = self.history_segments.write().unwrap();
+            for (segment_id, wrapper_meta) in entries {
+                let old = map
+                    .get_mut(&segment_id)
+                    .map(|existing| existing.take_summary())
+                    .unwrap_or(0);
+                map.insert(segment_id, wrapper_meta);
+                delta -= old as i64;
+            }
+        }
+        self.adjust_summary_charge(delta);
+    }
+
+    /// Callers hold backup_lock for this inventory and the subsequent scan.
+    /// Missing summaries are always candidates, including while another query builds.
+    fn ensure_history_summaries(&self, cancel: Option<&AtomicBool>) -> crate::error::Result<()> {
+        let active_id = self.active_segment_id.load(Ordering::SeqCst);
+        let files = self.list_segment_files()?;
+        let present: HashSet<u64> = files.iter().map(|(id, _, _)| *id).collect();
+        let mut missing = Vec::new();
+        {
+            let mut map = self.history_segments.write().unwrap();
+            // Rollover can publish a new active segment after directory enumeration.
+            map.retain(|id, meta| {
+                if present.contains(id) || (*id >= active_id && *id < COMPACTION_ID_BASE) {
+                    return true;
+                }
+                self.adjust_summary_charge(-(meta.take_summary() as i64));
+                false
+            });
+            for (id, path, len) in files {
+                // Compaction renames its output before taking backup_lock for
+                // the input/output swap. Do not scan both generations.
+                if id >= COMPACTION_ID_BASE && id > self.max_segment_id && !map.contains_key(&id) {
+                    continue;
+                }
+                let meta = map
+                    .entry(id)
+                    .or_insert_with(|| SegmentHistoryMeta::new(len));
+                if id > active_id && id < COMPACTION_ID_BASE {
+                    continue;
+                }
+                if id != active_id && meta.file_len != len {
+                    self.adjust_summary_charge(-(meta.take_summary() as i64));
+                    meta.file_len = len;
+                }
+                if meta.summary.is_none() {
+                    missing.push((id, path, len));
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let Ok(_builder) = self.history_build.try_lock() else {
+            return Ok(());
+        };
+        for (id, path, len) in missing {
+            if scan_cancelled(cancel) {
+                break;
+            }
+            if self
+                .history_segments
+                .read()
+                .unwrap()
+                .get(&id)
+                .is_some_and(|m| m.summary.is_some())
+            {
+                continue;
+            }
+            // active_size advances only after successful group publication.
+            // A disk stat can include bytes from an unacknowledged write.
+            let active = id == active_id;
+            let cut = if active {
+                let Some(size) = self.capture_active_len(id) else {
+                    continue;
+                };
+                size
+            } else {
+                len
+            };
+            let mut reservation = SummaryReservation {
+                engine: self,
+                bytes: 0,
+            };
+            let Some(candidate) =
+                self.build_history_summary(id, &path, cut, &mut reservation, cancel)?
+            else {
+                continue;
+            };
+            // No replay journal or retry: a changed prefix cannot safely prune.
+            // Leave it missing for the full scan and a later lazy build.
+            let _publish = self.active_file.lock().unwrap();
+            if scan_cancelled(cancel)
+                || (active
+                    && (self.active_segment_id() != id || *self.active_size.lock().unwrap() != cut))
+            {
+                continue;
+            }
+            let mut map = self.history_segments.write().unwrap();
+            if let Some(meta) = map.get_mut(&id)
+                && meta.summary.is_none()
+            {
+                debug_assert_eq!(candidate.charged_bytes, reservation.bytes);
+                *meta = candidate;
+                reservation.bytes = 0;
+            }
+        }
+        Ok(())
+    }
+
+    fn capture_active_len(&self, segment_id: u64) -> Option<u64> {
+        if segment_id != self.active_segment_id() {
+            return None;
+        }
+        let _barrier = self.active_file.lock().unwrap();
+        (segment_id == self.active_segment_id()).then(|| *self.active_size.lock().unwrap())
+    }
+
+    fn history_candidates(
+        &self,
+        predicate: impl Fn(&summary::SegmentSummary) -> bool,
+    ) -> Vec<(u64, PathBuf)> {
+        let map = self.history_segments.read().unwrap();
+        map.iter()
+            .filter(|(_, meta)| meta.summary.as_ref().is_none_or(&predicate))
+            .map(|(id, _)| (*id, self.segment_path(*id)))
+            .collect()
+    }
+
+    fn scan_history_segment_frames<F>(
+        &self,
+        segment_id: u64,
+        path: &Path,
+        active_len: Option<u64>,
+        cancel: Option<&AtomicBool>,
+        mut on_frame: F,
+    ) -> crate::error::Result<()>
+    where
+        F: FnMut(&log_reader::LogFrame, &log_reader::ParsedLogPayload) -> crate::error::Result<()>,
+    {
+        if scan_cancelled(cancel) {
+            return Ok(());
+        }
+        let file = File::open(path).map_err(LivenError::Io)?;
+        let actual_len = file.metadata().map_err(LivenError::Io)?.len();
+        let file_len = active_len.map_or(actual_len, |l| l.min(actual_len));
+        let (format, frame_start) = match detect_segment_format(&file, segment_id) {
+            Ok(value) => value,
+            Err(_) => return Ok(()),
+        };
+        if format == SegmentFormat::V2TornHeader || frame_start >= file_len {
+            return Ok(());
+        }
+        let mut scan_end = file_len;
+        let mut has_footer = false;
+        if format == SegmentFormat::V3
+            && let Some((_, start)) = read_segment_footer(&file, file_len)?
+        {
+            scan_end = start.min(file_len);
+            has_footer = true;
+        }
+        let allow_partial_footer = format == SegmentFormat::V3 && !has_footer;
+        let mut scanner = log_reader::SegmentLogScanner::new(
+            file,
+            segment_id,
+            file_len,
+            scan_end,
+            frame_start,
+            0,
+            allow_partial_footer,
+            self.cipher.clone(),
+        )?;
+        while !scan_cancelled(cancel) {
+            let Some(frame) = scanner.next_frame()? else {
+                break;
+            };
+            if frame.flags & FLAG_STREAM_DROP != 0 || frame.shredded {
+                continue;
+            }
+            let Some(parsed) = frame.parsed.as_ref() else {
+                continue;
+            };
+            on_frame(&frame, parsed)?;
+        }
+        Ok(())
+    }
+
+    fn finish_history_records(
+        &self,
+        mut records: Vec<Record>,
+        max_records: usize,
+    ) -> crate::error::Result<Vec<Record>> {
+        let effective_limit = std::cmp::min(max_records, self.max_scan_results);
+        if max_records > self.max_scan_results && records.len() >= self.max_scan_results {
+            return Err(LivenError::Query(format!(
+                "Scan result limit reached ({} records).\n   Refine your query with filter(), limit(), or a key-based lookup.\n   Override with max_scan_results in liven.toml.",
+                self.max_scan_results
+            )));
+        }
+        records.sort_by_key(|r| r.sequence_id);
+        records.truncate(effective_limit);
+        Ok(records)
+    }
+
+    fn decode_history_frame(
+        &self,
+        frame: &log_reader::LogFrame,
+    ) -> crate::error::Result<Option<Record>> {
+        let decoded = decode_frame_payload(
+            self.cipher.as_deref(),
+            &frame.payload,
+            frame.crc32,
+            frame.segment_id,
+            frame.file_offset,
+            frame.seq_id,
+            frame.timestamp,
+            frame.type_tag,
+            frame.flags,
+        );
+        match decoded {
+            Ok(record) => Ok(Some(record)),
+            Err(LivenError::Integrity(message)) => Err(LivenError::Integrity(message)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn read_history_pointers(
+        &self,
+        mut pointers: Vec<(IndexKey, LogPointer)>,
+        max_records: usize,
+    ) -> crate::error::Result<Vec<Record>> {
+        let effective_limit = std::cmp::min(max_records, self.max_scan_results);
+        pointers.sort_by_key(|(_, pointer)| pointer.seq_id);
+        if max_records > self.max_scan_results && pointers.len() >= self.max_scan_results {
+            return Err(LivenError::Query(format!(
+                "Scan result limit reached ({} records).\n   Refine your query with filter(), limit(), or a key-based lookup.\n   Override with max_scan_results in liven.toml.",
+                self.max_scan_results
+            )));
+        }
+        run_read_test_hook();
+        let mut records = Vec::with_capacity(pointers.len().min(effective_limit));
+        for (key, pointer) in pointers.into_iter().take(effective_limit) {
+            self.frames_read.fetch_add(1, Ordering::Relaxed);
+            let Some(record) = self.read_record_following_relocation(pointer, || {
+                self.stable_live_pointer(&key)
+                    .filter(|current| current.seq_id == pointer.seq_id)
+            })?
+            else {
+                // The historical version is no longer present: compaction only
+                // copies the current live version, so an older version that was
+                // removed by compaction is consistent with post-compaction state.
+                continue;
+            };
+            records.push(record);
+        }
+        records.sort_by_key(|r| r.sequence_id);
+        Ok(records)
+    }
+
+    fn collect_history_stream_records(
+        &self,
+        stream_name: &str,
+        namespace: Option<&[String]>,
+        time_range: Option<(i64, i64)>,
+        max_records: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> crate::error::Result<Vec<Record>> {
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
+        }
+        run_scan_test_hook(stream_name);
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
+        }
+        // Direct segment-file reader: keep compaction/retention from unlinking
+        // inputs until the candidate snapshot has been scanned.
+        let _backup = self.backup_lock.read().unwrap();
+        self.ensure_history_summaries(cancel)?;
+        let candidates = self.history_candidates(|summary| {
+            summary.contains_stream(stream_name, namespace)
+                && time_range.is_none_or(|(start, end)| summary.timestamp_overlaps(start, end))
+        });
+        let mut records = Vec::new();
+        for (segment_id, path) in candidates {
+            if scan_cancelled(cancel) {
+                return Ok(Vec::new());
+            }
+            let active_len = self.capture_active_len(segment_id);
+            self.scan_history_segment_frames(
+                segment_id,
+                &path,
+                active_len,
+                cancel,
+                |frame, parsed| {
+                    if parsed.stream_name != stream_name
+                        || namespace.is_some_and(|expected| parsed.namespace != expected)
+                    {
+                        return Ok(());
+                    }
+                    if let Some((start, end)) = time_range
+                        && (frame.timestamp < start || frame.timestamp > end)
+                    {
+                        return Ok(());
+                    }
+                    self.frames_read.fetch_add(1, Ordering::Relaxed);
+                    if let Some(record) = self.decode_history_frame(frame)? {
+                        records.push(record);
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
+        }
+        self.finish_history_records(records, max_records)
+    }
+
+    fn collect_history_key_records(
+        &self,
+        stream_name: &str,
+        key: &str,
+        namespace: Option<&[String]>,
+        max_records: usize,
+    ) -> crate::error::Result<Vec<Record>> {
+        let _backup = self.backup_lock.read().unwrap();
+        self.ensure_history_summaries(None)?;
+        let candidates = self.history_candidates(|summary| {
+            summary.may_contain_stream_key(stream_name, namespace, key)
+        });
+        let mut records = Vec::new();
+        for (segment_id, path) in candidates {
+            let active_len = self.capture_active_len(segment_id);
+            self.scan_history_segment_frames(
+                segment_id,
+                &path,
+                active_len,
+                None,
+                |frame, parsed| {
+                    if parsed.stream_name != stream_name
+                        || namespace.is_some_and(|expected| parsed.namespace != expected)
+                        || parsed.key.as_str() != key
+                    {
+                        return Ok(());
+                    }
+                    self.frames_read.fetch_add(1, Ordering::Relaxed);
+                    if let Some(record) = self.decode_history_frame(frame)? {
+                        records.push(record);
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        self.finish_history_records(records, max_records)
+    }
+
+    fn collect_history_latest_at_records(
+        &self,
+        namespace: &[String],
+        stream_name: &str,
+        at_ms: i64,
+        max_records: usize,
+    ) -> crate::error::Result<Vec<Record>> {
+        let _backup = self.backup_lock.read().unwrap();
+        self.ensure_history_summaries(None)?;
+        let candidates = self.history_candidates(|summary| {
+            summary.contains_stream(stream_name, Some(namespace))
+                && summary.min_timestamp() <= at_ms
+        });
+        let mut latest: HashMap<IndexKey, LogPointer> = HashMap::new();
+        for (segment_id, path) in candidates {
+            let active_len = self.capture_active_len(segment_id);
+            self.scan_history_segment_frames(
+                segment_id,
+                &path,
+                active_len,
+                None,
+                |frame, parsed| {
+                    if parsed.stream_name != stream_name
+                        || parsed.namespace != namespace
+                        || frame.timestamp > at_ms
+                    {
+                        return Ok(());
+                    }
+                    let index_key = IndexKey::new(
+                        &parsed.namespace,
+                        &parsed.stream_name,
+                        parsed.key.as_bytes(),
+                    )?;
+                    let pointer = LogPointer {
+                        segment_id,
+                        file_offset: frame.file_offset,
+                        seq_id: frame.seq_id,
+                        timestamp: frame.timestamp,
+                    };
+                    let replace = latest
+                        .get(&index_key)
+                        .is_none_or(|current| pointer.seq_id > current.seq_id);
+                    if replace {
+                        latest.insert(index_key, pointer);
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        let pointers: Vec<(IndexKey, LogPointer)> = latest.into_iter().collect();
+        self.read_history_pointers(pointers, max_records)
     }
 
     /// Opt-in history view for `stream_name`: **every** frame, including tombstones
     /// and superseded versions, in ascending `sequence_id` order.
     ///
-    /// Cost is proportional to the whole database (full segment scan), so this is
-    /// only used when a query explicitly asks for history.
+    /// Uses per-segment history summaries to skip segments that cannot contain
+    /// the stream or the requested time range; frames are read lazily with the
+    /// buffered log reader.
     pub fn scan_history_stream(
         &self,
         stream_name: &str,
         max_records: usize,
     ) -> crate::error::Result<Vec<Record>> {
-        let mut records = self.scan_segment_frames(max_records, Some(stream_name), true, false)?;
-        records.sort_by_key(|r| r.sequence_id);
-        Ok(records)
+        self.collect_history_stream_records(stream_name, None, None, max_records, None)
+    }
+
+    /// Cancellable history scan used by subscription replay.
+    pub(crate) fn scan_history_stream_with_cancel(
+        &self,
+        stream_name: &str,
+        max_records: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> crate::error::Result<Vec<Record>> {
+        self.collect_history_stream_records(stream_name, None, None, max_records, cancel)
+    }
+
+    /// History for one stream restricted to frames whose timestamps fall in
+    /// `[start_ms, end_ms]` inclusive.
+    pub fn scan_history_stream_time(
+        &self,
+        stream_name: &str,
+        start_ms: i64,
+        end_ms: i64,
+        max_records: usize,
+    ) -> crate::error::Result<Vec<Record>> {
+        self.collect_history_stream_records(
+            stream_name,
+            None,
+            Some((start_ms, end_ms)),
+            max_records,
+            None,
+        )
+    }
+
+    /// History for one key in a stream (all versions, including tombstones).
+    pub fn scan_history_stream_key(
+        &self,
+        stream_name: &str,
+        key: &str,
+        max_records: usize,
+    ) -> crate::error::Result<Vec<Record>> {
+        self.collect_history_key_records(stream_name, key, None, max_records)
+    }
+
+    /// Namespace-scoped history for one key.
+    pub(crate) fn scan_history_stream_key_ns(
+        &self,
+        namespace: &[String],
+        stream_name: &str,
+        key: &str,
+        max_records: usize,
+    ) -> crate::error::Result<Vec<Record>> {
+        self.collect_history_key_records(stream_name, key, Some(namespace), max_records)
+    }
+
+    /// Latest version per key at `at_ms` (including tombstones) for a stream in
+    /// a namespace. Used by `MemoryStore::recall_as_of`.
+    pub(crate) fn scan_history_stream_latest_at_ns(
+        &self,
+        namespace: &[String],
+        stream_name: &str,
+        at_ms: i64,
+        max_records: usize,
+    ) -> crate::error::Result<Vec<Record>> {
+        self.collect_history_latest_at_records(namespace, stream_name, at_ms, max_records)
     }
 
     /// Opt-in history view across **all** streams: every frame, including tombstones
-    /// and superseded versions, in ascending `sequence_id` order. Full-database scan.
+    /// and superseded versions, in ascending `sequence_id` order.
     pub fn scan_history_all(&self, max_records: usize) -> crate::error::Result<Vec<Record>> {
-        let mut records = self.scan_segment_frames(max_records, None, true, false)?;
-        records.sort_by_key(|r| r.sequence_id);
-        Ok(records)
+        self.scan_history_all_impl(max_records, None)
+    }
+
+    /// Cancellable whole-history scan used by subscription replay.
+    pub(crate) fn scan_history_all_with_cancel(
+        &self,
+        max_records: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> crate::error::Result<Vec<Record>> {
+        self.scan_history_all_impl(max_records, cancel)
+    }
+
+    fn scan_history_all_impl(
+        &self,
+        max_records: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> crate::error::Result<Vec<Record>> {
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
+        }
+        run_scan_test_hook("*");
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
+        }
+        let _backup = self.backup_lock.read().unwrap();
+        self.ensure_history_summaries(cancel)?;
+        let candidates: Vec<(u64, PathBuf)> = {
+            let map = self.history_segments.read().unwrap();
+            map.keys().map(|id| (*id, self.segment_path(*id))).collect()
+        };
+        let mut records = Vec::new();
+        for (segment_id, path) in candidates {
+            if scan_cancelled(cancel) {
+                return Ok(Vec::new());
+            }
+            let active_len = self.capture_active_len(segment_id);
+            self.scan_history_segment_frames(
+                segment_id,
+                &path,
+                active_len,
+                cancel,
+                |frame, _parsed| {
+                    self.frames_read.fetch_add(1, Ordering::Relaxed);
+                    if let Some(record) = self.decode_history_frame(frame)? {
+                        records.push(record);
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
+        }
+        self.finish_history_records(records, max_records)
     }
 
     /// Default read path: return the live records of one stream by ranging over the
@@ -4850,7 +7077,17 @@ impl StorageEngine {
         stream_name: &str,
         max_records: usize,
     ) -> crate::error::Result<Vec<Record>> {
-        self.scan_live_stream_ns(&[], stream_name, max_records)
+        self.scan_live_stream_ns(&[], stream_name, max_records, None)
+    }
+
+    /// Cancellable live-stream scan used by subscription replay.
+    pub(crate) fn scan_live_stream_with_cancel(
+        &self,
+        stream_name: &str,
+        max_records: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> crate::error::Result<Vec<Record>> {
+        self.scan_live_stream_ns(&[], stream_name, max_records, cancel)
     }
 
     /// Return up to `limit` live records of a stream whose keys are strictly
@@ -4862,41 +7099,64 @@ impl StorageEngine {
         stream_name: &str,
         after_key: &str,
         limit: usize,
+        cancel: Option<&AtomicBool>,
     ) -> crate::error::Result<Vec<Record>> {
-        use std::ops::Bound;
-        if limit == 0 {
+        if limit == 0 || scan_cancelled(cancel) {
             return Ok(Vec::new());
         }
+        let effective_limit = std::cmp::min(limit, self.max_scan_results);
         let prefix = IndexKey::stream_prefix(&[], stream_name)?;
         let start_key = if after_key.is_empty() {
             prefix.clone()
         } else {
             IndexKey::new(&[], stream_name, after_key.as_bytes())?
         };
-        let lower = if after_key.is_empty() {
-            Bound::Included(&start_key)
+        let mut after = if after_key.is_empty() {
+            None
         } else {
-            Bound::Excluded(&start_key)
+            Some(start_key)
         };
-        let mut records = Vec::with_capacity(limit.min(64));
-        for entry in self.skipmap.range::<IndexKey, _>((lower, Bound::Unbounded)) {
-            if !prefix.is_prefix_of(entry.key()) {
+        let mut records = Vec::with_capacity(effective_limit.min(64));
+        while records.len() < effective_limit {
+            if scan_cancelled(cancel) {
+                return Ok(Vec::new());
+            }
+            let chunk_limit = (effective_limit - records.len()).min(4096);
+            let chunk = self.collect_live_entries_chunk(&prefix, after.as_ref(), chunk_limit);
+            let count = chunk.len();
+            if count == 0 {
                 break;
             }
-            let pointer = *entry.value();
-            let record = match self.read_record(pointer) {
-                Ok(record) => record,
-                Err(_) => {
-                    let Some(current) = self.skipmap.get(entry.key()) else {
-                        continue;
-                    };
-                    self.read_record(*current.value())?
+            after = chunk.last().map(|(key, _)| key.clone());
+            for (key, pointer) in chunk {
+                if scan_cancelled(cancel) {
+                    return Ok(Vec::new());
                 }
-            };
-            records.push(record);
-            if records.len() >= limit {
+                run_read_test_hook();
+                if scan_cancelled(cancel) {
+                    return Ok(Vec::new());
+                }
+                if let Some(record) = self
+                    .read_record_following_relocation(pointer, || self.stable_live_pointer(&key))?
+                {
+                    records.push(record);
+                }
+                if records.len() >= effective_limit {
+                    break;
+                }
+            }
+            if records.len() >= effective_limit || count < chunk_limit {
                 break;
             }
+        }
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
+        }
+        if records.len() >= self.max_scan_results && limit > self.max_scan_results {
+            return Err(LivenError::Query(format!(
+                "Scan result limit reached ({} records).\n   Refine your query with filter(), limit(), or a key-based lookup.\n   Override with max_scan_results in liven.toml.",
+                self.max_scan_results
+            )));
         }
         Ok(records)
     }
@@ -4909,23 +7169,29 @@ impl StorageEngine {
         &self,
         namespace: &[String],
         stream_name: &str,
-        mut visit: impl FnMut(Record),
+        mut visit: impl FnMut(Record) -> crate::error::Result<()>,
     ) -> crate::error::Result<()> {
-        use std::ops::Bound;
         let Ok(prefix) = IndexKey::stream_prefix(namespace, stream_name) else {
             return Ok(());
         };
-        for entry in self
-            .skipmap
-            .range::<IndexKey, _>((Bound::Included(&prefix), Bound::Unbounded))
-        {
-            if !prefix.is_prefix_of(entry.key()) {
+        let mut after: Option<IndexKey> = None;
+        loop {
+            let chunk = self.collect_live_entries_chunk(&prefix, after.as_ref(), 4096);
+            let count = chunk.len();
+            if count == 0 {
                 break;
             }
-            // A record compacted away between the range step and the read is
-            // simply skipped.
-            if let Ok(record) = self.read_record(*entry.value()) {
-                visit(record);
+            after = chunk.last().map(|(key, _)| key.clone());
+            for (key, pointer) in chunk {
+                run_read_test_hook();
+                if let Some(record) = self
+                    .read_record_following_relocation(pointer, || self.stable_live_pointer(&key))?
+                {
+                    visit(record)?;
+                }
+            }
+            if count < 4096 {
+                break;
             }
         }
         Ok(())
@@ -4936,28 +7202,37 @@ impl StorageEngine {
         namespace: &[String],
         stream_name: &str,
         max_records: usize,
+        cancel: Option<&AtomicBool>,
     ) -> crate::error::Result<Vec<Record>> {
-        use std::ops::Bound;
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
+        }
         let effective_limit = std::cmp::min(max_records, self.max_scan_results);
         let Ok(prefix) = IndexKey::stream_prefix(namespace, stream_name) else {
             return Ok(Vec::new());
         };
 
         // Snapshot the stream's live pointers, then read/decrypt them in
-        // parallel. `par_iter().collect()` preserves index order.
+        // parallel. `par_iter().collect()` preserves index order. Chunked
+        // snapshots keep pointer-swap visibility stable without a long barrier.
         let mut entries: Vec<(IndexKey, LogPointer)> =
             Vec::with_capacity(effective_limit.min(4096));
-        for entry in self
-            .skipmap
-            .range::<IndexKey, _>((Bound::Included(&prefix), Bound::Unbounded))
-        {
-            if !prefix.is_prefix_of(entry.key()) {
-                break; // past this stream's key range
-            }
-            if entries.len() >= effective_limit {
+        let mut after: Option<IndexKey> = None;
+        while entries.len() < effective_limit && !scan_cancelled(cancel) {
+            let limit = (effective_limit - entries.len()).min(4096);
+            let chunk = self.collect_live_entries_chunk(&prefix, after.as_ref(), limit);
+            let count = chunk.len();
+            if count == 0 {
                 break;
             }
-            entries.push((entry.key().clone(), *entry.value()));
+            after = chunk.last().map(|(key, _)| key.clone());
+            entries.extend(chunk);
+            if entries.len() >= effective_limit || count < limit {
+                break;
+            }
+        }
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
         }
         if let Some((_, pointer)) = entries
             .iter()
@@ -4967,6 +7242,12 @@ impl StorageEngine {
                 "segment {} failed the background integrity scrub; refusing to scan it",
                 pointer.segment_id
             )));
+        }
+
+        run_read_test_hook();
+        run_scan_test_hook(stream_name);
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
         }
 
         // Resolve each referenced segment's handle once; the per-record path
@@ -4980,18 +7261,39 @@ impl StorageEngine {
             }
         }
 
+        let read_error: Mutex<Option<LivenError>> = Mutex::new(None);
         let read_one = |key: &IndexKey, pointer: &LogPointer| -> Option<Record> {
-            self.frames_read.fetch_add(1, Ordering::Relaxed);
-            if let Some(file) = handles.get(&pointer.segment_id)
-                && let Ok(r) = self.read_record_with_file(file, *pointer)
-            {
-                return Some(r);
+            if scan_cancelled(cancel) {
+                return None;
             }
-            // Compaction may have relocated the record; retry once with a fresh
-            // pointer, and give up if it is gone.
-            let pointer = *self.skipmap.get(key)?.value();
-            self.frames_read.fetch_add(1, Ordering::Relaxed);
-            self.read_record(pointer).ok()
+            let result = (|| -> crate::error::Result<Option<Record>> {
+                self.frames_read.fetch_add(1, Ordering::Relaxed);
+                if let Some(file) = handles.get(&pointer.segment_id) {
+                    match self.read_record_with_file(file, *pointer) {
+                        Ok(r) => return Ok(Some(r)),
+                        Err(error) if Self::is_missing_segment_error(&error) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                // Compaction may have relocated the record; follow the fresh
+                // pointer for the same key. If the key is gone, it was deleted
+                // concurrently.
+                let Some(current) = self.stable_live_pointer(key) else {
+                    return Ok(None);
+                };
+                self.frames_read.fetch_add(1, Ordering::Relaxed);
+                self.read_record_following_relocation(current, || self.stable_live_pointer(key))
+            })();
+            match result {
+                Ok(record) => record,
+                Err(error) => {
+                    let mut slot = read_error.lock().unwrap();
+                    if slot.is_none() {
+                        *slot = Some(error);
+                    }
+                    None
+                }
+            }
         };
         let mut records: Vec<Record> = match self.scan_pool.as_deref() {
             Some(pool) => pool.install(|| {
@@ -5006,6 +7308,12 @@ impl StorageEngine {
                 .filter_map(|(key, pointer)| read_one(key, pointer))
                 .collect(),
         };
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
+        }
+        if let Some(error) = read_error.into_inner().unwrap() {
+            return Err(error);
+        }
 
         if records.len() >= self.max_scan_results && max_records > self.max_scan_results {
             return Err(LivenError::Query(format!(
@@ -5033,7 +7341,18 @@ impl StorageEngine {
         stream_filter: Option<&str>,
         include_tombstones: bool,
         dedup: bool,
+        cancel: Option<&AtomicBool>,
     ) -> crate::error::Result<Vec<Record>> {
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
+        }
+        run_scan_test_hook(stream_filter.unwrap_or("*"));
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
+        }
+        // Direct segment-file scan: prevent compaction/retention from unlinking
+        // a segment between directory enumeration and read.
+        let _backup = self.backup_lock.read().unwrap();
         // Apply the global max_scan_results limit if it's lower than the requested max_records
         let effective_limit = std::cmp::min(max_records, self.max_scan_results);
 
@@ -5070,6 +7389,9 @@ impl StorageEngine {
         let scoping = stream_filter.is_some();
 
         for (segment_id, _path) in &segments {
+            if scan_cancelled(cancel) {
+                return Ok(Vec::new());
+            }
             if records.len() >= effective_limit {
                 break;
             }
@@ -5101,7 +7423,10 @@ impl StorageEngine {
             }
             let mut offset = frame_start;
 
-            while offset + 26 <= scan_end && records.len() < effective_limit {
+            while offset + 26 <= scan_end
+                && records.len() < effective_limit
+                && !scan_cancelled(cancel)
+            {
                 // Read the fixed header. When scoping, read a payload prefix in the
                 // same positional read so the stream can be identified cheaply.
                 let (payload_prefix_avail, header_bytes): (usize, [u8; 26]) = if scoping {
@@ -5247,6 +7572,9 @@ impl StorageEngine {
             }
         }
 
+        if scan_cancelled(cancel) {
+            return Ok(Vec::new());
+        }
         // Check if we hit the global scan limit
         if records.len() >= self.max_scan_results && max_records > self.max_scan_results {
             return Err(LivenError::Query(format!(
@@ -5294,7 +7622,9 @@ impl StorageEngine {
             return Ok(());
         }
 
-        // Identify all keys in the SkipMap that point to an inactive segment
+        // Identify all keys in the SkipMap that point to an inactive segment.
+        // Write the output in sequence order so a compacted segment remains a
+        // sequentially readable log (the reader orders frames by sequence).
         let mut active_pointers_to_rewrite = Vec::new();
         for entry in self.skipmap.iter() {
             let pointer = *entry.value();
@@ -5302,6 +7632,7 @@ impl StorageEngine {
                 active_pointers_to_rewrite.push((entry.key().clone(), pointer));
             }
         }
+        active_pointers_to_rewrite.sort_by_key(|(_, pointer)| pointer.seq_id);
 
         info!(
             "Compactor will consolidate {} active records into a compacted segment.",
@@ -5318,16 +7649,21 @@ impl StorageEngine {
             )));
         }
         let compacted_path = self.segment_path(compacted_segment_id);
-
-        // create_new: a collision must fail loudly instead of truncating a live
-        // segment. The disjoint ID ranges make this unreachable in practice.
+        // Write to a non-segment temp file and publish it only after every
+        // record, the V3 footer, and the file sync are complete. A crash before
+        // publication leaves an ignored temp file instead of an incomplete
+        // finalized segment that recovery would fail to open.
+        let tmp_path = self
+            .data_dir
+            .join(format!("{:020}.liven.compaction-tmp", compacted_segment_id));
         let mut comp_file = OpenOptions::new()
-            .create_new(true)
+            .create(true)
             .write(true)
             .read(true)
-            .open(&compacted_path)
+            .truncate(true)
+            .open(&tmp_path)
             .map_err(LivenError::Io)?;
-        pl_create(&compacted_path);
+        pl_create(&tmp_path);
 
         comp_file.lock_exclusive().map_err(LivenError::Io)?;
         test_crash_point("after_create");
@@ -5345,7 +7681,7 @@ impl StorageEngine {
             }
             .encode();
             comp_file.write_all(&header).map_err(LivenError::Io)?;
-            pl_write(&compacted_path, 0, SEGMENT_HEADER_LEN);
+            pl_write(&tmp_path, 0, SEGMENT_HEADER_LEN);
             header.to_vec()
         } else {
             Vec::new()
@@ -5356,6 +7692,8 @@ impl StorageEngine {
             &header_bytes,
         );
         let mut offset = header_bytes.len() as u64;
+        let mut output_first_seq = u64::MAX;
+        let mut output_last_seq = 0u64;
         let input_ids: Vec<u64> = inactive_segments.iter().map(|(id, _)| *id).collect();
 
         // Copy footer tokens verbatim from the input segments. Compaction never
@@ -5518,15 +7856,17 @@ impl StorageEngine {
                 });
             }
             comp_file.write_all(&frame_buf).map_err(LivenError::Io)?;
-            pl_write(&compacted_path, offset, offset + frame_len);
+            pl_write(&tmp_path, offset, offset + frame_len);
             output_hash.update_frames(&frame_buf, seq_id, seq_id, 1);
+            output_first_seq = output_first_seq.min(seq_id);
+            output_last_seq = output_last_seq.max(seq_id);
             new_pointers.insert(compound_key, (pointer, new_ptr));
             offset += frame_len;
         }
 
         test_crash_point("after_write");
-        comp_file.sync_data().map_err(LivenError::Io)?;
-        pl_sync(&compacted_path, offset);
+        comp_file.sync_all().map_err(LivenError::Io)?;
+        pl_sync(&tmp_path, offset);
         if use_footer {
             let frames_hash = output_hash.content_hash_so_far().unwrap_or([0u8; 32]);
             let parsed = footer::Footer {
@@ -5537,22 +7877,35 @@ impl StorageEngine {
             };
             let bytes = parsed.encode();
             comp_file.write_all(&bytes).map_err(LivenError::Io)?;
-            comp_file.sync_data().map_err(LivenError::Io)?;
+            comp_file.sync_all().map_err(LivenError::Io)?;
             offset += bytes.len() as u64;
-            pl_sync(&compacted_path, offset);
+            pl_sync(&tmp_path, offset);
             output_hash.update_bytes(&bytes);
             test_crash_point("after_footer");
         }
         test_crash_point("after_sync_data");
         comp_file.unlock().map_err(LivenError::Io)?;
+        drop(comp_file);
 
         if let Some(reason) = abort_reason {
-            // Never delete sources we may have failed to copy.
+            // Never publish a partial output or delete sources we may have
+            // failed to copy.
+            let _ = fs::remove_file(&tmp_path);
             warn!("Compaction aborted: {reason}; old segments kept");
             return Err(LivenError::Internal(format!(
                 "compaction aborted: {reason}; old segments kept"
             )));
         }
+
+        // A collision must fail loudly instead of overwriting a live segment.
+        if compacted_path.exists() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(LivenError::Internal(format!(
+                "compaction output segment {compacted_segment_id} already exists"
+            )));
+        }
+        fs::rename(&tmp_path, &compacted_path).map_err(LivenError::Io)?;
+        pl_rename(&tmp_path, &compacted_path);
 
         // Make the new segment's directory entry durable *before* removing the
         // sources. A crash from here on therefore leaves either the old or the new
@@ -5563,14 +7916,18 @@ impl StorageEngine {
         if let Some(integrity) = &self.integrity {
             if let Some(sealed) = output_hash.seal() {
                 integrity.append_segment_sealed(&sealed, "compaction")?;
+                test_crash_point("after_segment_sealed");
             }
             integrity.append_compacted(&input_ids, &[compacted_segment_id], "compaction")?;
         }
 
-        // Swap pointers. The flusher holds  while applying a group
+        // Swap pointers. The flusher holds `active_file` while applying a group
         // commit, including its index updates, so taking the same mutex here closes
-        // the race with concurrent upserts and tombstones.
+        // the race with concurrent upserts and tombstones. The flag covers the
+        // replace-based SkipMap updates so readers that briefly observe a missing
+        // key know to wait for the swap barrier instead of treating it as deleted.
         {
+            let _swap_guard = CompactionSwapGuard::enter(&self.compaction_swapping);
             let _flusher_guard = self.active_file.lock().unwrap();
             for (compound_key, (old_ptr, new_ptr)) in new_pointers {
                 // Only swap if the entry still points at the exact frame we read.
@@ -5599,7 +7956,7 @@ impl StorageEngine {
 
         // Remove inactive file handles from the cache first to prevent Windows sharing violations!
         {
-            let mut handles_guard = self.file_handles.lock().unwrap();
+            let mut handles_guard = self.file_handles.write().unwrap();
             for (segment_id, _) in &inactive_segments {
                 handles_guard.remove(segment_id);
             }
@@ -5623,6 +7980,24 @@ impl StorageEngine {
                 test_crash_point("after_first_unlink");
             }
         }
+        self.remove_history_metas(&input_ids);
+        {
+            // Record the compacted output's metadata (no summary: built
+            // lazily). This lets a v3 snapshot list it even with integrity off.
+            let first_seq = (output_first_seq != u64::MAX).then_some(output_first_seq);
+            let last_seq = first_seq.map(|_| output_last_seq);
+            let mut map = self.history_segments.write().unwrap();
+            map.insert(
+                compacted_segment_id,
+                SegmentHistoryMeta {
+                    file_len: offset,
+                    first_seq,
+                    last_seq,
+                    summary: None,
+                    charged_bytes: 0,
+                },
+            );
+        }
         test_crash_point("after_unlinks");
         // Best-effort: persist the unlinks. If this is lost, recovery finds both
         // copies and the sequence-id merge picks the newer frames.
@@ -5639,6 +8014,22 @@ impl StorageEngine {
             warn!("post-compaction snapshot failed: {e}");
         }
         Ok(())
+    }
+}
+
+/// Resets the compaction pointer-swap flag on normal exit and unwinding.
+struct CompactionSwapGuard<'a>(&'a AtomicBool);
+
+impl<'a> CompactionSwapGuard<'a> {
+    fn enter(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self(flag)
+    }
+}
+
+impl Drop for CompactionSwapGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -5709,6 +8100,149 @@ fn test_should_fail_sync() -> bool {
     }
 }
 
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static RETENTION_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    /// `(auth_keys list_keys calls, auth_keys record get calls)` on this thread.
+    static AUTH_LOOKUP_PROBE: std::cell::Cell<(u64, u64)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Reset the thread-local authentication lookup work counters (test-hooks).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn reset_auth_lookup_probe() {
+    AUTH_LOOKUP_PROBE.with(|probe| probe.set((0, 0)));
+}
+
+/// Read the thread-local authentication lookup work counters (test-hooks).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn auth_lookup_probe() -> (u64, u64) {
+    AUTH_LOOKUP_PROBE.with(|probe| probe.get())
+}
+
+#[inline]
+fn note_auth_lookup_probe(list_keys: u64, record_gets: u64) {
+    #[cfg(feature = "test-hooks")]
+    {
+        AUTH_LOOKUP_PROBE.with(|probe| {
+            let (list_keys_total, gets_total) = probe.get();
+            probe.set((list_keys_total + list_keys, gets_total + record_gets));
+        });
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        let _ = (list_keys, record_gets);
+    }
+}
+
+/// Test-only hook invoked before retention validates/removes an expired key.
+/// Runs on the calling thread, so setting it inside the retention thread keeps
+/// concurrent tests isolated.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn set_retention_test_hook<F>(hook: F)
+where
+    F: FnOnce() + 'static,
+{
+    RETENTION_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[inline]
+fn run_retention_test_hook() {
+    #[cfg(feature = "test-hooks")]
+    {
+        let hook = RETENTION_TEST_HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static READ_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Test-only hook invoked after a read path captures a pointer and before it
+/// resolves the segment, so tests can run compaction in the window.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn set_read_test_hook<F>(hook: F)
+where
+    F: FnOnce() + 'static,
+{
+    READ_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[inline]
+fn run_read_test_hook() {
+    #[cfg(feature = "test-hooks")]
+    {
+        let hook = READ_TEST_HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+type ScanTestHook = Arc<dyn Fn(&str) + Send + Sync>;
+#[cfg(feature = "test-hooks")]
+static SCAN_TEST_HOOK: Mutex<Option<ScanTestHook>> = Mutex::new(None);
+#[cfg(feature = "test-hooks")]
+static SCAN_TEST_HOOK_SET: AtomicBool = AtomicBool::new(false);
+
+/// Test-only hook invoked once at the start of a scan with the target stream
+/// name (`"*"` for whole-database scans). Compiled only with `test-hooks`.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn set_scan_test_hook<F>(hook: F)
+where
+    F: Fn(&str) + Send + Sync + 'static,
+{
+    *SCAN_TEST_HOOK.lock().unwrap() = Some(Arc::new(hook));
+    SCAN_TEST_HOOK_SET.store(true, Ordering::Release);
+}
+
+/// Remove the test-only scan hook.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn clear_scan_test_hook() {
+    *SCAN_TEST_HOOK.lock().unwrap() = None;
+    SCAN_TEST_HOOK_SET.store(false, Ordering::Release);
+}
+
+#[inline]
+fn run_scan_test_hook(stream: &str) {
+    #[cfg(feature = "test-hooks")]
+    {
+        if !SCAN_TEST_HOOK_SET.load(Ordering::Acquire) {
+            return;
+        }
+        let hook = SCAN_TEST_HOOK.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(stream);
+        }
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        let _ = stream;
+    }
+}
+
+#[inline]
+fn scan_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
 #[inline]
 pub(crate) fn test_crash_point(point: &str) {
     #[cfg(feature = "test-hooks")]
@@ -5766,6 +8300,14 @@ fn pl_unlink(path: &Path) {
     crate::power_loss::record_unlink(path);
     #[cfg(not(feature = "test-hooks"))]
     let _ = path;
+}
+
+#[inline]
+fn pl_rename(from: &Path, to: &Path) {
+    #[cfg(feature = "test-hooks")]
+    crate::power_loss::record_rename(from, to);
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = (from, to);
 }
 
 #[inline]
@@ -5923,6 +8465,7 @@ enum TearDecision {
 /// A tear recorded during the single replay pass and resolved after the active
 /// segment is known (see `process_deferred_tears`). Keeping the tear decision
 /// out of the replay loop is what lets recovery read each segment only once.
+#[derive(Debug, Clone)]
 struct DeferredTear {
     segment_id: u64,
     file_len: u64,
@@ -5931,6 +8474,24 @@ struct DeferredTear {
     kind: TearKind,
     declared_payload_len: u64,
     parse_error: Option<String>,
+}
+
+/// Per-stream replay cache: the stream prefix, namespace RAM counter and
+/// timestamp-index adapter are looked up once per stream, not per frame.
+struct StreamReplayState {
+    stream_prefix: IndexKey,
+    ns_ram: Arc<AtomicU64>,
+    timestamp: TimestampIndexAdapter,
+}
+
+/// Snapshot metadata recovery needs after the snapshot payload itself has been
+/// installed (the summaries/entries stay in `history_segments`).
+struct SnapshotRecoveryInfo {
+    version: u16,
+    watermark: u64,
+    active_id: u64,
+    active_offset: u64,
+    sealed: Vec<(u64, u64, u64, u64, bool)>,
 }
 
 /// Segments recovery must replay when a snapshot is loaded. Sealed segments
@@ -6335,34 +8896,59 @@ fn primary_charge(index_key: &IndexKey) -> u64 {
     index_key.len() as u64 + PRIMARY_INDEX_NODE_BYTES
 }
 
+/// A reservation uses the same counters as committed index bytes. Ownership
+/// follows the allocation, including when the registry drops its last handle.
+pub(crate) struct IndexCharge {
+    global: Arc<AtomicU64>,
+    ns: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl IndexCharge {
+    /// Transfer part of an admitted allocation without reopening admission.
+    pub(crate) fn split(&mut self, bytes: u64) -> Self {
+        self.bytes = self.bytes.checked_sub(bytes).expect("pre-reserved charge");
+        Self {
+            global: self.global.clone(),
+            ns: self.ns.clone(),
+            bytes,
+        }
+    }
+
+    pub(crate) fn commit(&mut self, mut extra: Self, retained: u64) {
+        debug_assert!(Arc::ptr_eq(&self.ns, &extra.ns));
+        let total = self
+            .bytes
+            .checked_add(extra.bytes)
+            .expect("reserved index bytes");
+        extra.bytes = total
+            .checked_sub(retained)
+            .expect("index growth must be reserved");
+        self.bytes = retained;
+    }
+
+    pub(crate) fn shrink_to(&mut self, bytes: u64) {
+        let release = self.bytes.checked_sub(bytes).expect("charge must shrink");
+        self.ns.fetch_sub(release, Ordering::SeqCst);
+        self.global.fetch_sub(release, Ordering::SeqCst);
+        self.bytes = bytes;
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl Drop for IndexCharge {
+    fn drop(&mut self) {
+        self.ns.fetch_sub(self.bytes, Ordering::SeqCst);
+        self.global.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
 /// Human label for a namespace (`org/user/agent`, or `""` for default).
 fn namespace_label(namespace: &[String]) -> String {
     namespace.join("/")
-}
-
-/// Check the optional per-namespace quota against a prospective charge within a
-/// batch. Records the projected bytes per counter so several keys in the same
-/// group commit are accounted together. Returns `(max, projected, label)` on
-/// rejection.
-fn check_ns_quota(
-    ns_quota: &Arc<AtomicU64>,
-    ns_ram: &Arc<AtomicU64>,
-    namespace: &[String],
-    projected_ns_bytes: &mut HashMap<usize, u64>,
-    size: u64,
-) -> Result<(), (u64, u64, String)> {
-    let quota = ns_quota.load(Ordering::SeqCst);
-    if quota == 0 {
-        return Ok(());
-    }
-    let key = Arc::as_ptr(ns_ram) as usize;
-    let existing = projected_ns_bytes.get(&key).copied().unwrap_or(0);
-    let projected = ns_ram.load(Ordering::SeqCst) + existing + size;
-    if projected > quota {
-        return Err((quota, projected, namespace_label(namespace)));
-    }
-    projected_ns_bytes.insert(key, existing + size);
-    Ok(())
 }
 
 fn create_index_ram_limit_error(max_bytes: u64, current_bytes: u64) -> LivenError {
@@ -6462,6 +9048,25 @@ impl StorageEngine {
                 .is_some_and(|h| !h.is_finished())
     }
 
+    /// Returns an error when entries are queued but the flusher has made no
+    /// progress for longer than `timeout`. Idle engines are healthy.
+    pub fn commit_queue_health(&self, timeout: std::time::Duration) -> Result<(), String> {
+        let pending = self.pending_flush_entries.load(Ordering::Relaxed);
+        if pending == 0 {
+            return Ok(());
+        }
+        let now = ring_buffer::now_ms_u64();
+        let last = self.last_flush_progress_ms.load(Ordering::Relaxed);
+        let elapsed = now.saturating_sub(last);
+        if elapsed > timeout.as_millis() as u64 {
+            Err(format!(
+                "commit queue has not made progress for {elapsed} ms ({pending} pending)"
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Returns the recovery report, if one was produced during startup.
     pub fn recovery_report(&self) -> Option<&RecoveryReport> {
         self.recovery_report.as_ref()
@@ -6487,19 +9092,44 @@ impl StorageEngine {
         end_ms: i64,
     ) -> crate::error::Result<Vec<Record>> {
         let stream_prefix = IndexKey::stream_prefix(namespace, stream_name)?;
-        let ts_idx_guard = self.timestamp_indexes.lock().unwrap();
-        let pointers = match ts_idx_guard.get(&stream_prefix) {
-            Some(idx) => idx.range(start_ms, end_ms),
-            None => return Ok(vec![]),
+        let ts_idx = {
+            let ts_idx_guard = self.timestamp_indexes.lock().unwrap();
+            match ts_idx_guard.get(&stream_prefix) {
+                Some(idx) => idx.clone(),
+                None => return Ok(vec![]),
+            }
         };
-        drop(ts_idx_guard);
+        let mut pointers = Vec::new();
+        let mut after: Option<(i64, u64)> = None;
+        loop {
+            let chunk = {
+                let _active = self.active_file.lock().unwrap();
+                ts_idx.range_chunk(start_ms, end_ms, after, 4096)
+            };
+            let count = chunk.len();
+            if count == 0 {
+                break;
+            }
+            after = chunk.last().map(|(key, _)| *key);
+            pointers.extend(chunk.into_iter().map(|(_, pointer)| pointer));
+            if count < 4096 {
+                break;
+            }
+        }
+        run_read_test_hook();
 
         let mut records = Vec::with_capacity(pointers.len());
         use std::collections::HashMap;
         let mut seen: HashMap<IndexKey, usize> = HashMap::new();
         for ptr in pointers {
-            match self.read_record(ptr) {
-                Ok(rec) => {
+            match self.read_record_following_relocation(ptr, || {
+                // Compaction keeps the (timestamp, seq_id) index key and only
+                // replaces the pointer, so this resolves a relocated frame
+                // without ever returning a different version.
+                self.stable_timestamp_pointer(&ts_idx, ptr.timestamp, ptr.seq_id)
+                    .filter(|current| current.seq_id == ptr.seq_id)
+            }) {
+                Ok(Some(rec)) => {
                     if rec.namespace == namespace
                         && rec.stream_name == stream_name
                         && rec.timestamp >= start_ms
@@ -6507,16 +9137,19 @@ impl StorageEngine {
                         && rec.flags & 0x02 == 0
                     // Skip tombstones
                     {
-                        // Liveness check: only accept the frame the key currently
-                        // points at. This rejects stale index entries left by a
-                        // supersede/delete (belt-and-braces with the index
-                        // maintenance in append/compact).
+                        // Liveness check: only accept the version the key still
+                        // points at. Compaction may have relocated the frame, so
+                        // compare sequence ids rather than full pointer identity.
                         let Ok(compound) =
                             IndexKey::new(&rec.namespace, &rec.stream_name, rec.key.as_bytes())
                         else {
                             continue;
                         };
-                        if self.skipmap.get(&compound).map(|e| *e.value()) != Some(ptr) {
+                        if self
+                            .stable_live_pointer(&compound)
+                            .map(|current| current.seq_id)
+                            != Some(ptr.seq_id)
+                        {
                             continue;
                         }
                         if let Some(&prev_idx) = seen.get(&compound) {
@@ -6527,15 +9160,8 @@ impl StorageEngine {
                         }
                     }
                 }
-                Err(LivenError::Integrity(message)) => {
-                    return Err(LivenError::Integrity(message));
-                }
-                Err(e) => {
-                    warn!(
-                        "scan_by_time_range: failed to read record at {:?}: {}",
-                        ptr, e
-                    );
-                }
+                Ok(None) => {}
+                Err(e) => return Err(e),
             }
         }
         Ok(records)
@@ -6552,8 +9178,9 @@ fn run_flusher_loop(
     active_file: Arc<Mutex<Option<File>>>,
     active_size: Arc<Mutex<u64>>,
     skipmap: Arc<SkipMap<IndexKey, LogPointer>>,
+    streams: Arc<Mutex<StreamRegistry>>,
     broadcast_tx: broadcast::Sender<Record>,
-    file_handles: Arc<Mutex<HashMap<u64, Arc<File>>>>,
+    file_handles: Arc<RwLock<HashMap<u64, Arc<File>>>>,
     sync_mode: String,
     is_running: Arc<std::sync::atomic::AtomicBool>,
     failed: Arc<std::sync::atomic::AtomicBool>,
@@ -6564,7 +9191,11 @@ fn run_flusher_loop(
     flush_fsyncs: Arc<AtomicU64>,
     flush_batches: Arc<AtomicU64>,
     flush_entries: Arc<AtomicU64>,
+    pending_flush_entries: Arc<AtomicU64>,
+    last_flush_progress_ms: Arc<AtomicU64>,
     timestamp_indexes: Arc<Mutex<HashMap<IndexKey, Arc<timestamp_index::TimestampIndex>>>>,
+    auth_lookup_index: Arc<Mutex<AuthLookupIndex>>,
+    history_segments: Arc<RwLock<HashMap<u64, SegmentHistoryMeta>>>,
     derived_watermark: Arc<AtomicU64>,
     drain_window_us: u64,
     max_batch: usize,
@@ -6612,9 +9243,17 @@ fn run_flusher_loop(
         }
 
         // Process the batch!
+        let batch_len = batch.len() as u64;
         if !matches!(batch.first(), Some(ring_buffer::LogEntry::Shutdown)) {
             flush_batches.fetch_add(1, Ordering::Relaxed);
-            flush_entries.fetch_add(batch.len() as u64, Ordering::Relaxed);
+            flush_entries.fetch_add(batch_len, Ordering::Relaxed);
+        }
+        #[cfg(feature = "test-hooks")]
+        if let Ok(ms) = std::env::var("LIVEN_TEST_FLUSH_STALL_MS")
+            && let Ok(ms) = ms.parse::<u64>()
+            && ms > 0
+        {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
         }
         if let Err(e) = execute_batch_append(
             &mut batch,
@@ -6626,6 +9265,7 @@ fn run_flusher_loop(
             &active_file,
             &active_size,
             &skipmap,
+            &streams,
             &broadcast_tx,
             &file_handles,
             &sync_mode,
@@ -6636,6 +9276,8 @@ fn run_flusher_loop(
             &high_water_reached,
             &flush_fsyncs,
             &timestamp_indexes,
+            &auth_lookup_index,
+            &history_segments,
             &derived_watermark,
             format_version,
             &active_segment_v2,
@@ -6681,6 +9323,12 @@ fn run_flusher_loop(
                 is_running.store(false, Ordering::Relaxed);
             }
         }
+        if batch_len > 0 {
+            let _ = pending_flush_entries.try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+                Some(value.saturating_sub(batch_len))
+            });
+            last_flush_progress_ms.store(ring_buffer::now_ms_u64(), Ordering::SeqCst);
+        }
         batch.clear();
     }
 }
@@ -6695,8 +9343,9 @@ fn execute_batch_append(
     active_file: &Arc<Mutex<Option<File>>>,
     active_size: &Arc<Mutex<u64>>,
     skipmap: &Arc<SkipMap<IndexKey, LogPointer>>,
+    streams: &Mutex<StreamRegistry>,
     broadcast_tx: &broadcast::Sender<Record>,
-    file_handles: &Arc<Mutex<HashMap<u64, Arc<File>>>>,
+    file_handles: &Arc<RwLock<HashMap<u64, Arc<File>>>>,
     sync_mode: &str,
     failed: &Arc<std::sync::atomic::AtomicBool>,
     index_ram_bytes: &Arc<AtomicU64>,
@@ -6705,6 +9354,8 @@ fn execute_batch_append(
     high_water_reached: &Arc<AtomicBool>,
     flush_fsyncs: &Arc<AtomicU64>,
     timestamp_indexes: &Arc<Mutex<HashMap<IndexKey, Arc<timestamp_index::TimestampIndex>>>>,
+    auth_lookup_index: &Arc<Mutex<AuthLookupIndex>>,
+    history_segments: &Arc<RwLock<HashMap<u64, SegmentHistoryMeta>>>,
     derived_watermark: &Arc<AtomicU64>,
     format_version: u8,
     active_segment_v2: &Arc<AtomicBool>,
@@ -6840,6 +9491,13 @@ fn execute_batch_append(
     let mut high_water_logged = false;
     // Per-namespace projected new bytes within this batch, keyed by counter ptr.
     let mut projected_ns_bytes: HashMap<usize, u64> = HashMap::new();
+    // Projected auth-index charge deltas within this batch (signed).
+    let mut projected_auth_bytes: i64 = 0;
+    let mut projected_auth_ns_bytes: HashMap<usize, i64> = HashMap::new();
+    let mut auth_overlay = {
+        let guard = auth_lookup_index.lock().unwrap();
+        AuthChargeOverlay::new(guard.charged_bytes())
+    };
 
     SERIALIZATION_BUFFER.with(|buf_cell| {
         let mut local_buf = buf_cell.borrow_mut();
@@ -6854,52 +9512,89 @@ fn execute_batch_append(
                     is_tombstone,
                     response_tx,
                 } => {
-                    if !*is_tombstone {
+                    let is_auth =
+                        namespace.is_empty() && stream_name == crate::security::AUTH_SYSTEM_STREAM;
+                    let auth_new_fields = if is_auth && !*is_tombstone {
+                        AuthLookupIndex::extract_fields(value)
+                    } else {
+                        None
+                    };
+                    let auth_delta = if is_auth {
+                        let guard = auth_lookup_index.lock().unwrap();
+                        auth_overlay.compute_delta(&guard, key.as_str(), auth_new_fields.clone())
+                    } else {
+                        0
+                    };
+                    let new_key_index = if !*is_tombstone {
                         let index_key = IndexKey::new(namespace, stream_name, key.as_bytes())?;
-                        let is_new = !skipmap.contains_key(&index_key)
-                            && !batch_new_keys.contains(&index_key);
-                        if is_new {
-                            let size = primary_charge(&index_key) + TIMESTAMP_INDEX_NODE_BYTES;
-                            let projected =
-                                index_ram_bytes.load(Ordering::SeqCst) + projected_new_bytes + size;
-                            if projected > max_index_ram_bytes {
-                                let _ = response_tx.send(Err(ring_buffer::AckError::IndexRam {
-                                    max_bytes: max_index_ram_bytes,
-                                    current_bytes: projected,
-                                    key: None,
-                                    namespace: None,
-                                }));
-                                continue;
-                            }
-                            if let Err((max_bytes, current_bytes, ns_label)) = check_ns_quota(
-                                ns_quota,
-                                ns_ram,
-                                namespace,
-                                &mut projected_ns_bytes,
-                                size,
-                            ) {
-                                let _ = response_tx.send(Err(ring_buffer::AckError::IndexRam {
-                                    max_bytes,
-                                    current_bytes,
-                                    key: None,
-                                    namespace: Some(ns_label),
-                                }));
-                                continue;
-                            }
-                            if projected >= high_water_bytes
-                                && !high_water_reached.swap(true, Ordering::SeqCst)
-                            {
-                                if !high_water_logged {
-                                    warn!(
-                                        "index RAM high-water mark reached: {} of {} bytes",
-                                        projected, max_index_ram_bytes
-                                    );
-                                    high_water_logged = true;
-                                }
-                            }
-                            projected_new_bytes += size;
-                            batch_new_keys.insert(index_key);
+                        if !skipmap.contains_key(&index_key) && !batch_new_keys.contains(&index_key)
+                        {
+                            Some(index_key)
+                        } else {
+                            None
                         }
+                    } else {
+                        None
+                    };
+                    let primary_new_bytes = new_key_index
+                        .as_ref()
+                        .map(|k| primary_charge(k) + TIMESTAMP_INDEX_NODE_BYTES)
+                        .unwrap_or(0);
+                    let ns_key = Arc::as_ptr(ns_ram) as usize;
+                    let projected = index_ram_bytes.load(Ordering::SeqCst) as i64
+                        + projected_new_bytes as i64
+                        + projected_auth_bytes
+                        + primary_new_bytes as i64
+                        + auth_delta;
+                    let ns_projected = ns_ram.load(Ordering::SeqCst) as i64
+                        + projected_ns_bytes.get(&ns_key).copied().unwrap_or(0) as i64
+                        + projected_auth_ns_bytes.get(&ns_key).copied().unwrap_or(0)
+                        + primary_new_bytes as i64
+                        + auth_delta;
+                    if new_key_index.is_some() || auth_delta > 0 {
+                        if projected > max_index_ram_bytes as i64 {
+                            let _ = response_tx.send(Err(ring_buffer::AckError::IndexRam {
+                                max_bytes: max_index_ram_bytes,
+                                current_bytes: projected.max(0) as u64,
+                                key: None,
+                                namespace: None,
+                            }));
+                            continue;
+                        }
+                        let ns_quota_val = ns_quota.load(Ordering::SeqCst);
+                        if ns_quota_val != 0 && ns_projected > ns_quota_val as i64 {
+                            let _ = response_tx.send(Err(ring_buffer::AckError::IndexRam {
+                                max_bytes: ns_quota_val,
+                                current_bytes: ns_projected.max(0) as u64,
+                                key: None,
+                                namespace: Some(namespace_label(namespace)),
+                            }));
+                            continue;
+                        }
+                    }
+                    if let Some(index_key) = new_key_index {
+                        projected_new_bytes += primary_new_bytes;
+                        *projected_ns_bytes.entry(ns_key).or_insert(0) += primary_new_bytes;
+                        batch_new_keys.insert(index_key);
+                    }
+                    if is_auth {
+                        projected_auth_bytes += auth_delta;
+                        *projected_auth_ns_bytes.entry(ns_key).or_insert(0) += auth_delta;
+                        auth_overlay.commit_apply(key.as_str(), auth_new_fields, auth_delta);
+                    }
+                    let projected_total_i64 = index_ram_bytes.load(Ordering::SeqCst) as i64
+                        + projected_new_bytes as i64
+                        + projected_auth_bytes;
+                    let projected_total = projected_total_i64.max(0) as u64;
+                    if projected_total_i64 >= high_water_bytes as i64
+                        && !high_water_reached.swap(true, Ordering::SeqCst)
+                        && !high_water_logged
+                    {
+                        warn!(
+                            "index RAM high-water mark reached: {} of {} bytes",
+                            projected_total, max_index_ram_bytes
+                        );
+                        high_water_logged = true;
                     }
 
                     let seq_id = current_seq;
@@ -6977,50 +9672,86 @@ fn execute_batch_append(
                     value,
                     response_tx,
                 } => {
+                    let is_auth =
+                        namespace.is_empty() && stream_name == crate::security::AUTH_SYSTEM_STREAM;
+                    let auth_new_fields = if is_auth {
+                        AuthLookupIndex::extract_fields(value)
+                    } else {
+                        None
+                    };
+                    let auth_delta = if is_auth {
+                        let guard = auth_lookup_index.lock().unwrap();
+                        auth_overlay.compute_delta(&guard, key.as_str(), auth_new_fields.clone())
+                    } else {
+                        0
+                    };
                     let index_key = IndexKey::new(namespace, stream_name, key.as_bytes())?;
-                    let is_new =
-                        !skipmap.contains_key(&index_key) && !batch_new_keys.contains(&index_key);
-                    if is_new {
-                        let size = primary_charge(&index_key) + TIMESTAMP_INDEX_NODE_BYTES;
-                        let projected =
-                            index_ram_bytes.load(Ordering::SeqCst) + projected_new_bytes + size;
-                        if projected > max_index_ram_bytes {
+                    let new_key_index = if !skipmap.contains_key(&index_key)
+                        && !batch_new_keys.contains(&index_key)
+                    {
+                        Some(index_key)
+                    } else {
+                        None
+                    };
+                    let primary_new_bytes = new_key_index
+                        .as_ref()
+                        .map(|k| primary_charge(k) + TIMESTAMP_INDEX_NODE_BYTES)
+                        .unwrap_or(0);
+                    let ns_key = Arc::as_ptr(ns_ram) as usize;
+                    let projected = index_ram_bytes.load(Ordering::SeqCst) as i64
+                        + projected_new_bytes as i64
+                        + projected_auth_bytes
+                        + primary_new_bytes as i64
+                        + auth_delta;
+                    let ns_projected = ns_ram.load(Ordering::SeqCst) as i64
+                        + projected_ns_bytes.get(&ns_key).copied().unwrap_or(0) as i64
+                        + projected_auth_ns_bytes.get(&ns_key).copied().unwrap_or(0)
+                        + primary_new_bytes as i64
+                        + auth_delta;
+                    if new_key_index.is_some() || auth_delta > 0 {
+                        if projected > max_index_ram_bytes as i64 {
                             let _ = response_tx.send(Err(ring_buffer::AckError::IndexRam {
                                 max_bytes: max_index_ram_bytes,
-                                current_bytes: projected,
+                                current_bytes: projected.max(0) as u64,
                                 key: None,
                                 namespace: None,
                             }));
                             continue;
                         }
-                        if let Err((max_bytes, current_bytes, ns_label)) = check_ns_quota(
-                            ns_quota,
-                            ns_ram,
-                            namespace,
-                            &mut projected_ns_bytes,
-                            size,
-                        ) {
+                        let ns_quota_val = ns_quota.load(Ordering::SeqCst);
+                        if ns_quota_val != 0 && ns_projected > ns_quota_val as i64 {
                             let _ = response_tx.send(Err(ring_buffer::AckError::IndexRam {
-                                max_bytes,
-                                current_bytes,
+                                max_bytes: ns_quota_val,
+                                current_bytes: ns_projected.max(0) as u64,
                                 key: None,
-                                namespace: Some(ns_label),
+                                namespace: Some(namespace_label(namespace)),
                             }));
                             continue;
                         }
-                        if projected >= high_water_bytes
-                            && !high_water_reached.swap(true, Ordering::SeqCst)
-                        {
-                            if !high_water_logged {
-                                warn!(
-                                    "index RAM high-water mark reached: {} of {} bytes",
-                                    projected, max_index_ram_bytes
-                                );
-                                high_water_logged = true;
-                            }
-                        }
-                        projected_new_bytes += size;
+                    }
+                    if let Some(index_key) = new_key_index {
+                        projected_new_bytes += primary_new_bytes;
+                        *projected_ns_bytes.entry(ns_key).or_insert(0) += primary_new_bytes;
                         batch_new_keys.insert(index_key);
+                    }
+                    if is_auth {
+                        projected_auth_bytes += auth_delta;
+                        *projected_auth_ns_bytes.entry(ns_key).or_insert(0) += auth_delta;
+                        auth_overlay.commit_apply(key.as_str(), auth_new_fields, auth_delta);
+                    }
+                    let projected_total_i64 = index_ram_bytes.load(Ordering::SeqCst) as i64
+                        + projected_new_bytes as i64
+                        + projected_auth_bytes;
+                    let projected_total = projected_total_i64.max(0) as u64;
+                    if projected_total_i64 >= high_water_bytes as i64
+                        && !high_water_reached.swap(true, Ordering::SeqCst)
+                        && !high_water_logged
+                    {
+                        warn!(
+                            "index RAM high-water mark reached: {} of {} bytes",
+                            projected_total, max_index_ram_bytes
+                        );
+                        high_water_logged = true;
                     }
 
                     let seq_id = current_seq;
@@ -7083,8 +9814,34 @@ fn execute_batch_append(
                     keys,
                     response_tx,
                 } => {
+                    let projected_total_i64 = index_ram_bytes.load(Ordering::SeqCst) as i64
+                        + projected_new_bytes as i64
+                        + projected_auth_bytes;
+                    let projected_total = projected_total_i64.max(0) as u64;
+                    if projected_total_i64 >= high_water_bytes as i64
+                        && !high_water_reached.swap(true, Ordering::SeqCst)
+                        && !high_water_logged
+                    {
+                        warn!(
+                            "index RAM high-water mark reached: {} of {} bytes",
+                            projected_total, max_index_ram_bytes
+                        );
+                        high_water_logged = true;
+                    }
+                    let is_auth =
+                        namespace.is_empty() && stream_name == crate::security::AUTH_SYSTEM_STREAM;
+                    let ns_key = Arc::as_ptr(ns_ram) as usize;
                     let mut count = 0;
                     for key in keys {
+                        if is_auth {
+                            let auth_delta = {
+                                let guard = auth_lookup_index.lock().unwrap();
+                                auth_overlay.compute_delta(&guard, key.as_str(), None)
+                            };
+                            projected_auth_bytes += auth_delta;
+                            *projected_auth_ns_bytes.entry(ns_key).or_insert(0) += auth_delta;
+                            auth_overlay.commit_apply(key.as_str(), None, auth_delta);
+                        }
                         let seq_id = current_seq;
                         current_seq += 1;
 
@@ -7150,6 +9907,12 @@ fn execute_batch_append(
                     stream_name,
                     response_tx,
                 } => {
+                    if namespace.is_empty() && stream_name == crate::security::AUTH_SYSTEM_STREAM {
+                        let auth_delta = auth_overlay.clear_delta();
+                        projected_auth_bytes += auth_delta;
+                        let ns_key = Arc::as_ptr(ns_ram) as usize;
+                        *projected_auth_ns_bytes.entry(ns_key).or_insert(0) += auth_delta;
+                    }
                     let seq_id = current_seq;
                     current_seq += 1;
                     let timestamp = SystemTime::now()
@@ -7207,13 +9970,42 @@ fn execute_batch_append(
                 } => {
                     // Validate the whole batch before writing any frame. If one
                     // new key does not fit, reject all of it atomically.
-                    let mut projected =
-                        index_ram_bytes.load(Ordering::SeqCst) + projected_new_bytes;
                     let ns_key = Arc::as_ptr(ns_ram) as usize;
-                    let mut ns_projected = ns_ram.load(Ordering::SeqCst)
-                        + projected_ns_bytes.get(&ns_key).copied().unwrap_or(0);
+                    let mut trial_overlay = auth_overlay.clone();
+                    let mut batch_auth_delta = 0i64;
+                    let mut first_auth_key: Option<String> = None;
+                    if namespace.is_empty() {
+                        let guard = auth_lookup_index.lock().unwrap();
+                        for (stream_name, key, value) in records.iter() {
+                            if stream_name == crate::security::AUTH_SYSTEM_STREAM {
+                                let fields = AuthLookupIndex::extract_fields(value);
+                                let delta = trial_overlay.compute_delta(
+                                    &guard,
+                                    key.as_str(),
+                                    fields.clone(),
+                                );
+                                trial_overlay.commit_apply(key.as_str(), fields, delta);
+                                batch_auth_delta += delta;
+                                if first_auth_key.is_none() {
+                                    let index_key =
+                                        IndexKey::new(namespace, stream_name, key.as_bytes())?;
+                                    first_auth_key = Some(index_key.label());
+                                }
+                            }
+                        }
+                    }
+                    let projected_after_auth = projected_auth_bytes + batch_auth_delta;
+                    let mut projected = index_ram_bytes.load(Ordering::SeqCst) as i64
+                        + projected_new_bytes as i64
+                        + projected_after_auth;
+                    let ns_auth_after = projected_auth_ns_bytes.get(&ns_key).copied().unwrap_or(0)
+                        + batch_auth_delta;
+                    let mut ns_projected = ns_ram.load(Ordering::SeqCst) as i64
+                        + projected_ns_bytes.get(&ns_key).copied().unwrap_or(0) as i64
+                        + ns_auth_after;
                     let ns_quota_val = ns_quota.load(Ordering::SeqCst);
                     let mut local_new: HashSet<IndexKey> = HashSet::new();
+                    let mut added_live_bytes = 0u64;
                     let mut offending: Option<(String, u64, bool)> = None;
                     for (stream_name, key, _) in records.iter() {
                         let index_key = IndexKey::new(namespace, stream_name, key.as_bytes())?;
@@ -7223,18 +10015,37 @@ fn execute_batch_append(
                         {
                             continue;
                         }
-                        let size = primary_charge(&index_key) + TIMESTAMP_INDEX_NODE_BYTES;
-                        if ns_quota_val != 0 && ns_projected + size > ns_quota_val {
-                            offending = Some((index_key.label(), ns_projected + size, true));
+                        let size = (primary_charge(&index_key) + TIMESTAMP_INDEX_NODE_BYTES) as i64;
+                        if ns_quota_val != 0 && ns_projected + size > ns_quota_val as i64 {
+                            offending = Some((
+                                index_key.label(),
+                                (ns_projected + size).max(0) as u64,
+                                true,
+                            ));
                             break;
                         }
-                        if projected + size > max_index_ram_bytes {
-                            offending = Some((index_key.label(), projected + size, false));
+                        if projected + size > max_index_ram_bytes as i64 {
+                            offending =
+                                Some((index_key.label(), (projected + size).max(0) as u64, false));
                             break;
                         }
                         projected += size;
                         ns_projected += size;
+                        added_live_bytes += size as u64;
                         local_new.insert(index_key);
+                    }
+                    if offending.is_none() && batch_auth_delta > 0 {
+                        if ns_quota_val != 0 && ns_projected > ns_quota_val as i64 {
+                            let key = first_auth_key
+                                .clone()
+                                .unwrap_or_else(|| namespace_label(namespace));
+                            offending = Some((key, ns_projected.max(0) as u64, true));
+                        } else if projected > max_index_ram_bytes as i64 {
+                            let key = first_auth_key
+                                .clone()
+                                .unwrap_or_else(|| namespace_label(namespace));
+                            offending = Some((key, projected.max(0) as u64, false));
+                        }
                     }
                     if let Some((key, current_bytes, ns_over)) = offending {
                         let _ = response_tx.send(Err(ring_buffer::AckError::IndexRam {
@@ -7249,10 +10060,27 @@ fn execute_batch_append(
                         }));
                         continue 'entries;
                     }
-                    projected_new_bytes =
-                        projected.saturating_sub(index_ram_bytes.load(Ordering::SeqCst));
-                    projected_ns_bytes.insert(ns_key, ns_projected);
+                    projected_new_bytes += added_live_bytes;
+                    let prior_ns = projected_ns_bytes.get(&ns_key).copied().unwrap_or(0);
+                    projected_ns_bytes.insert(ns_key, prior_ns.saturating_add(added_live_bytes));
+                    projected_auth_bytes += batch_auth_delta;
+                    *projected_auth_ns_bytes.entry(ns_key).or_insert(0) += batch_auth_delta;
+                    auth_overlay = trial_overlay;
                     batch_new_keys.extend(local_new);
+                    let projected_total_i64 = index_ram_bytes.load(Ordering::SeqCst) as i64
+                        + projected_new_bytes as i64
+                        + projected_auth_bytes;
+                    let projected_total = projected_total_i64.max(0) as u64;
+                    if projected_total_i64 >= high_water_bytes as i64
+                        && !high_water_reached.swap(true, Ordering::SeqCst)
+                        && !high_water_logged
+                    {
+                        warn!(
+                            "index RAM high-water mark reached: {} of {} bytes",
+                            projected_total, max_index_ram_bytes
+                        );
+                        high_water_logged = true;
+                    }
 
                     let mut count = 0;
                     for (stream_name, key, value) in records {
@@ -7526,6 +10354,21 @@ fn execute_batch_append(
     }
 
     let mut offset_acc = current_offset;
+    let mut summary_headroom = max_index_ram_bytes
+        .saturating_sub(index_ram_bytes.load(Ordering::SeqCst))
+        .saturating_sub(projected_new_bytes)
+        .saturating_sub(projected_auth_bytes.max(0) as u64);
+    // Publish registration changes in log order after sync, while active_file
+    // still excludes snapshot cuts. Reuse the derived-index stream prefix.
+    let commit_stream = |prefix: &IndexKey| {
+        let mut registry = streams.lock().unwrap();
+        if let Some(state) = registry.get_mut(prefix) {
+            *state = Registration::Committed;
+        } else {
+            // Internal writes may not have gone through normal admission.
+            registry.insert(prefix.clone(), Registration::Committed);
+        }
+    };
     let mut records_iter = batch_records_to_add.into_iter();
 
     for comp in pending_completes {
@@ -7538,6 +10381,7 @@ fn execute_batch_append(
                         record.key.as_bytes(),
                     )?;
                     let stream_prefix = index_key.stream_prefix_of();
+                    commit_stream(&stream_prefix);
                     let derived = TimestampIndexAdapter::new(
                         timestamp_indexes.clone(),
                         index_ram_bytes.clone(),
@@ -7546,6 +10390,12 @@ fn execute_batch_append(
                     );
                     let node_overhead = primary_charge(&index_key);
                     let previous = skipmap.get(&index_key).map(|e| *e.value());
+                    let pointer = LogPointer {
+                        segment_id,
+                        file_offset: offset_acc,
+                        seq_id: record.sequence_id,
+                        timestamp: record.timestamp,
+                    };
                     if is_tombstone {
                         if skipmap.remove(&index_key).is_some() {
                             index_ram_bytes.fetch_sub(node_overhead, Ordering::SeqCst);
@@ -7554,19 +10404,42 @@ fn execute_batch_append(
                         if let Some(prev) = previous {
                             derived.on_tombstone(&index_key, &stream_prefix, prev);
                         }
+                        record_summary_frame(
+                            &mut summary_headroom,
+                            history_segments,
+                            index_ram_bytes,
+                            pointer,
+                            &index_key,
+                            &stream_prefix,
+                        );
                     } else {
-                        let pointer = LogPointer {
-                            segment_id,
-                            file_offset: offset_acc,
-                            seq_id: record.sequence_id,
-                            timestamp: record.timestamp,
-                        };
                         skipmap.insert(index_key.clone(), pointer);
                         if previous.is_none() {
                             index_ram_bytes.fetch_add(node_overhead, Ordering::SeqCst);
                             ns_ram.fetch_add(node_overhead, Ordering::SeqCst);
                         }
                         derived.on_append(&index_key, &stream_prefix, previous, pointer);
+                        record_summary_frame(
+                            &mut summary_headroom,
+                            history_segments,
+                            index_ram_bytes,
+                            pointer,
+                            &index_key,
+                            &stream_prefix,
+                        );
+                    }
+                    if record.namespace.is_empty()
+                        && record.stream_name == crate::security::AUTH_SYSTEM_STREAM
+                    {
+                        let delta = auth_lookup_index.lock().unwrap().apply_record(
+                            record.key.as_str(),
+                            &record.value,
+                            is_tombstone,
+                        );
+                        if delta != 0 {
+                            adjust_history_charge(index_ram_bytes, delta);
+                            adjust_signed_charge(&ns_ram, delta);
+                        }
                     }
 
                     let _ = broadcast_tx.send(record.clone());
@@ -7582,6 +10455,7 @@ fn execute_batch_append(
                         record.key.as_bytes(),
                     )?;
                     let stream_prefix = index_key.stream_prefix_of();
+                    commit_stream(&stream_prefix);
                     let derived = TimestampIndexAdapter::new(
                         timestamp_indexes.clone(),
                         index_ram_bytes.clone(),
@@ -7603,6 +10477,27 @@ fn execute_batch_append(
                         ns_ram.fetch_add(node_overhead, Ordering::SeqCst);
                     }
                     derived.on_append(&index_key, &stream_prefix, previous, pointer);
+                    record_summary_frame(
+                        &mut summary_headroom,
+                        history_segments,
+                        index_ram_bytes,
+                        pointer,
+                        &index_key,
+                        &stream_prefix,
+                    );
+                    if record.namespace.is_empty()
+                        && record.stream_name == crate::security::AUTH_SYSTEM_STREAM
+                    {
+                        let delta = auth_lookup_index.lock().unwrap().apply_record(
+                            record.key.as_str(),
+                            &record.value,
+                            false,
+                        );
+                        if delta != 0 {
+                            adjust_history_charge(index_ram_bytes, delta);
+                            adjust_signed_charge(&ns_ram, delta);
+                        }
+                    }
 
                     let _ = broadcast_tx.send(record.clone());
                     let _ = response_tx.send(Ok(record));
@@ -7620,6 +10515,7 @@ fn execute_batch_append(
                             record.key.as_bytes(),
                         )?;
                         let stream_prefix = index_key.stream_prefix_of();
+                        commit_stream(&stream_prefix);
                         let derived = TimestampIndexAdapter::new(
                             timestamp_indexes.clone(),
                             index_ram_bytes.clone(),
@@ -7628,6 +10524,12 @@ fn execute_batch_append(
                         );
                         let node_overhead = primary_charge(&index_key);
                         let previous = skipmap.get(&index_key).map(|e| *e.value());
+                        let pointer = LogPointer {
+                            segment_id,
+                            file_offset: offset_acc,
+                            seq_id: record.sequence_id,
+                            timestamp: record.timestamp,
+                        };
                         if is_tombstone {
                             if skipmap.remove(&index_key).is_some() {
                                 index_ram_bytes.fetch_sub(node_overhead, Ordering::SeqCst);
@@ -7636,19 +10538,42 @@ fn execute_batch_append(
                             if let Some(prev) = previous {
                                 derived.on_tombstone(&index_key, &stream_prefix, prev);
                             }
+                            record_summary_frame(
+                                &mut summary_headroom,
+                                history_segments,
+                                index_ram_bytes,
+                                pointer,
+                                &index_key,
+                                &stream_prefix,
+                            );
                         } else {
-                            let pointer = LogPointer {
-                                segment_id,
-                                file_offset: offset_acc,
-                                seq_id: record.sequence_id,
-                                timestamp: record.timestamp,
-                            };
                             skipmap.insert(index_key.clone(), pointer);
                             if previous.is_none() {
                                 index_ram_bytes.fetch_add(node_overhead, Ordering::SeqCst);
                                 ns_ram.fetch_add(node_overhead, Ordering::SeqCst);
                             }
                             derived.on_append(&index_key, &stream_prefix, previous, pointer);
+                            record_summary_frame(
+                                &mut summary_headroom,
+                                history_segments,
+                                index_ram_bytes,
+                                pointer,
+                                &index_key,
+                                &stream_prefix,
+                            );
+                        }
+                        if record.namespace.is_empty()
+                            && record.stream_name == crate::security::AUTH_SYSTEM_STREAM
+                        {
+                            let delta = auth_lookup_index.lock().unwrap().apply_record(
+                                record.key.as_str(),
+                                &record.value,
+                                is_tombstone,
+                            );
+                            if delta != 0 {
+                                adjust_history_charge(index_ram_bytes, delta);
+                                adjust_signed_charge(&ns_ram, delta);
+                            }
                         }
 
                         let _ = broadcast_tx.send(record.clone());
@@ -7659,7 +10584,18 @@ fn execute_batch_append(
                 let _ = response_tx.send(Ok(added_records));
             }
             PendingComplete::DropStream { response_tx } => {
-                if let Some((_record, frame_len, ..)) = records_iter.next() {
+                if let Some((record, frame_len, _, _, ns_ram)) = records_iter.next() {
+                    let prefix = IndexKey::stream_prefix(&record.namespace, &record.stream_name)?;
+                    streams.lock().unwrap().remove(&prefix);
+                    if record.namespace.is_empty()
+                        && record.stream_name == crate::security::AUTH_SYSTEM_STREAM
+                    {
+                        let delta = auth_lookup_index.lock().unwrap().clear();
+                        if delta != 0 {
+                            adjust_history_charge(index_ram_bytes, delta);
+                            adjust_signed_charge(&ns_ram, delta);
+                        }
+                    }
                     offset_acc += frame_len;
                 }
                 let _ = response_tx.send(Ok(()));
@@ -7668,9 +10604,15 @@ fn execute_batch_append(
     }
 
     *active_size_guard = offset_acc;
+    {
+        let mut history = history_segments.write().unwrap();
+        if let Some(meta) = history.get_mut(&segment_id) {
+            meta.file_len = offset_acc;
+        }
+    }
     current_sequence_id.store(current_seq, Ordering::SeqCst);
 
-    let mut handles_guard = file_handles.lock().unwrap();
+    let mut handles_guard = file_handles.write().unwrap();
     handles_guard.remove(&segment_id);
 
     // Return the pre-allocated frame buffer to the thread-local for reuse
@@ -8120,7 +11062,7 @@ impl StorageEngine {
     }
 
     pub fn active_handles_count(&self) -> usize {
-        self.file_handles.lock().unwrap().len()
+        self.file_handles.read().unwrap().len()
     }
 
     /// Sets the fallback max-age for streams without an explicit policy.
@@ -8189,7 +11131,10 @@ impl StorageEngine {
         let mut expired = Vec::new();
         for (segment_id, path) in segments {
             report.checked_segments += 1;
-            if segment_is_fully_expired(&path, now, &policy).unwrap_or(false) {
+            if self
+                .segment_is_fully_expired(&path, now, &policy)
+                .unwrap_or(false)
+            {
                 expired.push((segment_id, path));
             }
         }
@@ -8214,37 +11159,71 @@ impl StorageEngine {
             }
 
             let freed_bytes = path.metadata().map(|m| m.len()).unwrap_or(0);
-            let keys: Vec<IndexKey> = self
+            let keys: Vec<(IndexKey, LogPointer)> = self
                 .skipmap
                 .iter()
                 .filter(|entry| entry.value().segment_id == segment_id)
-                .map(|entry| entry.key().clone())
+                .map(|entry| (entry.key().clone(), *entry.value()))
                 .collect();
-            for key in keys {
-                let Some(pointer) = self.skipmap.get(&key).map(|entry| *entry.value()) else {
+            for (key, expired_pointer) in keys {
+                let Some(entry) = self.skipmap.get(&key) else {
                     continue;
                 };
+                if *entry.value() != expired_pointer {
+                    continue;
+                }
+                run_retention_test_hook();
+                // The flusher holds `active_file` while replacing pointers and
+                // updating the derived timestamp index/charges. Serialize the
+                // exact-entry removal with it so the primary index, timestamp
+                // index, and memory accounting stay consistent.
+                let ns = key.decode_stream().map(|(ns, _)| ns).unwrap_or_default();
+                let ns_ram = self.namespace_counter(&ns);
+                let removed = {
+                    let _active = self.active_file.lock().unwrap();
+                    let removed = entry.remove();
+                    let mut auth_delta = 0i64;
+                    if removed
+                        && is_auth_stream_key(&key)
+                        && let Some(bytes) = key.key_bytes()
+                        && let Ok(storage_key) = std::str::from_utf8(bytes)
+                    {
+                        auth_delta = self
+                            .auth_lookup_index
+                            .lock()
+                            .unwrap()
+                            .remove_storage_key(storage_key);
+                    }
+                    if auth_delta != 0 {
+                        adjust_history_charge(&self.index_ram_bytes, auth_delta);
+                        adjust_signed_charge(&ns_ram, auth_delta);
+                    }
+                    removed
+                };
+                if !removed {
+                    continue;
+                }
+                drop(entry);
                 let stream_prefix = key.stream_prefix_of();
-                if self.read_record(pointer).is_ok() {
+                if self.read_record(expired_pointer).is_ok() {
                     self.timestamp_adapter(&stream_prefix).on_retention_remove(
                         &key,
                         &stream_prefix,
-                        pointer,
+                        expired_pointer,
                     );
                 }
-                if self.skipmap.remove(&key).is_some() {
-                    let charge = primary_charge(&key);
-                    self.index_ram_bytes.fetch_sub(charge, Ordering::SeqCst);
-                    let ns = key.decode_stream().map(|(ns, _)| ns).unwrap_or_default();
-                    self.namespace_counter(&ns)
-                        .fetch_sub(charge, Ordering::SeqCst);
-                    report.deleted_keys += 1;
-                }
+                let charge = primary_charge(&key);
+                self.index_ram_bytes.fetch_sub(charge, Ordering::SeqCst);
+                let ns = key.decode_stream().map(|(ns, _)| ns).unwrap_or_default();
+                self.namespace_counter(&ns)
+                    .fetch_sub(charge, Ordering::SeqCst);
+                report.deleted_keys += 1;
             }
 
-            self.file_handles.lock().unwrap().remove(&segment_id);
+            self.file_handles.write().unwrap().remove(&segment_id);
             pl_unlink(&path);
             fs::remove_file(&path).map_err(LivenError::Io)?;
+            self.remove_history_metas(&[segment_id]);
             if first_unlink {
                 first_unlink = false;
                 test_crash_point("retention_after_unlink");
@@ -8268,88 +11247,129 @@ impl StorageEngine {
         }
         Ok(report)
     }
-}
 
-/// True when every live record in the segment is older than its stream's
-/// retention policy. Conservative: unreadable/torn frames, unknown streams, or
-/// streams with retention disabled keep the segment.
-fn segment_is_fully_expired(
-    path: &Path,
-    now_ms: i64,
-    policy: &RetentionPolicy,
-) -> crate::error::Result<bool> {
-    let mut file = File::open(path).map_err(LivenError::Io)?;
-    let segment_id = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
-    let (format, frame_start) = detect_segment_format(&file, segment_id)?;
-    if format == SegmentFormat::V2TornHeader {
-        // Never expire a segment we cannot parse; fail closed.
-        return Err(LivenError::CorruptSegmentHeader { segment_id });
-    }
-    let file_len = file.metadata().map_err(LivenError::Io)?.len();
-    let mut offset = frame_start;
-    let mut header = [0u8; 26];
-    let mut saw_live_frame = false;
+    /// True when every live record in the segment is older than its stream's
+    /// retention policy. Conservative: unreadable/torn frames, unknown streams,
+    /// invalid footers, or streams with retention disabled keep the segment.
+    fn segment_is_fully_expired(
+        &self,
+        path: &Path,
+        now_ms: i64,
+        policy: &RetentionPolicy,
+    ) -> crate::error::Result<bool> {
+        let file = File::open(path).map_err(LivenError::Io)?;
+        let segment_id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let (format, frame_start) = detect_segment_format(&file, segment_id)?;
+        if format == SegmentFormat::V2TornHeader {
+            // Never expire a segment we cannot parse; fail closed.
+            return Err(LivenError::CorruptSegmentHeader { segment_id });
+        }
+        let file_len = file.metadata().map_err(LivenError::Io)?.len();
+        let mut footer_check: Option<(u64, [u8; 32])> = None;
+        let scan_end = if format == SegmentFormat::V3 {
+            match read_segment_footer(&file, file_len)? {
+                Some((footer, footer_start)) => {
+                    if footer.segment_id != segment_id {
+                        return Err(LivenError::Integrity(format!(
+                            "segment {segment_id} footer names segment {}",
+                            footer.segment_id
+                        )));
+                    }
+                    if footer.entries.len() as u64 > footer.frame_count {
+                        return Err(LivenError::Integrity(format!(
+                            "segment {segment_id} footer has more tokens than frames"
+                        )));
+                    }
+                    self.validate_footer_gap(&file, segment_id, footer_start, &footer)?;
+                    footer_check = Some((footer.frame_count, footer.frames_hash));
+                    footer_start
+                }
+                // An inactive V3 segment must be sealed with a footer; keep it
+                // conservatively if it is not.
+                None => return Ok(false),
+            }
+        } else {
+            file_len
+        };
+        if frame_start > scan_end {
+            return Ok(false);
+        }
 
-    while offset + 26 <= file_len {
-        file.seek(SeekFrom::Start(offset)).map_err(LivenError::Io)?;
-        if file.read_exact(&mut header).is_err() {
-            return Ok(false);
-        }
-        let timestamp = i64::from_be_bytes([
-            header[8], header[9], header[10], header[11], header[12], header[13], header[14],
-            header[15],
-        ]);
-        let flags = header[17];
-        let payload_len =
-            u32::from_be_bytes([header[18], header[19], header[20], header[21]]) as u64;
-        if offset + 26 + payload_len > file_len {
-            return Ok(false);
-        }
-        if flags & FLAG_ENCRYPTED_METADATA != 0 {
-            // The stream name is inside the ciphertext; conservatively keep the
-            // segment rather than applying a policy we cannot evaluate.
-            return Ok(false);
-        }
-        if flags & 0x02 == 0 {
-            saw_live_frame = true;
-            if payload_len < 2 {
+        let mut scanner = log_reader::SegmentLogScanner::new(
+            file,
+            segment_id,
+            file_len,
+            scan_end,
+            frame_start,
+            0,
+            false,
+            self.cipher.clone(),
+        )?;
+        let mut saw_frame = false;
+        let mut saw_live_frame = false;
+        let mut scanned_frames = 0u64;
+        while let Some(frame) = scanner.next_frame()? {
+            saw_frame = true;
+            scanned_frames += 1;
+            if frame.shredded {
                 return Ok(false);
             }
-            let mut len_buf = [0u8; 2];
-            file.read_exact_at(&mut len_buf, offset + 26)
-                .map_err(LivenError::Io)?;
-            let stream_len = u16::from_be_bytes(len_buf) as u64;
-            if stream_len + 2 > payload_len {
+            if frame.flags & (FLAG_TOMBSTONE | FLAG_STREAM_DROP) != 0 {
+                // Keeping tombstone and stream-drop markers prevents an older
+                // live frame in another retained segment from resurfacing after
+                // a crash before the post-retention snapshot.
                 return Ok(false);
             }
-            let mut stream_buf = vec![0u8; stream_len as usize];
-            file.read_exact_at(&mut stream_buf, offset + 28)
-                .map_err(LivenError::Io)?;
-            let Ok(stream_name) = std::str::from_utf8(&stream_buf) else {
+            let Some(parsed) = frame.parsed.as_ref() else {
                 return Ok(false);
             };
+            saw_live_frame = true;
             let max_age_ms = policy
                 .streams
-                .get(stream_name)
+                .get(&parsed.stream_name)
                 .copied()
                 .unwrap_or(policy.default_max_age_ms);
             if max_age_ms == 0 {
                 return Ok(false);
             }
             let cutoff = now_ms.saturating_sub(max_age_ms as i64);
-            if timestamp >= cutoff {
+            if frame.timestamp >= cutoff {
                 return Ok(false);
             }
         }
-        offset += 26 + payload_len;
+        let (file, outcome) = scanner.finish();
+        if outcome.tear.is_some() {
+            return Ok(false);
+        }
+        if let Some((frame_count, frames_hash)) = footer_check {
+            if scanned_frames != frame_count {
+                return Err(LivenError::Integrity(format!(
+                    "segment {segment_id} footer frame count {frame_count} != scanned {scanned_frames}"
+                )));
+            }
+            let mut hasher = blake3::Hasher::new();
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut offset = 0u64;
+            while offset < scan_end {
+                let n = ((scan_end - offset) as usize).min(buf.len());
+                file.read_exact_at(&mut buf[..n], offset)
+                    .map_err(LivenError::Io)?;
+                hasher.update(&buf[..n]);
+                offset += n as u64;
+            }
+            if hasher.finalize().as_bytes() != &frames_hash {
+                return Err(LivenError::Integrity(format!(
+                    "segment {segment_id} footer frames hash mismatch"
+                )));
+            }
+        }
+        // Empty segments hold no data and can always expire.
+        Ok(!saw_frame || saw_live_frame)
     }
-
-    // Empty segments and tombstone-only segments carry no live data.
-    Ok(saw_live_frame || offset == 0)
 }
 
 /// A namespace-scoped view over a [`StorageEngine`].
@@ -8410,7 +11430,7 @@ impl NamespaceHandle<'_> {
     /// Live scan of a stream in this namespace.
     pub fn scan(&self, stream_name: &str, max_records: usize) -> crate::error::Result<Vec<Record>> {
         self.engine
-            .scan_live_stream_ns(&self.namespace, stream_name, max_records)
+            .scan_live_stream_ns(&self.namespace, stream_name, max_records, None)
     }
 
     /// Live keys of a stream in this namespace.
@@ -8609,22 +11629,12 @@ impl StorageEngine {
         let dir = self.snapshots_dir();
         let entries = fs::read_dir(&dir).ok()?;
         let mut best: Option<(u64, PathBuf)> = None;
-        for entry in entries.filter_map(|e| e.ok()) {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("snap") {
+        for (watermark, path) in entries.filter_map(snapshot_candidate) {
+            if watermark > cut_seq {
                 continue;
             }
-            let Ok(bytes) = fs::read(&path) else {
-                continue;
-            };
-            let Ok(header) = snapshot::SnapshotHeader::decode(&bytes) else {
-                continue;
-            };
-            if header.watermark > cut_seq {
-                continue;
-            }
-            if best.as_ref().is_none_or(|(w, _)| header.watermark > *w) {
-                best = Some((header.watermark, path));
+            if best.as_ref().is_none_or(|(w, _)| watermark > *w) {
+                best = Some((watermark, path));
             }
         }
         best
@@ -8664,7 +11674,7 @@ mod ack_tests {
         let size = Arc::new(Mutex::new(0u64));
         let skipmap = Arc::new(SkipMap::new());
         let (broadcast_tx, _) = broadcast::channel(16);
-        let handles = Arc::new(Mutex::new(HashMap::new()));
+        let handles = Arc::new(RwLock::new(HashMap::new()));
         let failed = Arc::new(AtomicBool::new(false));
         let index_ram = Arc::new(AtomicU64::new(0));
         let high_water = Arc::new(AtomicBool::new(false));
@@ -8682,6 +11692,7 @@ mod ack_tests {
             &file,
             &size,
             &skipmap,
+            &Mutex::new(StreamRegistry::new()),
             &broadcast_tx,
             &handles,
             "always",
@@ -8692,6 +11703,8 @@ mod ack_tests {
             &high_water,
             &fsyncs,
             &timestamp_indexes,
+            &Arc::new(Mutex::new(AuthLookupIndex::default())),
+            &Arc::new(RwLock::new(HashMap::new())),
             &Arc::new(AtomicU64::new(0)),
             2,
             &active_v2,
@@ -8725,24 +11738,17 @@ impl Drop for StorageEngine {
         if let Some(handle) = self.flusher_handle.take() {
             let _ = handle.join();
         }
+        self.stop_snapshot_worker();
         if let Some(handle) = self.bootstrap_handle.take() {
             let _ = handle.join();
         }
         if let Some(handle) = self.scrub_handle.take() {
             let _ = handle.join();
         }
-        // No snapshot on shutdown: snapshots are written after rollover,
-        // compaction/retention, before backup and periodically. Writing one
-        // here would let a later open skip replaying the sealed prefix and so
-        // miss corruption introduced into those segments after sealing.
-        if let Some(integrity) = &self.integrity
-            && let Err(e) = integrity.anchor_now()
-        {
-            error!("final integrity anchor on shutdown failed: {e}");
-        }
 
-        // Clean up active file. A failure here cannot be returned from Drop,
-        // but it must not be silent: the next open will recover from the log.
+        // Clean up active file before snapshotting so every acknowledged frame
+        // covered by the cut is durable. A failure here cannot be returned from
+        // Drop, but it must not be silent: the next open recovers from the log.
         if let Ok(mut active_file_guard) = self.active_file.lock()
             && let Some(file) = active_file_guard.take()
         {
@@ -8756,5 +11762,1555 @@ impl Drop for StorageEngine {
                 pl_sync(&path, len);
             }
         }
+
+        // Best-effort clean-shutdown snapshot: only if the committed sequence has
+        // advanced past what is already on disk. A failure is logged and shutdown
+        // continues; the next open falls back to replaying the log.
+        if self.shutdown_snapshot_allowed {
+            let current = self
+                .current_sequence_id
+                .load(Ordering::SeqCst)
+                .saturating_sub(1);
+            let last = self.last_snapshot_watermark.load(Ordering::SeqCst);
+            if current > last
+                && let Err(e) = self.write_snapshot()
+            {
+                warn!("shutdown snapshot failed: {e}");
+            }
+        }
+
+        if let Some(integrity) = &self.integrity
+            && let Err(e) = integrity.anchor_now()
+        {
+            error!("final integrity anchor on shutdown failed: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod history_equivalence_tests {
+    use super::*;
+
+    fn legacy_history_stream(engine: &StorageEngine, stream: &str) -> Vec<Record> {
+        let mut records = engine
+            .scan_segment_frames(usize::MAX, Some(stream), true, false, None)
+            .unwrap();
+        records.sort_by_key(|r| r.sequence_id);
+        records
+    }
+
+    fn summary(records: &[Record]) -> Vec<(u64, String, u8, DataValue)> {
+        let mut out: Vec<_> = records
+            .iter()
+            .map(|r| (r.sequence_id, r.key.to_string(), r.flags, r.value.clone()))
+            .collect();
+        out.sort_by_key(|(seq, _, _, _)| *seq);
+        out
+    }
+
+    fn assert_matches_legacy(engine: &StorageEngine, streams: &[&str]) {
+        for stream in streams {
+            let legacy = legacy_history_stream(engine, stream);
+            let new = engine.scan_history_stream(stream, usize::MAX).unwrap();
+            assert_eq!(
+                summary(&new),
+                summary(&legacy),
+                "history mismatch for stream {stream}"
+            );
+            let by_key = |key: &str| {
+                let mut records = engine
+                    .scan_history_stream_key(stream, key, usize::MAX)
+                    .unwrap();
+                records.sort_by_key(|r| r.sequence_id);
+                records
+            };
+            let legacy_key: Vec<Record> = legacy
+                .iter()
+                .filter(|r| r.key.as_str() == "hot")
+                .cloned()
+                .collect();
+            assert_eq!(summary(&by_key("hot")), summary(&legacy_key));
+        }
+        let legacy_all = {
+            let mut records = engine
+                .scan_segment_frames(usize::MAX, None, true, false, None)
+                .unwrap();
+            records.sort_by_key(|r| r.sequence_id);
+            records
+        };
+        let new_all = engine.scan_history_all(usize::MAX).unwrap();
+        assert_eq!(summary(&new_all), summary(&legacy_all));
+    }
+
+    #[test]
+    fn history_index_matches_legacy_across_compaction_retention_drop_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = || {
+            StorageOptions::new(dir.path())
+                .segment_size(2048)
+                .max_streams(64)
+                .max_index_ram_bytes(128 * 1024 * 1024)
+        };
+        let streams = ["alpha", "beta", "gamma"];
+        {
+            let engine = options().open().unwrap();
+            for round in 0..20 {
+                let mut batch = Vec::new();
+                for stream in streams {
+                    for i in 0..4 {
+                        batch.push((
+                            stream.to_string(),
+                            format!("k{round}-{i}"),
+                            DataValue::Int(round * 10 + i),
+                        ));
+                    }
+                }
+                batch.push((
+                    "alpha".to_string(),
+                    "hot".to_string(),
+                    DataValue::Int(round),
+                ));
+                engine.append_batch(batch).unwrap();
+                if round % 3 == 0 {
+                    engine
+                        .append("beta", "hot", DataValue::Int(round), false)
+                        .unwrap();
+                    engine.append("beta", "hot", DataValue::Null, true).unwrap();
+                }
+            }
+            engine.append_drop_marker_ns(&[], "gamma").unwrap();
+            assert_matches_legacy(&engine, &streams);
+
+            engine.compact().unwrap();
+            assert_matches_legacy(&engine, &streams);
+
+            // Retention: roll the active segment over, age it, and enforce.
+            engine
+                .append_batch(vec![(
+                    "alpha".to_string(),
+                    "after-compact".to_string(),
+                    DataValue::Int(999),
+                )])
+                .unwrap();
+            engine.force_rollover().unwrap();
+            engine
+                .append_batch(vec![(
+                    "alpha".to_string(),
+                    "live".to_string(),
+                    DataValue::Int(1000),
+                )])
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            engine.set_stream_retention("alpha", Some(1));
+            engine.set_stream_retention("beta", Some(1));
+            let _ = engine.enforce_retention().unwrap();
+            assert_matches_legacy(&engine, &streams);
+        }
+        // Restart: metadata is rebuilt from the segment files.
+        let engine = options().open().unwrap();
+        assert_matches_legacy(&engine, &streams);
+        assert_eq!(
+            engine
+                .scan_history_stream("gamma", usize::MAX)
+                .unwrap()
+                .len(),
+            legacy_history_stream(&engine, "gamma").len()
+        );
+    }
+}
+
+#[cfg(all(test, feature = "crypto"))]
+mod snapshot_encryption_plan_tests {
+    use super::*;
+    use crate::cipher::EncryptionMode;
+    use crate::crypto::{MasterKey, MasterKeyConfig, open};
+
+    #[test]
+    fn encrypted_snapshot_plan_skips_covered_sealed_segments() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let key_path = root.path().join("master.key");
+        fs::create_dir_all(&data).unwrap();
+        MasterKey::generate().save(&key_path).unwrap();
+        let make_options = || {
+            let cipher = open(
+                &data,
+                &MasterKeyConfig {
+                    path: Some(key_path.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            StorageOptions::new(&data)
+                .format_version(2)
+                .segment_size(512)
+                .max_index_ram_bytes(64 * 1024 * 1024)
+                .encryption_mode(EncryptionMode::On)
+                .encrypt_metadata(true)
+                .cipher(Arc::new(cipher))
+        };
+        {
+            let engine = make_options().open().unwrap();
+            for i in 0..24 {
+                engine
+                    .append(
+                        "events",
+                        &format!("k{i}"),
+                        DataValue::String("x".repeat(100)),
+                        false,
+                    )
+                    .unwrap();
+            }
+            engine.write_snapshot().unwrap().expect("snapshot");
+        }
+
+        let engine = make_options().open().unwrap();
+        let watermark = engine.loaded_snapshot_watermark().expect("snapshot load");
+        let mut segments = Vec::new();
+        for entry in fs::read_dir(&data).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_file()
+                && path.extension().and_then(|s| s.to_str()) == Some("liven")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && let Ok(id) = stem.parse::<u64>()
+            {
+                segments.push((id, path));
+            }
+        }
+        segments.sort_by_key(|(id, _)| *id);
+        assert!(segments.len() > 1, "need sealed and active segments");
+        let sealed = {
+            let map = engine.history_segments.read().unwrap();
+            map.iter()
+                .filter_map(|(id, meta)| {
+                    Some((
+                        *id,
+                        meta.file_len,
+                        meta.first_seq?,
+                        meta.last_seq?,
+                        *id >= COMPACTION_ID_BASE,
+                    ))
+                })
+                .collect()
+        };
+        let info = SnapshotRecoveryInfo {
+            version: snapshot::SNAPSHOT_VERSION,
+            watermark,
+            active_id: engine.active_segment_id(),
+            active_offset: 0,
+            sealed,
+        };
+        let plan = engine
+            .snapshot_replay_plan(&segments, &info)
+            .expect("replay plan");
+        assert_eq!(plan.active_id, segments.last().unwrap().0);
+        let skipped: Vec<u64> = segments
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| !plan.replay.contains(id))
+            .collect();
+        assert!(
+            !skipped.is_empty(),
+            "covered sealed segments must be skipped"
+        );
+        assert!(
+            skipped.iter().all(|id| *id != plan.active_id),
+            "replay plan must replay the active segment"
+        );
+        assert_eq!(plan.replay.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod snapshot_v3_tests {
+    thread_local! {
+        pub(super) static SUMMARY_SCAN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
+    use super::*;
+    use crate::integrity::IntegrityOptions;
+    use tempfile::tempdir;
+
+    fn options(dir: &Path, segment_size: u64) -> StorageOptions {
+        StorageOptions::new(dir)
+            .segment_size(segment_size)
+            .max_index_ram_bytes(256 * 1024 * 1024)
+            .snapshot_interval_secs(0)
+    }
+
+    fn write_keys(engine: &StorageEngine, n: usize, value_len: usize) {
+        for i in 0..n {
+            engine
+                .append(
+                    "s",
+                    &format!("k{i:04}"),
+                    DataValue::String("x".repeat(value_len)),
+                    false,
+                )
+                .unwrap();
+        }
+    }
+
+    fn segment_list(dir: &Path) -> Vec<(u64, PathBuf)> {
+        let mut list = Vec::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file()
+                && path.extension().and_then(|s| s.to_str()) == Some("liven")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && let Ok(id) = stem.parse::<u64>()
+            {
+                list.push((id, path));
+            }
+        }
+        list.sort_by_key(|(id, _)| *id);
+        list
+    }
+
+    #[test]
+    fn history_build_allows_tail_writes_and_concurrent_full_scan() {
+        let dir = tempdir().unwrap();
+        let open = || {
+            options(dir.path(), 1 << 20)
+                .shutdown_snapshot(false)
+                .open()
+                .unwrap()
+        };
+        open().append("s", "k", DataValue::Int(1), false).unwrap();
+        let e = Arc::new(open());
+        let id = e.active_segment_id();
+        let other = e.clone();
+        SUMMARY_SCAN.set(Some(Box::new(move || {
+            assert!(other.active_file.try_lock().is_ok());
+            assert!(other.history_build.try_lock().is_err());
+            std::thread::spawn(move || {
+                other.append("s", "k", DataValue::Int(2), false).unwrap();
+                other
+                    .append_batch(vec![("s".into(), "k".into(), DataValue::Int(3))])
+                    .unwrap();
+                other.replace("s", "k", DataValue::Int(4)).unwrap();
+                other.append_tombstone_batch("s", &["k".into()]).unwrap();
+                other.append_drop_marker_ns(&[], "s").unwrap();
+                other.append("s", "k", DataValue::Int(6), false).unwrap();
+                other
+                    .append_ns(&["other".into()], "s", "k", DataValue::Int(7), false)
+                    .unwrap();
+                other.append("tail", "x", DataValue::Int(8), false).unwrap();
+                assert_eq!(
+                    other
+                        .scan_history_stream_key_ns(&[], "s", "k", 10)
+                        .unwrap()
+                        .len(),
+                    6
+                );
+                assert!(
+                    other.history_segments.read().unwrap()[&id]
+                        .summary
+                        .is_none()
+                );
+            })
+            .join()
+            .unwrap();
+        })));
+        // A prefix-only filter would incorrectly prune this tail-only stream.
+        assert_eq!(e.scan_history_stream("tail", 10).unwrap().len(), 1);
+        assert!(e.history_segments.read().unwrap()[&id].summary.is_none());
+        let before = e.index_usage().used_bytes;
+        let records = e.scan_history_stream_key_ns(&[], "s", "k", 10).unwrap();
+        assert_eq!(
+            records.iter().map(|r| r.sequence_id).collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5, 7]
+        );
+        assert_eq!(
+            e.scan_history_stream_key_ns(&["other".into()], "s", "k", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        let charge = e.history_segments.read().unwrap()[&id].charged_bytes;
+        assert!(charge > 0);
+        assert_eq!(e.index_usage().used_bytes, before + charge);
+        e.append("later", "key", DataValue::Int(9), false).unwrap();
+        assert_eq!(
+            e.scan_history_stream_key("later", "key", 10).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn history_build_releases_cancelled_failed_and_rejected_candidates() {
+        let dir = tempdir().unwrap();
+        let open = || {
+            options(dir.path(), 1 << 20)
+                .shutdown_snapshot(false)
+                .open()
+                .unwrap()
+        };
+        let e = open();
+        e.append_batch(
+            (0..257)
+                .map(|i| ("s".into(), format!("k{i}"), DataValue::Int(i)))
+                .collect(),
+        )
+        .unwrap();
+        let id = e.active_segment_id();
+        let needed = e.history_segments.read().unwrap()[&id].charged_bytes;
+        drop(e);
+        let e = open();
+        let base = e.index_usage().used_bytes;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        SUMMARY_SCAN.set(Some(Box::new(move || flag.store(true, Ordering::SeqCst))));
+        assert!(
+            e.scan_history_stream_with_cancel("s", 300, Some(&cancelled))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(e.index_usage().used_bytes, base);
+        {
+            let mut reservation = SummaryReservation {
+                engine: &e,
+                bytes: 0,
+            };
+            assert!(
+                e.build_history_summary(id, &dir.path().join("absent"), 1, &mut reservation, None)
+                    .is_err()
+            );
+        }
+        assert_eq!(e.index_usage().used_bytes, base);
+        let mut hold = e
+            .reserve_index_bytes(&[], e.max_index_ram_bytes - base - needed + 1)
+            .unwrap();
+        let before = e.index_usage().used_bytes;
+        assert_eq!(e.scan_history_stream("s", 300).unwrap().len(), 257);
+        assert!(e.history_segments.read().unwrap()[&id].summary.is_none());
+        assert_eq!(e.index_usage().used_bytes, before);
+        hold.shrink_to(hold.bytes() - 1);
+        assert_eq!(e.scan_history_stream("s", 300).unwrap().len(), 257);
+        assert_eq!(e.index_usage().used_bytes, e.max_index_ram_bytes);
+        drop(hold);
+        assert_eq!(e.index_usage().used_bytes, base + needed);
+    }
+
+    #[test]
+    fn history_build_rollover_and_compaction_pin_the_input_generation() {
+        let dir = tempdir().unwrap();
+        let open = || {
+            options(dir.path(), 1 << 20)
+                .shutdown_snapshot(false)
+                .open()
+                .unwrap()
+        };
+        open()
+            .append("s", "first", DataValue::Int(1), false)
+            .unwrap();
+        let e = Arc::new(open());
+        let old = e.active_segment_id();
+        let worker = e.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        SUMMARY_SCAN.set(Some(Box::new(move || {
+            worker.force_rollover().unwrap();
+            worker
+                .append("s", "next", DataValue::Int(2), false)
+                .unwrap();
+            assert!(worker.backup_lock.try_write().is_err());
+            let output = worker.segment_path(worker.compaction_counter.load(Ordering::SeqCst));
+            tx.send(std::thread::spawn(move || worker.compact()))
+                .unwrap();
+            let start = std::time::Instant::now();
+            while !output.exists() {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::yield_now();
+            }
+        })));
+        let records = e.scan_history_stream("s", 10).unwrap();
+        assert_eq!(
+            records.iter().map(|r| r.sequence_id).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        rx.recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        assert!(!e.history_segments.read().unwrap().contains_key(&old));
+        assert_eq!(e.scan_history_stream("s", 10).unwrap().len(), 2);
+        let summaries: u64 = e
+            .history_segments
+            .read()
+            .unwrap()
+            .values()
+            .map(|m| m.charged_bytes)
+            .sum();
+        let live: u64 = e
+            .skipmap
+            .iter()
+            .map(|ent| primary_charge(ent.key()) + TIMESTAMP_INDEX_NODE_BYTES)
+            .sum();
+        assert_eq!(e.index_usage().used_bytes, live + summaries);
+    }
+
+    #[cfg(feature = "crypto")]
+    #[test]
+    fn encrypted_history_build_does_not_republish_shredded_segments() {
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let key = dir.path().join("master.key");
+        crate::crypto::MasterKey::generate().save(&key).unwrap();
+        let open = || {
+            let cipher = crate::crypto::open(
+                &data,
+                &crate::crypto::MasterKeyConfig {
+                    path: Some(key.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            options(&data, 1 << 20)
+                .encryption_mode(EncryptionMode::On)
+                .encrypt_metadata(true)
+                .cipher(Arc::new(cipher))
+                .shutdown_snapshot(false)
+                .open()
+                .unwrap()
+        };
+        let e = open();
+        for tenant in ["gone", "keep"] {
+            e.append_ns(&[tenant.into()], "s", "k", DataValue::Int(1), false)
+                .unwrap();
+        }
+        drop(e);
+        let e = Arc::new(open());
+        let old = e.active_segment_id();
+        let other = e.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        SUMMARY_SCAN.set(Some(Box::new(move || {
+            let worker = other.clone();
+            tx.send(std::thread::spawn(move || worker.shred_tenant("gone")))
+                .unwrap();
+            let start = std::time::Instant::now();
+            while other.active_segment_id() == old {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::yield_now();
+            }
+        })));
+        assert_eq!(
+            e.scan_history_stream_key_ns(&["keep".into()], "s", "k", 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        rx.recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        assert!(!e.history_segments.read().unwrap().contains_key(&old));
+        assert!(
+            e.scan_history_stream_key_ns(&["gone".into()], "s", "k", 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(e.scan_history_stream("s", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn snapshot_candidates_use_header_watermarks_and_inclusive_backup_cuts() {
+        let dir = tempdir().unwrap();
+        let e = options(dir.path(), 1 << 20)
+            .shutdown_snapshot(false)
+            .open()
+            .unwrap();
+        assert!(e.newest_snapshot_at_or_before(u64::MAX).is_none());
+        assert!(e.load_snapshot().is_none());
+        write_keys(&e, 2, 8);
+        let old = e.write_snapshot().unwrap().unwrap();
+        write_keys(&e, 2, 8);
+        let new = e.write_snapshot().unwrap().unwrap();
+        let snaps = e.snapshots_dir();
+        fs::rename(old, snaps.join("z.snap")).unwrap();
+        fs::rename(new, snaps.join("a.snap")).unwrap();
+        let old = snaps.join("z.snap");
+        let new = snaps.join("a.snap");
+        assert!(e.newest_snapshot_at_or_before(1).is_none());
+        for cut in [2, 3] {
+            assert_eq!(e.newest_snapshot_at_or_before(cut), Some((2, old.clone())));
+        }
+        for cut in [4, 5] {
+            assert_eq!(e.newest_snapshot_at_or_before(cut), Some((4, new.clone())));
+        }
+        assert_eq!(e.load_snapshot().unwrap().watermark, 4);
+
+        let mut header = snapshot::SnapshotHeader::decode(&fs::read(&new).unwrap()).unwrap();
+        header.watermark = 9;
+        let mut magic = header.encode();
+        magic[0] ^= 1;
+        fs::write(snaps.join("magic.snap"), magic).unwrap();
+        let mut crc = header.encode();
+        crc[20] ^= 1;
+        fs::write(snaps.join("crc.snap"), crc).unwrap();
+        fs::write(
+            snaps.join("short.snap"),
+            &header.encode()[..snapshot::SNAPSHOT_HEADER_LEN - 1],
+        )
+        .unwrap();
+        fs::write(snaps.join("ignored.tmp"), header.encode()).unwrap();
+        header.version = 99;
+        fs::write(snaps.join("future.snap"), header.encode()).unwrap();
+        let gone = snaps.join("gone.snap");
+        fs::copy(&new, &gone).unwrap();
+        let entry = fs::read_dir(&snaps)
+            .unwrap()
+            .flatten()
+            .find(|e| e.path() == gone)
+            .unwrap();
+        fs::remove_file(gone).unwrap();
+        assert!(snapshot_candidate(Ok(entry)).is_none());
+        assert_eq!(e.newest_snapshot_at_or_before(9), Some((4, new.clone())));
+
+        // Directory order is unspecified. Either tie can win, and recovery
+        // must still try its sibling before falling back to watermark 2.
+        let tie = snaps.join("tie.snap");
+        fs::copy(&new, &tie).unwrap();
+        let (watermark, selected) = e.newest_snapshot_at_or_before(9).unwrap();
+        assert_eq!(watermark, 4);
+        assert!(selected == new || selected == tie);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(selected)
+            .unwrap()
+            .set_len(snapshot::SNAPSHOT_HEADER_LEN as u64)
+            .unwrap();
+        assert_eq!(e.load_snapshot().unwrap().watermark, 4);
+        e.snapshot_writer().prune_snapshots(&new);
+        assert!(!old.exists());
+        assert!(new.exists() && tie.exists());
+    }
+
+    #[test]
+    fn snapshot_header_eligibility_does_not_bypass_payload_validation() {
+        let dir = tempdir().unwrap();
+        let open = || {
+            options(dir.path(), 1 << 20)
+                .shutdown_snapshot(false)
+                .open()
+                .unwrap()
+        };
+        let e = open();
+        e.append("empty", "k", DataValue::Int(1), false).unwrap();
+        e.append("empty", "k", DataValue::Null, true).unwrap();
+        e.write_snapshot().unwrap().unwrap();
+        e.append("tail", "k", DataValue::Int(2), false).unwrap();
+        let new = e.write_snapshot().unwrap().unwrap();
+        let mut bytes = fs::read(&new).unwrap();
+        fs::write(&new, &bytes[..snapshot::SNAPSHOT_HEADER_LEN]).unwrap();
+        // Backup selects by header alone; recovery must try the older payload.
+        assert_eq!(e.newest_snapshot_at_or_before(3), Some((3, new.clone())));
+        assert_eq!(e.load_snapshot().unwrap().watermark, 2);
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&new, bytes).unwrap();
+        drop(e);
+        let e = open();
+        assert_eq!(e.loaded_snapshot_watermark(), Some(2));
+        assert!(e.stream_exists_ns(&[], "empty"));
+        assert!(e.get("tail", "k").unwrap().is_some());
+    }
+
+    #[test]
+    fn v2_snapshot_loads_and_summaries_are_built_lazily() {
+        let dir = tempdir().unwrap();
+        let engine = options(dir.path(), 300).open().unwrap();
+        write_keys(&engine, 20, 40);
+        let primary: Vec<(IndexKey, LogPointer)> = engine
+            .skipmap
+            .iter()
+            .map(|e| (e.key().clone(), *e.value()))
+            .collect();
+        let streams: Vec<IndexKey> = engine.streams_set.lock().unwrap().keys().cloned().collect();
+        let timestamps: snapshot::StreamTimestamps = {
+            let indexes = engine.timestamp_indexes.lock().unwrap();
+            indexes
+                .iter()
+                .map(|(stream, index)| {
+                    (
+                        stream.clone(),
+                        index
+                            .entries()
+                            .into_iter()
+                            .map(|((ts, seq), pointer)| (ts, seq, pointer))
+                            .collect(),
+                    )
+                })
+                .collect()
+        };
+        let watermark = engine.last_sequence_id();
+        let active_id = engine.active_segment_id();
+        let highest_timestamp = primary.iter().map(|(_, p)| p.timestamp).max().unwrap_or(0);
+        let mut ids = referenced_snapshot_ids(&primary, &timestamps);
+        ids.remove(&active_id);
+        let segment_set_hash =
+            snapshot_segment_set_hash_for(dir.path(), engine.integrity.as_deref(), &ids).unwrap();
+        let data = snapshot::SnapshotData {
+            version: snapshot::SNAPSHOT_VERSION_V2,
+            watermark,
+            active_id,
+            active_offset: 0,
+            created_ms: 1,
+            highest_timestamp,
+            segment_set_hash,
+            primary,
+            streams,
+            timestamps,
+            sealed_segments: Vec::new(),
+        };
+        let plain = snapshot::encode_payload(&data);
+        let header = snapshot::SnapshotHeader {
+            version: snapshot::SNAPSHOT_VERSION_V2,
+            flags: 0,
+            suite: 0,
+            watermark,
+            created_ms: 1,
+            highest_timestamp,
+            segment_set_hash,
+            payload_len: plain.len() as u32,
+            payload_crc32: crc32fast::hash(&plain),
+            payload_hash: *blake3::hash(&plain).as_bytes(),
+        };
+        let snap_dir = dir.path().join("snapshots");
+        fs::create_dir_all(&snap_dir).unwrap();
+        let mut bytes = header.encode().to_vec();
+        bytes.extend_from_slice(&plain);
+        fs::write(snap_dir.join(format!("index-{watermark:020}.snap")), bytes).unwrap();
+        let mut engine = engine;
+        engine.shutdown_snapshot_allowed = false;
+        drop(engine);
+
+        let engine = options(dir.path(), 300).open().unwrap();
+        assert!(engine.loaded_snapshot_watermark().is_some());
+        {
+            let map = engine.history_segments.read().unwrap();
+            assert!(
+                map.values().all(|m| m.summary.is_none()),
+                "a v2 snapshot carries no summaries; none may be built at open"
+            );
+        }
+        let history = engine.scan_history_stream("s", usize::MAX).unwrap();
+        assert_eq!(history.len(), 20);
+        {
+            let map = engine.history_segments.read().unwrap();
+            assert!(!map.is_empty());
+            assert!(
+                map.values().all(|m| m.summary.is_some()),
+                "the first history query builds missing summaries lazily"
+            );
+            assert!(
+                map.values()
+                    .all(|m| m.summary.as_ref().unwrap().charged_bytes() > 0)
+            );
+        }
+    }
+
+    #[test]
+    fn v3_snapshot_carries_summaries_that_survive_restart() {
+        let dir = tempdir().unwrap();
+        {
+            let engine = options(dir.path(), 300).open().unwrap();
+            write_keys(&engine, 20, 40);
+            engine.write_snapshot().unwrap().expect("snapshot");
+        }
+        let snaps: Vec<PathBuf> = fs::read_dir(dir.path().join("snapshots"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("snap"))
+            .collect();
+        assert!(!snaps.is_empty());
+        let header = snapshot::SnapshotHeader::decode(&fs::read(&snaps[0]).unwrap()).unwrap();
+        assert_eq!(header.version, snapshot::SNAPSHOT_VERSION);
+
+        let engine = options(dir.path(), 300).open().unwrap();
+        assert!(engine.loaded_snapshot_watermark().is_some());
+        let seeded_summaries = {
+            let map = engine.history_segments.read().unwrap();
+            map.values()
+                .filter(|m| m.summary.is_some())
+                .map(|m| m.charged_bytes)
+                .sum::<u64>()
+        };
+        assert!(
+            seeded_summaries > 0,
+            "v3 sealed summaries must load from the snapshot"
+        );
+        assert_eq!(
+            engine.scan_history_stream("s", usize::MAX).unwrap().len(),
+            20
+        );
+    }
+
+    #[test]
+    fn integrity_off_plan_uses_the_segment_list_and_replays_a_changed_length() {
+        let dir = tempdir().unwrap();
+        let off_options = || {
+            options(dir.path(), 300).integrity(IntegrityOptions {
+                enabled: false,
+                ..Default::default()
+            })
+        };
+        let engine = off_options().open().unwrap();
+        write_keys(&engine, 20, 40);
+        engine.write_snapshot().unwrap().expect("snapshot");
+        let snapshot_data = engine.load_snapshot().unwrap();
+        let segments = segment_list(dir.path());
+        let info = SnapshotRecoveryInfo {
+            version: snapshot_data.version,
+            watermark: snapshot_data.watermark,
+            active_id: snapshot_data.active_id,
+            active_offset: snapshot_data.active_offset,
+            sealed: snapshot_data
+                .sealed_segments
+                .iter()
+                .map(|s| (s.id, s.file_len, s.first_seq, s.last_seq, s.compacted))
+                .collect(),
+        };
+        let plan = engine
+            .snapshot_replay_plan(&segments, &info)
+            .expect("integrity-off plan");
+        assert!(segments.len() > 1);
+        assert!(
+            segments
+                .iter()
+                .filter(|(id, _)| *id != plan.active_id)
+                .any(|(id, _)| !plan.replay.contains(id)),
+            "covered sealed segments must be skipped"
+        );
+        let sealed_id = snapshot_data
+            .sealed_segments
+            .iter()
+            .find(|s| !s.compacted)
+            .unwrap()
+            .id;
+        let sealed_path = segments
+            .iter()
+            .find(|(id, _)| *id == sealed_id)
+            .unwrap()
+            .1
+            .clone();
+        let mut bytes = fs::read(&sealed_path).unwrap();
+        bytes.push(0);
+        fs::write(&sealed_path, bytes).unwrap();
+        let plan = engine
+            .snapshot_replay_plan(&segments, &info)
+            .expect("plan after length change");
+        assert!(
+            plan.replay.contains(&sealed_id),
+            "a changed segment length must fall back to replay"
+        );
+    }
+
+    #[test]
+    fn compaction_and_retention_build_summaries_lazily_and_drop_removed_ones() {
+        let dir = tempdir().unwrap();
+        let engine = options(dir.path(), 300).open().unwrap();
+        write_keys(&engine, 20, 40);
+        engine.compact().unwrap();
+        let compacted_id = segment_list(dir.path())
+            .into_iter()
+            .map(|(id, _)| id)
+            .find(|id| *id >= COMPACTION_ID_BASE)
+            .expect("compacted segment");
+        {
+            let map = engine.history_segments.read().unwrap();
+            assert!(
+                map.get(&compacted_id).is_none_or(|m| m.summary.is_none()),
+                "compaction output has no summary until a history query needs it"
+            );
+        }
+        assert_eq!(
+            engine.scan_history_stream("s", usize::MAX).unwrap().len(),
+            20
+        );
+        {
+            let map = engine.history_segments.read().unwrap();
+            assert!(map.get(&compacted_id).is_some_and(|m| m.summary.is_some()));
+        }
+        drop(engine);
+
+        let dir2 = tempdir().unwrap();
+        let engine = options(dir2.path(), 120).open().unwrap();
+        for i in 0..6 {
+            engine
+                .append(
+                    "s",
+                    &format!("k{i}"),
+                    DataValue::String(format!("v{i}")),
+                    false,
+                )
+                .unwrap();
+        }
+        let _ = engine.scan_history_stream("s", usize::MAX).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        engine.set_stream_retention("s", Some(1));
+        let report = engine.enforce_retention().unwrap();
+        assert!(report.deleted_segments >= 1);
+        let remaining_ids: HashSet<u64> = segment_list(dir2.path())
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        {
+            let map = engine.history_segments.read().unwrap();
+            assert!(
+                map.keys().all(|id| remaining_ids.contains(id)),
+                "deleted segment summaries must be removed"
+            );
+        }
+        let history = engine.scan_history_stream("s", usize::MAX).unwrap();
+        assert!(!history.is_empty());
+        {
+            let map = engine.history_segments.read().unwrap();
+            assert!(map.values().all(|m| m.summary.is_some()));
+        }
+    }
+
+    #[test]
+    fn forced_bloom_false_positives_do_not_change_results() {
+        let dir = tempdir().unwrap();
+        let engine = options(dir.path(), 300).open().unwrap();
+        write_keys(&engine, 20, 40);
+        let stream_a = engine.scan_history_stream("s", usize::MAX).unwrap();
+        let stream_b = engine
+            .scan_history_stream_key("s", "k0005", usize::MAX)
+            .unwrap();
+        {
+            let mut map = engine.history_segments.write().unwrap();
+            for meta in map.values_mut() {
+                if let Some(summary) = meta.summary.as_mut() {
+                    summary.force_all_bits();
+                }
+            }
+        }
+        let stream_after = engine.scan_history_stream("s", usize::MAX).unwrap();
+        let key_after = engine
+            .scan_history_stream_key("s", "k0005", usize::MAX)
+            .unwrap();
+        let seq = |records: &[Record]| records.iter().map(|r| r.sequence_id).collect::<Vec<_>>();
+        assert_eq!(seq(&stream_a), seq(&stream_after));
+        assert_eq!(seq(&stream_b), seq(&key_after));
+    }
+
+    #[test]
+    fn summary_charges_are_exact_and_removed_with_segments() {
+        let dir = tempdir().unwrap();
+        let engine = options(dir.path(), 300).open().unwrap();
+        write_keys(&engine, 20, 40);
+        let _ = engine.scan_history_stream("s", usize::MAX).unwrap();
+        let live_charge: u64 = {
+            let mut total = 0;
+            for entry in engine.skipmap.iter() {
+                total += primary_charge(entry.key());
+            }
+            let ts: usize = engine
+                .timestamp_indexes
+                .lock()
+                .unwrap()
+                .values()
+                .map(|i| i.len())
+                .sum();
+            total + ts as u64 * TIMESTAMP_INDEX_NODE_BYTES
+        };
+        let summary_charge: u64 = engine
+            .history_segments
+            .read()
+            .unwrap()
+            .values()
+            .map(|m| m.charged_bytes)
+            .sum();
+        assert!(summary_charge > 0);
+        assert_eq!(
+            engine.index_ram_bytes.load(Ordering::SeqCst),
+            live_charge + summary_charge
+        );
+    }
+
+    #[test]
+    fn active_offset_is_used_and_falls_back_when_invalid() {
+        let dir = tempdir().unwrap();
+        let mut engine = options(dir.path(), 1024 * 1024).open().unwrap();
+        engine.append("s", "k1", DataValue::Int(1), false).unwrap();
+        engine.append("s", "dead", DataValue::Null, true).unwrap();
+        engine.write_snapshot().unwrap().expect("snapshot");
+        let active_offset = engine.load_snapshot().unwrap().active_offset;
+        assert!(active_offset > SEGMENT_HEADER_LEN);
+        engine.append("s", "k2", DataValue::Int(2), false).unwrap();
+        let active_id = engine.active_segment_id();
+        engine.shutdown_snapshot_allowed = false;
+        drop(engine);
+
+        // Corrupt the already-covered tombstone frame header. A full scan from
+        // the start of the active segment would stop at that tear and lose k2;
+        // replaying from the snapshot's committed active offset must not.
+        let active_path = dir.path().join(format!("{active_id:020}.liven"));
+        let mut bytes = fs::read(&active_path).unwrap();
+        let p1 = u32::from_be_bytes(bytes[64 + 18..64 + 22].try_into().unwrap()) as usize;
+        let second = 64 + 26 + p1;
+        bytes[second + 18..second + 22].copy_from_slice(&u32::MAX.to_be_bytes());
+        fs::write(&active_path, bytes).unwrap();
+
+        let engine = options(dir.path(), 1024 * 1024).open().unwrap();
+        assert!(engine.loaded_snapshot_watermark().is_some());
+        assert!(engine.get("s", "k1").unwrap().is_some());
+        assert!(
+            engine.get("s", "k2").unwrap().is_some(),
+            "the active offset replay must keep post-cut frames"
+        );
+        drop(engine);
+
+        // Invalid offset (file truncated below it): fall back to a full active
+        // scan and still open from the snapshot.
+        let mut bytes = fs::read(&active_path).unwrap();
+        bytes.truncate(active_offset as usize - 1);
+        fs::write(&active_path, bytes).unwrap();
+        let engine = options(dir.path(), 1024 * 1024).open().unwrap();
+        assert!(engine.loaded_snapshot_watermark().is_some());
+        assert!(engine.get("s", "k1").unwrap().is_some());
+    }
+}
+
+#[cfg(test)]
+mod stream_registry_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn engine(dir: &Path) -> StorageEngine {
+        StorageOptions::new(dir)
+            .max_index_ram_bytes(64 * 1024 * 1024)
+            .snapshot_interval_secs(0)
+            .open()
+            .unwrap()
+    }
+
+    fn snapshot_options(dir: &Path) -> StorageOptions {
+        StorageOptions::new(dir)
+            .snapshot_interval_secs(0)
+            .shutdown_snapshot(false)
+    }
+
+    #[test]
+    fn drop_cannot_reuse_a_slot_before_an_admitted_write_queues() {
+        let dir = tempdir().unwrap();
+        let e = Arc::new(
+            snapshot_options(dir.path())
+                .max_streams_per_namespace(1)
+                .open()
+                .unwrap(),
+        );
+        e.append("old", "k", DataValue::Null, false).unwrap();
+        e.append("old", "k", DataValue::Null, true).unwrap();
+        let check = || {
+            assert!(AFTER_ADMISSION.take().is_none());
+            let other = e.clone();
+            AFTER_ADMISSION.set(Some(Box::new(move || {
+                assert!(matches!(
+                    other.stream_admission.try_write(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+            })));
+        };
+        check();
+        e.append("old", "k", DataValue::Null, false).unwrap();
+        check();
+        e.replace("old", "k", DataValue::Int(2)).unwrap();
+        check();
+        e.append_batch(vec![("old".into(), "k".into(), DataValue::Int(3))])
+            .unwrap();
+        check();
+        e.append_tombstone_batch("old", &["k".into()]).unwrap();
+        assert!(AFTER_ADMISSION.take().is_none());
+        // Stop publication after the marker queues. The competing admission
+        // must see the released slot only after acknowledgement.
+        let barrier = e.active_file.lock().unwrap();
+        let other = e.clone();
+        let dropper = std::thread::spawn(move || other.append_drop_marker_ns(&[], "old"));
+        let start = std::time::Instant::now();
+        while e.pending_flush_entries.load(Ordering::SeqCst) == 0
+            || e.stream_admission.try_read().is_ok()
+        {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::yield_now();
+        }
+        let other = e.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            assert!(other.stream_admission.try_read().is_err());
+            tx.send(()).unwrap();
+            other.append("new", "k", DataValue::Null, false)
+        });
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        drop(barrier);
+        dropper.join().unwrap().unwrap();
+        writer.join().unwrap().unwrap();
+        assert!(matches!(
+            e.append_batch(vec![("old".into(), "k".into(), DataValue::Null)]),
+            Err(LivenError::StreamLimitExceeded { .. })
+        ));
+        assert_eq!(e.list_streams(), ["new"]);
+    }
+
+    #[test]
+    fn saturated_queue_drains_before_drop_and_recreation() {
+        let dir = tempdir().unwrap();
+        let e = Arc::new(
+            snapshot_options(dir.path())
+                .max_streams_per_namespace(1)
+                .commit_max_batch_size(1)
+                .sync_mode("never")
+                .open()
+                .unwrap(),
+        );
+        let barrier = e.active_file.lock().unwrap();
+        // One entry in the flusher, 2048 in the bounded channel, one blocked sender.
+        let writer = e.clone();
+        let writes = std::thread::spawn(move || {
+            let mut receipts = Vec::new();
+            for _ in 0..2049 {
+                receipts.push(
+                    writer
+                        .append_async("old", "k", DataValue::Null, true)
+                        .unwrap(),
+                );
+            }
+            writer.append_tombstone_batch("old", &["k".into()]).unwrap();
+            for ack in receipts {
+                ack.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+            }
+        });
+        let start = std::time::Instant::now();
+        while e.pending_flush_entries.load(Ordering::SeqCst) != 2050 {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::yield_now();
+        }
+        let other = e.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dropper = std::thread::spawn(move || {
+            assert!(other.stream_admission.try_write().is_err());
+            tx.send(()).unwrap();
+            other.append_drop_marker_ns(&[], "old").unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        drop(barrier);
+        writes.join().unwrap();
+        dropper.join().unwrap();
+        e.append_batch(vec![("new".into(), "k".into(), DataValue::Int(1))])
+            .unwrap();
+        assert!(matches!(
+            e.append("old", "k", DataValue::Null, false),
+            Err(LivenError::StreamLimitExceeded { .. })
+        ));
+        assert_eq!(e.list_streams(), ["new"]);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn failed_drop_releases_admission_and_preserves_committed_slot() {
+        // Keep the process-wide sync fault out of parallel library tests.
+        const CHILD: &str = "LIVEN_DROP_FAILURE_DIR";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let e = snapshot_options(Path::new(&path))
+                .max_streams_per_namespace(1)
+                .sync_mode("always")
+                .open()
+                .unwrap();
+            assert!(e.append_drop_marker_ns(&[], "old").is_err());
+            assert!(e.is_failed());
+            assert!(e.stream_admission.try_write().is_ok());
+            assert!(matches!(
+                e.register_stream(&[], "other", Registration::Admitted),
+                Err(LivenError::StreamLimitExceeded { .. })
+            ));
+            assert!(
+                e.append("old", "k", DataValue::Null, false)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("failed state")
+            );
+            e.write_snapshot().unwrap().unwrap();
+            let snap = e.load_snapshot().unwrap();
+            assert_eq!(snap.streams, [IndexKey::stream_prefix(&[], "old").unwrap()]);
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let e = snapshot_options(dir.path()).open().unwrap();
+        e.append("old", "k", DataValue::Int(1), false).unwrap();
+        e.append("old", "k", DataValue::Null, true).unwrap();
+        drop(e);
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("failed_drop_releases_admission_and_preserves_committed_slot")
+                .env(CHILD, dir.path())
+                .env("LIVEN_TEST_FAIL_SYNC", "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let e = snapshot_options(dir.path()).open().unwrap();
+        e.append("old", "k", DataValue::Int(2), false).unwrap();
+    }
+
+    pub(super) fn before_enqueue() {
+        if let Some(check) = AFTER_ADMISSION.take() {
+            check();
+        }
+    }
+
+    thread_local! {
+        static AFTER_ADMISSION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        pub(super) static AFTER_CUT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(feature = "crypto")]
+    #[test]
+    fn shred_removes_empty_tenant_registration_from_snapshots() {
+        let dir = tempdir().unwrap();
+        let key = dir.path().join("master.key");
+        crate::crypto::MasterKey::generate().save(&key).unwrap();
+        let open = || {
+            crate::Liven::open_with_config(
+                dir.path().join("data"),
+                crate::embed::LivenConfig {
+                    encryption_mode: EncryptionMode::On,
+                    encryption_master_key_path: Some(key.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let ns = vec!["tenant".to_string()];
+        {
+            let db = open();
+            let e = db.engine();
+            e.append_ns(&ns, "empty", "k", DataValue::Int(1), false)
+                .unwrap();
+            e.append_ns(&ns, "empty", "k", DataValue::Null, true)
+                .unwrap();
+            e.write_snapshot().unwrap().unwrap();
+        }
+        {
+            let db = open();
+            assert_eq!(db.engine().loaded_snapshot_watermark(), Some(2));
+            assert!(db.engine().stream_exists_ns(&ns, "empty"));
+            let e = db.engine();
+            // A queued write no longer owns its stripe or shared admission.
+            let barrier = e.active_file.lock().unwrap();
+            let ack = e
+                .append_async_ns(&ns, "queued", "k", DataValue::Int(2), false)
+                .unwrap();
+            let worker = e.clone();
+            let purge = std::thread::spawn(move || worker.shred_tenant("tenant"));
+            let start = std::time::Instant::now();
+            while e.stream_admission.try_read().is_ok() {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::yield_now();
+            }
+            drop(barrier);
+            ack.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+            purge.join().unwrap().unwrap();
+            assert!(db.engine().list_streams_ns(&ns).is_empty());
+        }
+        assert!(open().engine().list_streams_ns(&ns).is_empty());
+    }
+
+    #[test]
+    fn compacted_last_drop_supersedes_registry_only_snapshot() {
+        let dir = tempdir().unwrap();
+        {
+            let e = snapshot_options(dir.path()).open().unwrap();
+            e.append("last", "k", DataValue::Null, false).unwrap();
+            e.append("last", "k", DataValue::Null, true).unwrap();
+            e.write_snapshot().unwrap().unwrap();
+            e.append_drop_marker_ns(&[], "last").unwrap();
+            e.force_rollover().unwrap();
+            e.compact().unwrap();
+        }
+        let e = snapshot_options(dir.path()).open().unwrap();
+        assert_eq!(e.loaded_snapshot_watermark(), Some(3));
+        assert!(e.list_streams().is_empty());
+        drop(e);
+        // Simulate a missing post-compaction snapshot. The older cut has no
+        // primary pointer to reveal that its active segment was compacted.
+        fs::remove_file(dir.path().join("snapshots/index-00000000000000000003.snap")).unwrap();
+        let e = snapshot_options(dir.path()).open().unwrap();
+        assert!(e.loaded_snapshot_watermark().is_none());
+        assert!(e.list_streams().is_empty());
+    }
+
+    #[test]
+    fn snapshot_registry_is_frozen_at_cut_then_tail_replays_in_order() {
+        let dir = tempdir().unwrap();
+        let open = || {
+            snapshot_options(dir.path())
+                .max_streams_per_namespace(3)
+                .open()
+                .unwrap()
+        };
+        let watermark;
+        {
+            let e = Arc::new(open());
+            for stream in ["gone", "reuse", "removed"] {
+                e.append(stream, "k", DataValue::Int(1), false).unwrap();
+                e.append(stream, "k", DataValue::Null, true).unwrap();
+            }
+            e.append_drop_marker_ns(&[], "gone").unwrap();
+            watermark = e.last_sequence_id();
+            let other = e.clone();
+            AFTER_CUT.set(Some(Box::new(move || {
+                // Finish these operations before the primary scan/serialization.
+                std::thread::spawn(move || {
+                    other.append("tail", "k", DataValue::Int(2), false).unwrap();
+                    other.append_drop_marker_ns(&[], "removed").unwrap();
+                    other.append_drop_marker_ns(&[], "reuse").unwrap();
+                    other.replace("reuse", "new", DataValue::Int(3)).unwrap();
+                    other.append("reuse", "new", DataValue::Null, true).unwrap();
+                })
+                .join()
+                .unwrap();
+            })));
+            e.write_snapshot().unwrap().expect("registry at cut");
+            let data = e.load_snapshot().unwrap();
+            assert_eq!(data.watermark, watermark);
+            assert!(data.primary.is_empty());
+            let mut names: Vec<_> = data
+                .streams
+                .iter()
+                .map(|key| key.decode_stream().unwrap().1)
+                .collect();
+            names.sort();
+            assert_eq!(names, ["removed", "reuse"]);
+        }
+        let e = open();
+        assert_eq!(e.loaded_snapshot_watermark(), Some(watermark));
+        assert_eq!(e.list_streams().len(), 2);
+        assert!(e.get("tail", "k").unwrap().is_some());
+        assert!(e.stream_exists_ns(&[], "reuse"));
+        assert!(e.list_keys("reuse").is_empty());
+        assert!(!e.stream_exists_ns(&[], "removed"));
+        assert!(!e.stream_exists_ns(&[], "gone"));
+        e.append("slot", "k", DataValue::Null, false).unwrap();
+        assert!(matches!(
+            e.append("excess", "k", DataValue::Null, false),
+            Err(LivenError::StreamLimitExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn snapshot_excludes_admitted_and_rejected_writes() {
+        let dir = tempdir().unwrap();
+        {
+            let e = snapshot_options(dir.path())
+                .max_key_bytes(3)
+                .open()
+                .unwrap();
+            e.append("kept", "k", DataValue::Null, false).unwrap();
+            // Batch admission reserves names before checking individual keys.
+            assert!(
+                e.append_batch(vec![("failed".into(), "long".into(), DataValue::Null)])
+                    .is_err()
+            );
+            e.register_stream(&[], "pending", Registration::Admitted)
+                .unwrap();
+            assert!(e.stream_exists_ns(&[], "failed"));
+            e.write_snapshot().unwrap().unwrap();
+            assert_eq!(e.load_snapshot().unwrap().streams.len(), 1);
+        }
+        let e = snapshot_options(dir.path())
+            .max_streams_per_namespace(1)
+            .open()
+            .unwrap();
+        assert_eq!(e.loaded_snapshot_watermark(), Some(1));
+        assert_eq!(e.list_streams(), ["kept"]);
+    }
+
+    #[test]
+    fn retention_snapshot_keeps_the_last_expired_stream() {
+        let dir = tempdir().unwrap();
+        {
+            let e = snapshot_options(dir.path()).open().unwrap();
+            let frame = e.append("expired", "k", DataValue::Int(1), false).unwrap();
+            e.force_rollover().unwrap();
+            e.set_stream_retention("expired", Some(1));
+            let expiry = SystemTime::UNIX_EPOCH + Duration::from_millis(frame.timestamp as u64 + 2);
+            if let Ok(remaining) = expiry.duration_since(SystemTime::now()) {
+                std::thread::sleep(remaining);
+            }
+            assert_eq!(e.enforce_retention().unwrap().deleted_keys, 1);
+            assert!(e.skipmap.is_empty());
+        }
+        let e = snapshot_options(dir.path()).open().unwrap();
+        assert_eq!(e.loaded_snapshot_watermark(), Some(1));
+        assert_eq!(e.list_streams(), ["expired"]);
+        assert!(e.get("expired", "k").unwrap().is_none());
+    }
+
+    #[test]
+    fn snapshot_preserves_empty_streams_and_namespace_slots() {
+        let dir = tempdir().unwrap();
+        let open = || {
+            snapshot_options(dir.path())
+                .max_streams_per_namespace(2)
+                .open()
+        };
+        let ns = vec!["tenant".to_string()];
+        {
+            let e = open().unwrap();
+            e.append("live", "k", DataValue::Int(1), false).unwrap();
+            e.append("empty", "k", DataValue::Int(2), false).unwrap();
+            e.append("empty", "k", DataValue::Null, true).unwrap();
+            e.replace_ns(&ns, "empty", "k", DataValue::Int(3)).unwrap();
+            e.append_tombstone_batch_ns(&ns, "empty", &["k".into()])
+                .unwrap();
+            e.write_snapshot().unwrap().expect("mixed snapshot");
+        }
+        let e = open().unwrap();
+        assert_eq!(e.loaded_snapshot_watermark(), Some(5));
+        assert!(e.get("live", "k").unwrap().is_some());
+        assert!(e.stream_exists_ns(&[], "empty"));
+        assert_eq!(e.list_streams_ns(&ns), ["empty"]);
+        assert!(e.get("empty", "k").unwrap().is_none());
+        assert!(matches!(
+            e.append("third", "k", DataValue::Null, false),
+            Err(LivenError::StreamLimitExceeded { .. })
+        ));
+        e.append_ns(&ns, "second", "k", DataValue::Null, false)
+            .unwrap();
+        assert_eq!(e.list_streams_ns(&ns).len(), 2);
+    }
+
+    #[test]
+    fn snapshot_preserves_registry_without_any_live_keys() {
+        let dir = tempdir().unwrap();
+        {
+            let e = snapshot_options(dir.path()).open().unwrap();
+            e.append_batch(vec![("empty".into(), "k".into(), DataValue::Int(1))])
+                .unwrap();
+            e.append("empty", "k", DataValue::Null, true).unwrap();
+            assert!(e.skipmap.is_empty());
+            e.write_snapshot().unwrap().expect("registry-only snapshot");
+        }
+        let e = snapshot_options(dir.path()).open().unwrap();
+        assert_eq!(e.loaded_snapshot_watermark(), Some(2));
+        assert_eq!(e.list_streams(), ["empty"]);
+        assert!(e.skipmap.is_empty());
+    }
+
+    #[test]
+    fn stream_exists_ns_matches_namespace_listing() {
+        let dir = tempdir().unwrap();
+        let e = engine(dir.path());
+        let default: Vec<String> = Vec::new();
+        let nested = vec!["org".to_string(), "team".to_string()];
+        let other = vec!["other".to_string()];
+
+        assert!(!e.stream_exists_ns(&[], "s"));
+        assert!(e.list_streams_ns(&[]).is_empty());
+
+        e.append_ns(&[], "s", "k", DataValue::Null, false).unwrap();
+        e.append_ns(&nested, "s", "k", DataValue::Null, false)
+            .unwrap();
+        e.append_ns(&other, "s", "k", DataValue::Null, false)
+            .unwrap();
+        assert!(e.stream_exists_ns(&[], "s"));
+        assert!(e.stream_exists_ns(&nested, "s"));
+        assert!(e.stream_exists_ns(&other, "s"));
+        assert!(!e.stream_exists_ns(&[], "s2"));
+        assert!(!e.stream_exists_ns(&nested, "s2"));
+
+        // A stream existing only in a nested namespace is invisible elsewhere.
+        e.append_ns(&nested, "only_nested", "k", DataValue::Null, false)
+            .unwrap();
+        assert!(e.stream_exists_ns(&nested, "only_nested"));
+        assert!(!e.stream_exists_ns(&[], "only_nested"));
+        assert!(!e.stream_exists_ns(&other, "only_nested"));
+
+        // Empty (all-tombstone) streams remain registered.
+        e.append_ns(&[], "empty", "k", DataValue::Null, true)
+            .unwrap();
+        assert!(e.stream_exists_ns(&[], "empty"));
+
+        // Dropped streams vanish and recreated ones reappear.
+        e.remove_stream_ns(&[], "s");
+        assert!(!e.stream_exists_ns(&[], "s"));
+        e.append_ns(&[], "s", "k", DataValue::Null, false).unwrap();
+        assert!(e.stream_exists_ns(&[], "s"));
+
+        // Invalid input matches list_streams_ns (which returns empty).
+        let too_deep: Vec<String> = (0..=crate::storage::key::MAX_NAMESPACE_DEPTH)
+            .map(|i| format!("n{i}"))
+            .collect();
+        assert!(!e.stream_exists_ns(&too_deep, "s"));
+        assert!(e.list_streams_ns(&too_deep).is_empty());
+        let too_long = "x".repeat(crate::storage::key::MAX_ENCODED_COMPONENT_BYTES + 1);
+        assert!(!e.stream_exists_ns(&[], &too_long));
+        assert!(!e.stream_exists_ns(&nested, &too_long));
+
+        // The registered auth stream uses the same registry lookup; query-layer
+        // authorization remains the access-control gate.
+        let auth = crate::security::AUTH_SYSTEM_STREAM;
+        e.append_ns(&[], auth, "admin", DataValue::Null, false)
+            .unwrap();
+        assert!(e.stream_exists_ns(&[], auth));
+        assert!(e.list_streams_ns(&[]).contains(&auth.to_string()));
+
+        for ns in [default, nested, other] {
+            let listed = e.list_streams_ns(&ns);
+            for name in ["s", "s2", "only_nested", "empty", auth] {
+                assert_eq!(
+                    e.stream_exists_ns(&ns, name),
+                    listed.iter().any(|x| x == name),
+                    "mismatch for namespace {ns:?} stream {name:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stream_exists_ns_is_isolated_across_concurrent_namespaces() {
+        let dir = tempdir().unwrap();
+        let e = Arc::new(engine(dir.path()));
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let e = e.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let ns = vec![format!("ns{t}")];
+                barrier.wait();
+                for i in 0..50 {
+                    let stream = format!("s{i}");
+                    e.append_ns(&ns, &stream, "k", DataValue::Null, false)
+                        .unwrap();
+                    assert!(e.stream_exists_ns(&ns, &stream));
+                }
+                barrier.wait();
+                for i in 0..50 {
+                    let stream = format!("s{i}");
+                    e.remove_stream_ns(&ns, &stream);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        for t in 0..4 {
+            let ns = vec![format!("ns{t}")];
+            for i in 0..50 {
+                assert!(!e.stream_exists_ns(&ns, &format!("s{i}")));
+            }
+        }
+
+        let a = vec!["a".to_string()];
+        let b = vec!["b".to_string()];
+        e.append_ns(&a, "shared", "k", DataValue::Null, false)
+            .unwrap();
+        assert!(e.stream_exists_ns(&a, "shared"));
+        assert!(!e.stream_exists_ns(&b, "shared"));
     }
 }

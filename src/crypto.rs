@@ -1085,6 +1085,7 @@ impl KeyRegistry {
             next_index: 1,
             pending_purges: HashSet::new(),
         };
+        let mut unpurged_shreds: HashSet<String> = HashSet::new();
         for ev in events {
             match ev {
                 ManifestEvent::Create {
@@ -1104,21 +1105,24 @@ impl KeyRegistry {
                     });
                     state.next_index = state.next_index.max(index + 1);
                 }
-                ManifestEvent::ShredIntent { index, .. } => {
+                ManifestEvent::ShredIntent { index, tenant, .. } => {
                     if let Some(e) = state.entries.iter_mut().find(|e| e.index == index) {
                         e.status = KeyStatus::ShredIntent;
                     }
+                    unpurged_shreds.insert(tenant);
                 }
-                ManifestEvent::Shredded { index, .. } => {
+                ManifestEvent::Shredded { index, tenant, .. } => {
                     if let Some(e) = state.entries.iter_mut().find(|e| e.index == index) {
                         e.status = KeyStatus::Shredded;
                     }
+                    unpurged_shreds.insert(tenant);
                 }
                 ManifestEvent::PurgePending { tenant, .. } => {
                     state.pending_purges.insert(tenant);
                 }
                 ManifestEvent::PurgeComplete { tenant, .. } => {
                     state.pending_purges.remove(&tenant);
+                    unpurged_shreds.remove(&tenant);
                 }
             }
         }
@@ -1149,6 +1153,24 @@ impl KeyRegistry {
 
         // Finish any interrupted shreds (intent without done).
         registry.finish_pending_shreds()?;
+        // A crash between key destruction and the PurgePending/complete events
+        // must still resume physical frame purge once the tenant has no active
+        // key left. Tenants recreated with a new active key are left alone.
+        let to_purge: Vec<String> = unpurged_shreds
+            .into_iter()
+            .filter(|tenant| {
+                let state = registry.state.lock().unwrap();
+                !state.pending_purges.contains(tenant)
+                    && !state
+                        .entries
+                        .iter()
+                        .any(|e| e.tenant == *tenant && e.status == KeyStatus::Active)
+            })
+            .collect();
+        for tenant in to_purge {
+            let mut state = registry.state.lock().unwrap();
+            registry.mark_purge_pending_locked(&mut state, &tenant, true)?;
+        }
         Ok(registry)
     }
 
@@ -1378,6 +1400,11 @@ impl KeyRegistry {
                 tenant: tenant.to_string(),
                 at_ms,
             })?;
+            // The intent is durable: never let this generation look Active
+            // if a later step in this shred fails before the process exits.
+            if let Some(e) = state.entries.iter_mut().find(|e| e.index == index) {
+                e.status = KeyStatus::ShredIntent;
+            }
             let path = self.key_path(index);
             match fs::remove_file(&path) {
                 Ok(()) => {}
@@ -1495,6 +1522,13 @@ impl KeyRegistry {
 /// Open the crypto stack: resolve the master key, build the local provider, open
 /// the key registry, and log the source + fingerprint. This is the entry point
 /// the write/read path uses in increment 2.
+///
+/// A key registry/data directory must have a single owning `OpenedCrypto`
+/// instance per process/store, shared through `Arc<dyn Cipher>` (for example by
+/// `StorageEngine`). `StorageEngine` holds the exclusive data-directory lock,
+/// and each `OpenedCrypto` keeps its own DEK cache and revocation state;
+/// independent `OpenedCrypto` instances opened concurrently against the same
+/// registry are not supported and do not share crypto-shredding invalidation.
 pub struct OpenedCrypto {
     pub provider: Arc<dyn KeyProvider>,
     pub registry: KeyRegistry,
@@ -1502,15 +1536,16 @@ pub struct OpenedCrypto {
     pub source: String,
     /// KEK fingerprint (also the manifest `provider_id`).
     pub fingerprint: String,
-    /// Unwrapped DEKs and their keyed AEAD instances, by key index (one map
-    /// lookup per frame; the XChaCha20 key schedule is not redone per frame).
-    dek_cache: Mutex<HashMap<u32, Arc<CachedKey>>>,
-    /// Tenant -> active key index, so writes do not re-scan the registry.
-    tenant_key: Mutex<HashMap<String, u32>>,
+    /// Unwrapped DEKs and their keyed AEAD instances, by key index, plus the
+    /// tenant -> active key index cache and shredded-key revocations. One lock
+    /// makes cache eviction and repopulation atomic with respect to shredding.
+    cache: Mutex<KeyCache>,
     /// Per-frame nonce CSPRNG.
     rng: Mutex<NonceRng>,
 }
 
+/// Open the crypto stack for `data_dir`. A data directory should be owned by a
+/// single `OpenedCrypto` instance (shared via `Arc`); see [`OpenedCrypto`].
 pub fn open(data_dir: &Path, cfg: &MasterKeyConfig) -> Result<OpenedCrypto> {
     let (master, source) = resolve_master_key(data_dir, cfg)?;
     let provider: Arc<dyn KeyProvider> = Arc::new(LocalKeyProvider::from_master(&master));
@@ -1518,6 +1553,8 @@ pub fn open(data_dir: &Path, cfg: &MasterKeyConfig) -> Result<OpenedCrypto> {
 }
 
 /// Open with an arbitrary [`KeyProvider`] (local, Vault, or an embedder's).
+/// The returned instance is the single owner of this registry's cache and
+/// revocation state; see [`OpenedCrypto`].
 pub fn open_with_provider(
     data_dir: &Path,
     provider: Arc<dyn KeyProvider>,
@@ -1535,14 +1572,15 @@ pub fn open_with_provider(
         registry,
         source,
         fingerprint,
-        dek_cache: Mutex::new(HashMap::new()),
-        tenant_key: Mutex::new(HashMap::new()),
+        cache: Mutex::new(KeyCache::default()),
         rng: Mutex::new(NonceRng::new()),
     })
 }
 
 /// Open the key stack with HashiCorp Vault Transit as the KEK provider. A local
 /// manifest-MAC key is still required (see [`resolve_manifest_mac_key`]).
+/// The returned instance is the single owner of this registry's cache and
+/// revocation state; see [`OpenedCrypto`].
 pub fn open_vault(data_dir: &Path, cfg: &VaultConfig) -> Result<OpenedCrypto> {
     let transit: Arc<dyn VaultTransit> = Arc::new(VaultHttpClient::new(cfg)?);
     let mac_key = resolve_manifest_mac_key(
@@ -1562,6 +1600,18 @@ struct CachedKey {
     cipher: XChaCha20Poly1305,
 }
 
+#[derive(Default)]
+struct KeyCache {
+    by_index: HashMap<u32, Arc<CachedKey>>,
+    tenant_key: HashMap<String, u32>,
+    /// Key indices destroyed in this process; prevents an in-flight lookup
+    /// from re-inserting key material after cache invalidation.
+    revoked: HashSet<u32>,
+    /// Incremented on every tenant cache eviction/rotation so a racing
+    /// lookup does not publish a stale tenant -> key mapping.
+    epoch: u64,
+}
+
 impl CachedKey {
     fn new(dek: Zeroizing<[u8; 32]>) -> Result<Self> {
         let cipher = XChaCha20Poly1305::new_from_slice(&dek[..])
@@ -1570,42 +1620,129 @@ impl CachedKey {
     }
 }
 
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static CRYPTO_LOOKUP_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Test-only hook invoked after key material is loaded but before it is
+/// published into the DEK cache, allowing a deterministic shred race test.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn set_crypto_lookup_test_hook<F>(hook: F)
+where
+    F: FnOnce() + 'static,
+{
+    CRYPTO_LOOKUP_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[inline]
+fn run_crypto_lookup_test_hook() {
+    #[cfg(feature = "test-hooks")]
+    {
+        let hook = CRYPTO_LOOKUP_TEST_HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
 impl OpenedCrypto {
     fn dek_by_index(&self, index: u32) -> Result<Arc<CachedKey>> {
-        if let Some(d) = self.dek_cache.lock().unwrap().get(&index).cloned() {
-            return Ok(d);
+        {
+            let cache = self.cache.lock().unwrap();
+            if let Some(d) = cache.by_index.get(&index) {
+                return Ok(d.clone());
+            }
+            if cache.revoked.contains(&index) {
+                return Err(CryptoError::KeyShredded(index));
+            }
         }
-        let d = Arc::new(CachedKey::new(self.registry.dek(index)?)?);
-        self.dek_cache.lock().unwrap().insert(index, d.clone());
-        Ok(d)
+        let dek = self.registry.dek(index)?;
+        let cached = Arc::new(CachedKey::new(dek)?);
+        run_crypto_lookup_test_hook();
+        let mut cache = self.cache.lock().unwrap();
+        if cache.revoked.contains(&index) {
+            return Err(CryptoError::KeyShredded(index));
+        }
+        if let Some(existing) = cache.by_index.get(&index) {
+            return Ok(existing.clone());
+        }
+        cache.by_index.insert(index, cached.clone());
+        Ok(cached)
     }
 
     fn dek_for_tenant(&self, tenant: &str) -> Result<(u32, Arc<CachedKey>)> {
-        let cached = self.tenant_key.lock().unwrap().get(tenant).copied();
-        if let Some(index) = cached
-            && let Ok(d) = self.dek_by_index(index)
-        {
-            return Ok((index, d));
-        }
+        let start_epoch = {
+            let cache = self.cache.lock().unwrap();
+            if let Some(index) = cache.tenant_key.get(tenant).copied() {
+                if let Some(dek) = cache.by_index.get(&index) {
+                    return Ok((index, dek.clone()));
+                }
+                if cache.revoked.contains(&index) {
+                    return Err(CryptoError::KeyShredded(index));
+                }
+            }
+            cache.epoch
+        };
         let (index, dek) = self.registry.dek_for_tenant(tenant)?;
-        let dek = Arc::new(CachedKey::new(dek)?);
-        self.tenant_key
-            .lock()
-            .unwrap()
-            .insert(tenant.to_string(), index);
-        self.dek_cache.lock().unwrap().insert(index, dek.clone());
-        Ok((index, dek))
+        let cached = Arc::new(CachedKey::new(dek)?);
+        run_crypto_lookup_test_hook();
+        let mut cache = self.cache.lock().unwrap();
+        if cache.revoked.contains(&index) {
+            return Err(CryptoError::KeyShredded(index));
+        }
+        cache.by_index.insert(index, cached.clone());
+        if cache.epoch == start_epoch {
+            cache.tenant_key.insert(tenant.to_string(), index);
+        }
+        Ok((index, cached))
     }
 
     fn next_nonce(&self) -> [u8; 24] {
         self.rng.lock().unwrap().next()
     }
 
-    /// Drop cached key material for a tenant (call after shredding it).
-    pub fn forget_tenant(&self, tenant: &str) {
-        if let Some(index) = self.tenant_key.lock().unwrap().remove(tenant) {
-            self.dek_cache.lock().unwrap().remove(&index);
+    fn evict_tenant_cache(&self, tenant: &str) {
+        let indices: Vec<u32> = self
+            .registry
+            .entries()
+            .into_iter()
+            .filter(|entry| entry.tenant == tenant)
+            .map(|entry| entry.index)
+            .collect();
+        let mut cache = self.cache.lock().unwrap();
+        for index in indices {
+            cache.by_index.remove(&index);
         }
+        cache.tenant_key.remove(tenant);
+        cache.epoch = cache.epoch.wrapping_add(1);
+    }
+
+    /// Drop every cached DEK for a tenant and revoke its destroyed key
+    /// indices. Also clears the tenant -> active-key mapping.
+    pub fn forget_tenant(&self, tenant: &str) {
+        let entries = self.registry.entries();
+        let indices: Vec<u32> = entries
+            .iter()
+            .filter(|entry| entry.tenant == tenant)
+            .map(|entry| entry.index)
+            .collect();
+        let revoked: Vec<u32> = entries
+            .iter()
+            .filter(|entry| entry.tenant == tenant && entry.status != KeyStatus::Active)
+            .map(|entry| entry.index)
+            .collect();
+        let mut cache = self.cache.lock().unwrap();
+        for index in indices {
+            cache.by_index.remove(&index);
+        }
+        for index in revoked {
+            cache.revoked.insert(index);
+        }
+        cache.tenant_key.remove(tenant);
+        cache.epoch = cache.epoch.wrapping_add(1);
     }
 }
 
@@ -1720,10 +1857,11 @@ impl Cipher for OpenedCrypto {
     }
 
     fn shred_tenant(&self, tenant: &str) -> crate::error::Result<()> {
-        self.registry
-            .shred(tenant)
-            .map_err(|e| LivenError::Encryption(e.to_string()))?;
+        let result = self.registry.shred(tenant);
+        // Even a failed shred may have deleted key files or left a durable
+        // shred intent; never leave a stale DEK cached in that state.
         self.forget_tenant(tenant);
+        result.map_err(|e| LivenError::Encryption(e.to_string()))?;
         Ok(())
     }
 
@@ -1732,12 +1870,32 @@ impl Cipher for OpenedCrypto {
         tenant: &str,
         indices: &[u32],
     ) -> crate::error::Result<(Vec<u32>, bool)> {
-        let out = self
-            .registry
-            .shred_indices(tenant, indices)
-            .map_err(|e| LivenError::Encryption(e.to_string()))?;
-        if !out.0.is_empty() {
-            self.forget_tenant(tenant);
+        let out = match self.registry.shred_indices(tenant, indices) {
+            Ok(out) => out,
+            Err(e) => {
+                self.forget_tenant(tenant);
+                return Err(LivenError::Encryption(e.to_string()));
+            }
+        };
+        let (destroyed, still_active) = &out;
+        if !destroyed.is_empty() {
+            if !still_active {
+                self.forget_tenant(tenant);
+            } else {
+                let mut cache = self.cache.lock().unwrap();
+                for &index in destroyed {
+                    cache.by_index.remove(&index);
+                    cache.revoked.insert(index);
+                }
+                if cache
+                    .tenant_key
+                    .get(tenant)
+                    .is_some_and(|index| destroyed.contains(index))
+                {
+                    cache.tenant_key.remove(tenant);
+                }
+                cache.epoch = cache.epoch.wrapping_add(1);
+            }
         }
         Ok(out)
     }
@@ -1751,8 +1909,9 @@ impl Cipher for OpenedCrypto {
             .registry
             .rotate_tenant(tenant)
             .map_err(|e| LivenError::Encryption(e.to_string()))?;
-        // The cached tenant -> key mapping must move to the new key.
-        self.forget_tenant(tenant);
+        // The cached tenant -> key mapping must move to the new key. Old keys
+        // stay active/readable, so this evicts caches without revoking them.
+        self.evict_tenant_cache(tenant);
         Ok(index)
     }
 

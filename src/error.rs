@@ -121,6 +121,10 @@ pub enum LivenError {
     #[error("insufficient capabilities")]
     InsufficientCapabilities,
 
+    /// The client's stream rules do not allow access to this stream.
+    #[error("permission denied for stream `{stream}`")]
+    PermissionDenied { stream: String },
+
     // ── Serialization ─────────────────────────────────────────────
     /// MessagePack or JSON serialization/deserialization failed.
     #[error("serialization error: {0}")]
@@ -250,6 +254,7 @@ impl WireError {
             LivenError::Subscription(_) => "subscription_error",
             LivenError::AuthFailed { .. } => "auth_failed",
             LivenError::InsufficientCapabilities => "insufficient_capabilities",
+            LivenError::PermissionDenied { .. } => "permission_denied",
             LivenError::Serialization(_) => "serialization_error",
             LivenError::Internal(_) => "internal_error",
             LivenError::FlusherTerminated => "flusher_terminated",

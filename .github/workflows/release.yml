@@ -1,0 +1,81 @@
+name: Release Liven
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: liven-*
+          path: artifacts
+
+      - name: Package release archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          shopt -s nullglob
+          dirs=(artifacts/liven-*)
+          if [ "${#dirs[@]}" -ne 6 ]; then
+            echo "Expected 6 build artifacts, found ${#dirs[@]}" >&2
+            exit 1
+          fi
+          for dir in "${dirs[@]}"; do
+            name="$(basename "$dir")"
+            (cd "$dir" && zip -q "../../release-assets/${name}.zip" *)
+          done
+          ls -lh release-assets
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum liven-*.zip > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Extract release notes from CHANGELOG
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          awk -v ver="$version" '
+            index($0, "## [" ver "]") == 1 { capture = 1 }
+            capture && index($0, "## [") == 1 && index($0, "## [" ver "]") != 1 { exit }
+            capture { print }
+          ' CHANGELOG.md > /tmp/release-body.md
+          test -s /tmp/release-body.md
+          cat /tmp/release-body.md
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          body_path: /tmp/release-body.md
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: false

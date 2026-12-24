@@ -218,11 +218,15 @@ fn test_index_ram_limits() {
     ));
     let _ = fs::remove_dir_all(&path);
 
-    let mut engine = StorageEngine::new(&path, 1024 * 1024).unwrap();
-    // Each entry charges the compound key + primary node + timestamp node:
-    // "s1:k1" is 5 chars, so 5 + 64 + 64 = 133 bytes per key.
-    // Two keys are 266 bytes; three are 399 (exceeds the 300-byte limit).
-    engine.set_max_index_ram_bytes(300);
+    // Each new key charges live-index bytes (IndexKey 9 + 64 primary + 64
+    // timestamp = 137); the per-segment summary is charged once at its actual
+    // size (~509 bytes) instead of per historical frame. Two keys fit under
+    // 850 bytes; a third does not.
+    let engine = liven::storage::StorageOptions::new(&path)
+        .segment_size(1024 * 1024)
+        .max_index_ram_bytes(850)
+        .open()
+        .unwrap();
 
     // 1st key -> succeeds
     engine.append("s1", "k1", DataValue::Int(1), false).unwrap();
@@ -234,11 +238,17 @@ fn test_index_ram_limits() {
     let err_msg = err.unwrap_err().to_string();
     assert!(err_msg.starts_with("Index RAM limit"), "got: {}", err_msg);
 
-    // Tombstone of an existing key should succeed
+    // Tombstone of an existing key succeeds and releases its live charge.
     engine.append("s1", "k1", DataValue::Null, true).unwrap();
-
-    // Since s1:k1 was removed, 133 bytes are released. s1:k3 now fits.
+    // Overwrites of existing keys stay allowed.
+    engine.append("s1", "k2", DataValue::Int(2), false).unwrap();
+    // The freed live charge now fits one new key...
     engine.append("s1", "k3", DataValue::Int(1), false).unwrap();
+    // ...and the next new key is rejected again.
+    let err = engine
+        .append("s1", "k4", DataValue::Int(1), false)
+        .expect_err("the live index budget is full again");
+    assert!(err.to_string().starts_with("Index RAM limit"));
 
     // Clean up
     let _ = fs::remove_dir_all(&path);
@@ -376,7 +386,7 @@ fn test_scan_excludes_tombstone_frames() {
 }
 
 #[test]
-fn test_recovery_excludes_fully_tombstoned_streams() {
+fn test_log_only_recovery_excludes_fully_tombstoned_streams() {
     let path = std::env::temp_dir().join(format!(
         "liven_recovery_tombstone_{}",
         std::time::SystemTime::now()
@@ -420,9 +430,13 @@ fn test_recovery_excludes_fully_tombstoned_streams() {
         engine.compact().unwrap();
     }
 
-    // Second engine instance (simulates server restart)
+    // Strict recovery skips snapshots. Once compaction removes the active
+    // frames, the log alone cannot establish this registration.
     {
-        let engine = StorageEngine::new(&path, 1024 * 1024).unwrap();
+        let engine =
+            StorageEngine::new_with_recovery_mode(&path, 1024 * 1024, RecoveryMode::Strict)
+                .unwrap();
+        assert!(engine.loaded_snapshot_watermark().is_none());
         let streams = engine.list_streams();
 
         assert!(
@@ -445,7 +459,7 @@ fn test_recovery_excludes_fully_tombstoned_streams() {
 }
 
 #[test]
-fn test_recovery_stream_limit_excludes_tombstoned_streams() {
+fn test_compaction_snapshot_preserves_empty_registrations_unlike_log_only_replay() {
     let path = std::env::temp_dir().join(format!(
         "liven_recovery_limit_{}",
         std::time::SystemTime::now()
@@ -471,9 +485,26 @@ fn test_recovery_stream_limit_excludes_tombstoned_streams() {
         engine.compact().unwrap();
     }
 
-    // Restart — should only see s1 as active
+    // Snapshot recovery retains the two empty registrations and their slots.
     {
-        let engine = StorageEngine::new(&path, 1024 * 1024).unwrap();
+        let engine = liven::storage::StorageOptions::new(&path)
+            .max_streams_per_namespace(3)
+            .open()
+            .unwrap();
+        assert!(engine.loaded_snapshot_watermark().is_some());
+        assert_eq!(engine.list_streams().len(), 3);
+        assert!(engine.list_keys("s2").is_empty());
+        assert!(engine.list_keys("s3").is_empty());
+        assert!(matches!(
+            engine.append("s4", "k", DataValue::Null, false),
+            Err(liven::error::LivenError::StreamLimitExceeded { .. })
+        ));
+    }
+    // Log-only recovery still has only s1's active frames.
+    {
+        let engine =
+            StorageEngine::new_with_recovery_mode(&path, 1024 * 1024, RecoveryMode::Strict)
+                .unwrap();
         let streams = engine.list_streams();
         assert!(!streams.contains(&"s2".to_string()));
         assert!(!streams.contains(&"s3".to_string()));
@@ -595,6 +626,11 @@ fn test_recovery_mid_file_corruption_skips_segment() {
             .append("stream_b", "b2", DataValue::Int(4), false)
             .unwrap();
     }
+
+    // A clean close writes a snapshot, which makes open deliberately cheap and
+    // defers sealed-segment corruption to read (see snapshot_tests). This test
+    // covers the full-scan path, so remove the snapshot first.
+    let _ = std::fs::remove_dir_all(path.join("snapshots"));
 
     // Corrupt a byte in the first segment
     let mut segment_files: Vec<_> = std::fs::read_dir(&path)

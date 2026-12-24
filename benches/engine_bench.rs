@@ -1,8 +1,24 @@
+// Engine benchmarks.
+//
+// Warm point-lookup layers:
+//   * storage engine: `point_lookup/existing_key` (direct `StorageEngine::get`)
+//   * executor (typed): `point_lookup/executor_typed` (prebuilt `Query`)
+//   * executor (parse + run): `point_lookup/executor_parse`
+//   * embedded API: `point_lookup/embedded_liven` (`Liven::get`)
+//   * codec: `codec/encode_query`
+//   * native TCP: `cargo bench --features full --bench load_bench -- \
+//     --mode tcp --auth-key --records 50000 --reads 100000 \
+//     --threads 4 --clients 4`
+//
+// Filter with, for example: `cargo bench --features full --bench engine_bench -- point_lookup`
+
 use criterion::{
     BatchSize, BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main,
 };
+
+use liven::embed::{Liven, LivenConfig};
 use liven::executor::execute_query;
-use liven::parser::parse_pipeline;
+use liven::parser::{parse_pipeline, parse_query};
 use liven::storage::StorageEngine;
 use liven::types::{DataValue, PipelineStage, Query};
 use std::sync::Arc;
@@ -208,6 +224,64 @@ fn bench_point_lookup(c: &mut Criterion) {
             |b, _| {
                 b.iter(|| {
                     let _ = black_box(engine.get("logs", black_box("key_not_exists")));
+                })
+            },
+        );
+
+        // Query executor, bypassing string parsing with a prebuilt typed query.
+        let typed_query = Query::Pipeline(vec![
+            PipelineStage::From {
+                stream_name: "logs".to_string(),
+            },
+            PipelineStage::Get {
+                key: mid_key.clone(),
+            },
+        ]);
+        group.bench_with_input(
+            BenchmarkId::new("executor_typed", key_count),
+            &key_count,
+            |b, _| {
+                b.iter(|| {
+                    let _ = black_box(execute_query(&engine, black_box(&typed_query)));
+                })
+            },
+        );
+
+        // Full query executor path: parse plus execute.
+        let query_str = format!(r#"from("logs") | get("{mid_key}")"#);
+        group.bench_with_input(
+            BenchmarkId::new("executor_parse", key_count),
+            &key_count,
+            |b, _| {
+                b.iter(|| {
+                    let query = parse_query(black_box(&query_str)).expect("parse");
+                    let _ = black_box(execute_query(&engine, &query));
+                })
+            },
+        );
+
+        // Public embedded API (`Liven::get` builds and executes the query).
+        let embedded_dir = tempfile::Builder::new()
+            .prefix(&format!("liven_bench_embedded_{}_", key_count))
+            .tempdir()
+            .expect("tempdir");
+        let embedded = Liven::open_with_config(
+            embedded_dir.path(),
+            LivenConfig {
+                max_index_ram_mb: 1024,
+                max_segment_mb: 200,
+                snapshot_interval_secs: 0,
+                ..Default::default()
+            },
+        )
+        .expect("Liven::open_with_config");
+        populate(&embedded.engine(), "logs", key_count);
+        group.bench_with_input(
+            BenchmarkId::new("embedded_liven", key_count),
+            &key_count,
+            |b, _| {
+                b.iter(|| {
+                    let _ = black_box(embedded.get("logs", black_box(mid_key.as_str())));
                 })
             },
         );

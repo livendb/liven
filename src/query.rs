@@ -19,7 +19,9 @@
 //! let query: liven::types::Query = pipeline.build();
 //! ```
 
-use crate::types::{AggregateStrategy, DataValue, FilterExpr, Op, PipelineStage, Query};
+use crate::types::{
+    AggregateStrategy, DataValue, FilterExpr, Op, PipelineStage, Query, combine_filter_exprs,
+};
 use ordered_float::OrderedFloat;
 use serde_json::Value as JsonValue;
 
@@ -373,34 +375,19 @@ impl Filter {
 
     /// Combine multiple filters with AND logic.
     pub fn and(filters: impl IntoIterator<Item = Filter>) -> Self {
-        let mut iter = filters.into_iter();
-        let first = iter
-            .next()
-            .expect("Filter::and requires at least one filter");
-        let mut expr = first.0;
-        for f in iter {
-            expr = FilterExpr::And {
-                left: Box::new(expr),
-                right: Box::new(f.0),
-            };
-        }
-        Filter(expr)
+        let exprs: Vec<FilterExpr> = filters.into_iter().map(|f| f.0).collect();
+        assert!(
+            !exprs.is_empty(),
+            "Filter::and requires at least one filter"
+        );
+        Filter(combine_filter_exprs(exprs, true))
     }
 
     /// Combine multiple filters with OR logic.
     pub fn or(filters: impl IntoIterator<Item = Filter>) -> Self {
-        let mut iter = filters.into_iter();
-        let first = iter
-            .next()
-            .expect("Filter::or requires at least one filter");
-        let mut expr = first.0;
-        for f in iter {
-            expr = FilterExpr::Or {
-                left: Box::new(expr),
-                right: Box::new(f.0),
-            };
-        }
-        Filter(expr)
+        let exprs: Vec<FilterExpr> = filters.into_iter().map(|f| f.0).collect();
+        assert!(!exprs.is_empty(), "Filter::or requires at least one filter");
+        Filter(combine_filter_exprs(exprs, false))
     }
 
     /// Negate a filter.

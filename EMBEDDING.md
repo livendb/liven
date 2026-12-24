@@ -27,7 +27,7 @@ liven = { path = "../liven", default-features = false, features = ["tls"] }
 ```rust
 use liven::Liven;
 
-fn main() -> Result<(), String> {
+fn main() -> liven::error::Result<()> {
     // Open or create a database
     let db = Liven::open("./myapp_data")?;
 
@@ -53,6 +53,7 @@ let db = Liven::open_with_config("./data", LivenConfig {
     max_segment_mb: 8,
     max_open_fds: 32,
     broadcast_capacity: 1024,
+    ..Default::default()
 })?;
 ```
 
@@ -63,15 +64,11 @@ use liven::Liven;
 use tokio::sync::broadcast;
 
 #[tokio::main]
-async fn main() -> Result<(), String> {
+async fn main() -> liven::error::Result<()> {
     let db = Liven::open("./data")?;
     let mut rx = db.subscribe();
 
-    // Write in background
-    let db2 = db.engine();
-    tokio::spawn(async move {
-        // writes trigger broadcast automatically
-    });
+    db.query(r#"from("events").upsert("e1", {type: "click"})"#)?;
 
     // Receive records as they are written
     while let Ok(record) = rx.recv().await {
@@ -83,6 +80,9 @@ async fn main() -> Result<(), String> {
 ```
 
 ## Real-time subscriptions (sync)
+
+Each `subscribe_sync` call creates a new receiver and returns at most one
+record. Events can be missed between calls or during a burst.
 
 ```rust
 use liven::Liven;
@@ -119,7 +119,7 @@ db.query(r#"from("prompts") | chain("responses", "prompt_id") | chain("memory", 
 ### Fraud detection
 ```rust
 let db = Liven::open("./transactions")?;
-db.query(r#"from("transactions") | correlate("logins", "user_id", within: 60000) | filter(login_count == 0)"#)?;
+db.query(r#"from("transactions") | correlate("logins", "user_id", within: 60000)"#)?;
 ```
 
 ### Telemetry and predictive failure

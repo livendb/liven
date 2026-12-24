@@ -26,7 +26,9 @@ cors_allowed_origins = []
 mode = "auth_key" # Options: "auth_key", "none"
 
 [security.auth_key]
+# Fixed reserved name. Omit or use this exact value.
 system_stream = "auth_keys"
+# Default true: allow automatic local key creation and random admin bootstrap.
 allow_local_auto_generation = true
 
 
@@ -162,6 +164,7 @@ check_interval_secs = 60
 # [security]
 # mode = "auth_key"  # Auto-enabled for production
 # [security.auth_key]
+# Provision LIVEN_SECURITY_MASTER_KEY before first authenticated startup.
 # allow_local_auto_generation = false
 
 # --- High-Volume Profile ---

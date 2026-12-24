@@ -1,5 +1,6 @@
 use crate::types::{
     AggregateStrategy, DataValue, ExportFormat, FilterExpr, Op, PipelineStage, Query,
+    combine_filter_exprs,
 };
 use nom::{
     IResult,
@@ -11,6 +12,46 @@ use nom::{
     sequence::{delimited, preceded, tuple},
 };
 use ordered_float::OrderedFloat;
+use std::cell::Cell;
+
+/// Maximum recursion depth accepted by the query parser. Both nested syntax
+/// constructs and recursive `explain(...)` queries share this single budget.
+pub const MAX_QUERY_NESTING_DEPTH: usize = 64;
+
+thread_local! {
+    static PARSE_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+struct ParseDepthGuard;
+
+impl Drop for ParseDepthGuard {
+    fn drop(&mut self) {
+        PARSE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+fn enter_parse_depth(input: &str) -> Result<ParseDepthGuard, nom::Err<nom::error::Error<&str>>> {
+    PARSE_DEPTH.with(|depth| {
+        let next = depth.get().saturating_add(1);
+        if next > MAX_QUERY_NESTING_DEPTH {
+            Err(nom::Err::Failure(nom::error::Error::new(
+                input,
+                nom::error::ErrorKind::TooLarge,
+            )))
+        } else {
+            depth.set(next);
+            Ok(ParseDepthGuard)
+        }
+    })
+}
+
+fn is_depth_error(error: &nom::Err<nom::error::Error<&str>>) -> bool {
+    matches!(error, nom::Err::Failure(err) if err.code == nom::error::ErrorKind::TooLarge)
+}
+
+fn depth_error_message() -> String {
+    format!("Query nesting too deep: maximum nesting depth is {MAX_QUERY_NESTING_DEPTH}")
+}
 
 /// Parses a full query pipeline into a vector of stages.
 /// Example input: `from("logs") | filter(status == "error") | limit(10)`
@@ -73,6 +114,7 @@ pub fn parse_pipeline(input: &str) -> Result<Vec<PipelineStage>, String> {
             return Err("Empty pipeline stage or trailing/consecutive pipe '|'".to_string());
         }
         match parse_stage(part_trimmed) {
+            Err(e) if is_depth_error(&e) => return Err(depth_error_message()),
             Ok((remaining, stage)) => {
                 let rem_trimmed = remaining.trim();
                 if !rem_trimmed.is_empty() {
@@ -179,22 +221,19 @@ fn parse_page_stage(input: &str) -> IResult<&str, PipelineStage> {
                     tag("cursor"),
                     delimited(char('('), ws(parse_string_literal), char(')')),
                     ws(char(',')),
-                    ws(parse_digits),
+                    ws(parse_usize_digits),
                 )),
-                |(_, cursor, _, size_str)| {
-                    let page_size = size_str.parse::<usize>().unwrap_or(50);
-                    PipelineStage::PageCursor { cursor, page_size }
-                },
+                |(_, cursor, _, page_size)| PipelineStage::PageCursor { cursor, page_size },
             ),
             map(
-                tuple((ws(parse_digits), ws(char(',')), ws(parse_digits))),
-                |(num_str, _, size_str)| {
-                    let page_number = num_str.parse::<usize>().unwrap_or(1);
-                    let page_size = size_str.parse::<usize>().unwrap_or(50);
-                    PipelineStage::Page {
-                        page_number,
-                        page_size,
-                    }
+                tuple((
+                    ws(parse_usize_digits),
+                    ws(char(',')),
+                    ws(parse_usize_digits),
+                )),
+                |(page_number, _, page_size)| PipelineStage::Page {
+                    page_number,
+                    page_size,
                 },
             ),
         )),
@@ -248,6 +287,14 @@ where
 
 fn parse_digits(input: &str) -> IResult<&str, &str> {
     digit1(input)
+}
+
+fn parse_usize_digits(input: &str) -> IResult<&str, usize> {
+    let (input, digits) = parse_digits(input)?;
+    let value = digits.parse::<usize>().map_err(|_| {
+        nom::Err::Failure(nom::error::Error::new(input, nom::error::ErrorKind::Digit))
+    })?;
+    Ok((input, value))
 }
 
 fn parse_tag_or(input: &str) -> IResult<&str, &str> {
@@ -480,29 +527,35 @@ fn parse_filter_expr(input: &str) -> IResult<&str, FilterExpr> {
 }
 
 fn parse_or_expr(input: &str) -> IResult<&str, FilterExpr> {
-    let (mut input, mut left) = parse_and_expr(input)?;
+    let (mut input, first) = parse_and_expr(input)?;
+    let mut terms = vec![first];
     while let Ok((next_input, _)) = ws(parse_tag_or)(input) {
         let (next_input, right) = parse_and_expr(next_input)?;
-        left = FilterExpr::Or {
-            left: Box::new(left),
-            right: Box::new(right),
-        };
+        terms.push(right);
         input = next_input;
     }
-    Ok((input, left))
+    let expr = if terms.len() == 1 {
+        terms.pop().unwrap()
+    } else {
+        combine_filter_exprs(terms, false)
+    };
+    Ok((input, expr))
 }
 
 fn parse_and_expr(input: &str) -> IResult<&str, FilterExpr> {
-    let (mut input, mut left) = parse_primary_expr(input)?;
+    let (mut input, first) = parse_primary_expr(input)?;
+    let mut terms = vec![first];
     while let Ok((next_input, _)) = ws(parse_tag_and)(input) {
         let (next_input, right) = parse_primary_expr(next_input)?;
-        left = FilterExpr::And {
-            left: Box::new(left),
-            right: Box::new(right),
-        };
+        terms.push(right);
         input = next_input;
     }
-    Ok((input, left))
+    let expr = if terms.len() == 1 {
+        terms.pop().unwrap()
+    } else {
+        combine_filter_exprs(terms, true)
+    };
+    Ok((input, expr))
 }
 
 fn parse_not_expr(input: &str) -> IResult<&str, FilterExpr> {
@@ -518,6 +571,7 @@ fn parse_not_expr(input: &str) -> IResult<&str, FilterExpr> {
 }
 
 fn parse_primary_expr(input: &str) -> IResult<&str, FilterExpr> {
+    let _depth = enter_parse_depth(input)?;
     alt((
         parse_not_expr,
         delimited(char('('), ws(parse_filter_expr), char(')')),
@@ -586,6 +640,7 @@ fn parse_vec_literal(input: &str) -> IResult<&str, DataValue> {
 }
 
 fn parse_data_value(input: &str) -> IResult<&str, DataValue> {
+    let _depth = enter_parse_depth(input)?;
     alt((
         parse_vec_literal,
         map(parse_string_literal, DataValue::String),
@@ -864,8 +919,16 @@ fn parse_sequence_stage(input: &str) -> IResult<&str, PipelineStage> {
     // First part is the initial filter expression
     let mut steps = Vec::new();
     let first_expr_str = parts.remove(0);
-    let (_, first_expr) = parse_filter_expr(&first_expr_str)
-        .map_err(|_| nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Tag)))?;
+    let (_, first_expr) = parse_filter_expr(&first_expr_str).map_err(|e| {
+        if is_depth_error(&e) {
+            nom::Err::Failure(nom::error::Error::new(
+                input,
+                nom::error::ErrorKind::TooLarge,
+            ))
+        } else {
+            nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Tag))
+        }
+    })?;
     steps.push(first_expr);
 
     // Subsequent parts start with "then:"
@@ -873,8 +936,15 @@ fn parse_sequence_stage(input: &str) -> IResult<&str, PipelineStage> {
         let part = part.trim();
         if let Some(rest) = part.strip_prefix("then:") {
             let expr_str = rest.trim();
-            let (_, expr) = parse_filter_expr(expr_str).map_err(|_| {
-                nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Tag))
+            let (_, expr) = parse_filter_expr(expr_str).map_err(|e| {
+                if is_depth_error(&e) {
+                    nom::Err::Failure(nom::error::Error::new(
+                        input,
+                        nom::error::ErrorKind::TooLarge,
+                    ))
+                } else {
+                    nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Tag))
+                }
             })?;
             steps.push(expr);
         } else {
@@ -977,6 +1047,9 @@ fn invalid_token_message(e: &nom::error::Error<&str>) -> String {
 
 fn parse_js_error(e: nom::Err<nom::error::Error<&str>>) -> String {
     match e {
+        nom::Err::Failure(err) if err.code == nom::error::ErrorKind::TooLarge => {
+            depth_error_message()
+        }
         nom::Err::Error(err) | nom::Err::Failure(err) => invalid_token_message(&err),
         nom::Err::Incomplete(_) => "incomplete JSON value".to_string(),
     }
@@ -1110,6 +1183,7 @@ fn parse_js_object(input: &str) -> IResult<&str, serde_json::Value> {
 }
 
 fn parse_js_any_val(input: &str) -> IResult<&str, serde_json::Value> {
+    let _depth = enter_parse_depth(input)?;
     alt((parse_js_object, parse_js_array, parse_js_value))(input)
 }
 
@@ -1118,6 +1192,7 @@ pub fn parse_query(input: &str) -> Result<Query, String> {
     if trimmed.is_empty() {
         return Err("Empty query".to_string());
     }
+    let _depth = enter_parse_depth(trimmed).map_err(|_| depth_error_message())?;
 
     // explain("...") or explain('...')
     if trimmed.starts_with("explain(") && trimmed.ends_with(')') {
@@ -1265,7 +1340,15 @@ pub fn parse_query(input: &str) -> Result<Query, String> {
 
         // .listen() is a subscription qualifier. Parse as Query::Listen.
         // The remaining pipeline before .listen() is the subscription query.
-        if action_part.starts_with(".listen") {
+        if let Some(args) = action_part.strip_prefix(".listen") {
+            if !args
+                .trim()
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .is_some_and(|s| s.trim().is_empty())
+            {
+                return Err("Expected .listen() without arguments or trailing input".into());
+            }
             let pipeline = parse_pipeline(pipeline_part)?;
             return Ok(Query::Listen { pipeline });
         }
