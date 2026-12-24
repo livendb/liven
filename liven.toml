@@ -13,9 +13,13 @@ auth_timeout_secs = 10
 idle_timeout_secs = 0
 # Connections allowed to be waiting for authentication at once.
 max_pending_connections = 256
-# Production only: allow the native port without TLS (auth keys then travel in
+# Allow the native port without TLS in production (auth keys then travel in
 # plain text). Set only when TLS is terminated in front of LIVEN.
 allow_insecure_transport = false
+# Allow the Web UI on a non-loopback host over plain HTTP behind a trusted HTTPS
+# reverse proxy. Session cookies are marked Secure while enabled. Leave false
+# for local loopback HTTP, or when the remote dashboard is not used.
+allow_insecure_webui = false
 # Origins allowed to call the HTTP API from a browser. Empty = same origin only.
 # Behind a reverse proxy that rewrites the Host header, list the public origin
 # here (e.g. "https://db.example.com") so the dashboard keeps working.
@@ -161,6 +165,8 @@ check_interval_secs = 60
 # [server]
 # environment = "production"
 # host = "0.0.0.0"
+# allow_insecure_transport = true  # native port behind a trusted TLS proxy
+# allow_insecure_webui = true      # remote dashboard behind a trusted HTTPS proxy
 # [security]
 # mode = "auth_key"  # Auto-enabled for production
 # [security.auth_key]

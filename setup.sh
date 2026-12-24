@@ -71,6 +71,8 @@ environment = "production"
 host = "0.0.0.0"
 db_port = 43121
 webui_port = 43120
+# The remote dashboard is disabled on 0.0.0.0 unless a trusted HTTPS reverse
+# proxy fronts it: allow_insecure_webui = true
 
 [storage]
 data_directory = "/var/lib/liven"

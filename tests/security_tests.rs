@@ -109,6 +109,7 @@ async fn test_auth_key_handshake_lifecycle() {
             idle_timeout_secs: 0,
             max_pending_connections: 256,
             allow_insecure_transport: false,
+            allow_insecure_webui: false,
             cors_allowed_origins: Vec::new(),
         },
         storage: StorageConfig {
@@ -258,6 +259,7 @@ async fn test_rest_auth_key_challenge_login_lifecycle() {
             idle_timeout_secs: 0,
             max_pending_connections: 256,
             allow_insecure_transport: false,
+            allow_insecure_webui: false,
             cors_allowed_origins: Vec::new(),
         },
         storage: StorageConfig {
@@ -718,6 +720,7 @@ async fn test_session_role_downgrade_takes_effect_immediately() {
             idle_timeout_secs: 0,
             max_pending_connections: 256,
             allow_insecure_transport: false,
+            allow_insecure_webui: false,
             cors_allowed_origins: Vec::new(),
         },
         storage: StorageConfig {

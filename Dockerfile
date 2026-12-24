@@ -45,7 +45,9 @@ RUN groupadd -r liven && \
 COPY --from=builder /app/target/release/liven /usr/local/bin/liven
 COPY docker/liven.toml /etc/liven/liven.toml
 
-# Expose ports (db_port, webui_port)
+# Expose ports (db_port, webui_port). The dashboard is disabled on 0.0.0.0
+# unless docker/liven.toml is overridden with allow_insecure_webui = true behind
+# a trusted HTTPS reverse proxy.
 EXPOSE 43121 43120
 
 # Data and the external integrity anchor are separate volumes: the anchor must

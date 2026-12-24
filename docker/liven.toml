@@ -6,10 +6,13 @@ webui_port = 43120
 max_connections = 10000
 broadcast_capacity = 4096
 # The image ships without certificates, so the native port is plain TCP and
-# auth keys cross the network unencrypted. Keep it on a private network or put
-# TLS in front. For mTLS, mount certs, enable [security.ztna] below and set this
-# to false.
+# auth keys cross the network unencrypted. Keep it on a private network, put a
+# trusted TLS proxy in front, or mount certs and enable [security.ztna] below.
 allow_insecure_transport = true
+# The Web UI is not served on 0.0.0.0 by default. Set this to true only when a
+# trusted HTTPS reverse proxy fronts port 43120; session cookies are then
+# marked Secure. Leave false for the shipped native-only container.
+allow_insecure_webui = false
 
 [storage]
 data_directory = "/var/lib/liven"

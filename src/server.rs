@@ -703,6 +703,20 @@ pub async fn run_server(
     config
         .validate()
         .map_err(crate::error::LivenError::Config)?;
+    let serve_ui = if run_ui {
+        match config.validate_webui_transport() {
+            Ok(()) => true,
+            Err(reason) => {
+                tracing::warn!(
+                    "Web UI disabled: {}. The native server will continue; set server.allow_insecure_webui = true only behind a trusted HTTPS reverse proxy, or bind server.host to loopback for local HTTP administration.",
+                    reason
+                );
+                false
+            }
+        }
+    } else {
+        false
+    };
     let state = Arc::new(ServerState {
         engine: engine.clone(),
         config: config.clone(),
@@ -1694,7 +1708,7 @@ pub async fn run_server(
         active_guard.clear();
     }
 
-    if run_ui {
+    if serve_ui {
         let ui_addr = format!("{}:{}", config.server.host, config.server.webui_port);
         let ui_listener = match tokio::net::TcpListener::bind(&ui_addr).await {
             Ok(l) => l,
@@ -1712,7 +1726,14 @@ pub async fn run_server(
             }
         };
 
-        info!("Liven Web UI listening on http://{}", ui_addr);
+        if config.server.allow_insecure_webui {
+            info!(
+                "Liven Web UI listening on http://{} (trusted HTTPS reverse proxy mode; Secure cookies enabled)",
+                ui_addr
+            );
+        } else {
+            info!("Liven Web UI listening on http://{}", ui_addr);
+        }
         let ui_server = axum::serve(ui_listener, ui_app);
 
         tokio::select! {
@@ -2500,6 +2521,25 @@ fn session_id_from_headers(headers: &HeaderMap) -> Option<String> {
     (!token.is_empty()).then(|| token.to_string())
 }
 
+fn session_cookie_header(
+    config: &crate::config::AppConfig,
+    session_id: &str,
+    max_age: u32,
+) -> String {
+    // The Web UI listener is plain HTTP. `allow_insecure_webui` is the
+    // explicit assertion that a trusted reverse proxy terminates TLS; never
+    // infer HTTPS from client-supplied forwarding headers.
+    let secure = if config.server.allow_insecure_webui {
+        "; Secure"
+    } else {
+        ""
+    };
+    format!(
+        "liven_session={}; HttpOnly; SameSite=Lax; Max-Age={}; Path=/{}",
+        session_id, max_age, secure
+    )
+}
+
 fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
     let cookie_header = headers.get(header::COOKIE)?.to_str().ok()?;
     for cookie in cookie_header.split(';') {
@@ -2569,10 +2609,7 @@ pub fn validate_session_and_slide(
         let stream_rules = session.stream_rules.clone();
 
         let mut response_headers = HeaderMap::new();
-        let cookie = format!(
-            "liven_session={}; HttpOnly; SameSite=Lax; Max-Age=28800; Path=/",
-            session_id
-        );
+        let cookie = session_cookie_header(&state.config, &session_id, 28800);
         if let Ok(val) = header::HeaderValue::from_str(&cookie) {
             response_headers.insert(header::SET_COOKIE, val);
         }
@@ -2678,10 +2715,7 @@ async fn system_auth_login_handler(
                 );
             }
 
-            let cookie = format!(
-                "liven_session={}; HttpOnly; SameSite=Lax; Max-Age=28800; Path=/",
-                session_id
-            );
+            let cookie = session_cookie_header(&state.config, &session_id, 28800);
 
             Response::builder()
                 .status(StatusCode::OK)
@@ -2804,7 +2838,7 @@ async fn system_auth_logout_handler(
         });
     }
 
-    let cookie = "liven_session=; HttpOnly; SameSite=Lax; Max-Age=0; Path=/";
+    let cookie = session_cookie_header(&state.config, "", 0);
 
     Response::builder()
         .status(StatusCode::OK)

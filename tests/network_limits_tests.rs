@@ -86,6 +86,7 @@ mod server {
                 idle_timeout_secs: 0,
                 max_pending_connections: 2,
                 allow_insecure_transport: false,
+                allow_insecure_webui: false,
                 cors_allowed_origins: Vec::new(),
             },
             storage: StorageConfig {

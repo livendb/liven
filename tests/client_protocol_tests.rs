@@ -44,6 +44,7 @@ async fn test_client_protocol_prefixes() {
             idle_timeout_secs: 0,
             max_pending_connections: 256,
             allow_insecure_transport: false,
+            allow_insecure_webui: false,
             cors_allowed_origins: Vec::new(),
         },
         storage: StorageConfig {
@@ -146,6 +147,7 @@ async fn test_client_listen_stream() {
             idle_timeout_secs: 0,
             max_pending_connections: 256,
             allow_insecure_transport: false,
+            allow_insecure_webui: false,
             cors_allowed_origins: Vec::new(),
         },
         storage: StorageConfig {

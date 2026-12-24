@@ -50,9 +50,9 @@ cargo install liven --features full
 # One-liner install
 curl --proto '=https' --tlsv1.2 -sSfL https://livendb.com/install | sh
 
-# Install via Docker
+# Install via Docker (publish 43120 only behind a configured HTTPS proxy)
 docker pull ghcr.io/livendb/liven:latest
-docker run -p 43121:43121 -p 43120:43120 \
+docker run -p 43121:43121 \
   -v liven-data:/var/lib/liven -v liven-anchor:/var/lib/liven-anchor ghcr.io/livendb/liven
 
 # Launch locally with integrity.external_anchor_path set outside the data directory
@@ -94,8 +94,8 @@ Databases today make you choose: batch or stream? Historical or real-time? Key-v
 # One-liner install
 curl --proto '=https' --tlsv1.2 -sSfL https://livendb.com/install | sh
 
-# Or via Docker
-docker run -p 43121:43121 -p 43120:43120 \
+# Or via Docker (native API; the dashboard is disabled on 0.0.0.0 by default)
+docker run -p 43121:43121 \
   -v liven-data:/var/lib/liven -v liven-anchor:/var/lib/liven-anchor ghcr.io/livendb/liven
 
 # Or build from source
@@ -488,8 +488,20 @@ Keys can be generated, revoked, and role-changed at runtime via the Web UI or RE
 Mutual TLS with X.509 certificates on the native TCP listener. The client
 certificate's CN is looked up in the `auth_keys` stream and its role determines
 capabilities. TLS is only engaged when `security.ztna.enabled = true` **and**
-`environment = "production"`; otherwise the native listener is cleartext. REST and
-WebSocket traffic on the web port is always plain HTTP.
+`environment = "production"`; otherwise the native listener is cleartext.
+
+### Dashboard transport
+
+The Web UI listener (port 43120) is plain HTTP. Loopback binds (`127.0.0.1`,
+`localhost`, `::1`) remain available for local development and administration.
+A non-loopback `server.host` does not serve the dashboard unless
+`server.allow_insecure_webui = true` is set, which is the explicit opt-in for a
+trusted HTTPS reverse proxy in front of LivenDB. This is separate from the
+native-port `allow_insecure_transport` option: enabling that for the native port
+does not enable a remote dashboard. When `allow_insecure_webui` is enabled,
+session cookies are marked `Secure` in addition to `HttpOnly` and `SameSite=Lax`.
+Client-supplied forwarding headers such as `X-Forwarded-Proto` are not trusted;
+the proxy-to-LivenDB hop must remain on a trusted network.
 
 ### Master key
 

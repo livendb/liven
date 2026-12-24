@@ -63,6 +63,12 @@ pub struct ServerConfig {
     /// front of LIVEN. Default: false.
     #[serde(default)]
     pub allow_insecure_transport: bool,
+    /// Allow the Web UI on a non-loopback host over plain HTTP when a trusted
+    /// reverse proxy terminates TLS in front of LIVEN. Session cookies are
+    /// marked `Secure` while enabled. This is separate from
+    /// `allow_insecure_transport` (native port). Default: false.
+    #[serde(default)]
+    pub allow_insecure_webui: bool,
     /// Browser origins allowed to call the HTTP API cross-origin. Empty
     /// (default): same-origin only, which is what the bundled dashboard needs.
     #[serde(default)]
@@ -615,6 +621,7 @@ impl AppConfig {
             .set_default("server.idle_timeout_secs", 0)?
             .set_default("server.max_pending_connections", 256)?
             .set_default("server.allow_insecure_transport", false)?
+            .set_default("server.allow_insecure_webui", false)?
             .set_default("server.cors_allowed_origins", Vec::<String>::new())?
             .set_default("storage.data_directory", "./data")?
             .set_default("storage.max_segment_size_mb", 10)?
@@ -972,6 +979,22 @@ impl AppConfig {
 
     /// Testable security validation. `allow_insecure` is the explicit override
     /// (normally `LIVEN_ALLOW_INSECURE=1`).
+    /// The Web UI listener is plain HTTP. Loopback HTTP remains available for
+    /// local development and administration; a non-loopback bind requires the
+    /// explicit `server.allow_insecure_webui` opt-in for a trusted TLS reverse
+    /// proxy.
+    pub fn validate_webui_transport(&self) -> Result<(), String> {
+        if is_loopback_host(&self.server.host) || self.server.allow_insecure_webui {
+            return Ok(());
+        }
+        Err(format!(
+            "refusing to serve the Web UI over plain HTTP on non-loopback host '{}': \
+             bind server.host to loopback, or set server.allow_insecure_webui = true \
+             when a trusted HTTPS reverse proxy terminates TLS in front of LIVEN",
+            self.server.host
+        ))
+    }
+
     pub fn validate_security_with(&self, allow_insecure: bool) -> Result<(), String> {
         self.security.validate_auth_stream()?;
         if !matches!(self.security.mode.as_str(), "auth_key" | "none") {
@@ -1053,6 +1076,7 @@ impl AppConfig {
                 idle_timeout_secs: 0,
                 max_pending_connections: 256,
                 allow_insecure_transport: false,
+                allow_insecure_webui: false,
                 cors_allowed_origins: Vec::new(),
             },
             storage: StorageConfig {
