@@ -2547,7 +2547,7 @@ fn execute_query_visible(
             let flush = engine.flush_metrics();
             let sequence_id = engine.next_sequence_id();
             let writes = sequence_id.saturating_sub(1);
-            let value = serde_json::json!({
+            let mut value = serde_json::json!({
                 "max_connections": engine.max_connections,
                 "broadcast_capacity": engine.broadcast_capacity,
                 "active_connections": active_connections,
@@ -2579,6 +2579,29 @@ fn execute_query_visible(
                 "flush_batches": flush.batches,
                 "flush_fsyncs": flush.fsyncs,
             });
+            // Detailed engine configuration, integrity and maintenance state is
+            // administrative metadata. Non-admin server clients receive the
+            // same aggregate counters as the dashboard metrics feed.
+            if let Some(policy) = visibility
+                && !policy.is_admin()
+                && let Some(object) = value.as_object_mut()
+            {
+                object.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "active_connections"
+                            | "sequence_id"
+                            | "last_sequence"
+                            | "writes"
+                            | "reads"
+                            | "live_keys"
+                            | "total_streams"
+                            | "ram_usage_bytes"
+                            | "disk_bytes"
+                            | "segment_count"
+                    )
+                });
+            }
             let value_str = value.to_string();
 
             Ok(vec![Record {

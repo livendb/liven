@@ -157,7 +157,8 @@ export const QUERY_GUIDE: GuideCategory[] = [
         title: "Server status",
         badge: "STATUS",
         code: "status()",
-        desc: "Read connection, index-memory, integrity and compaction status.",
+        desc: "Read server activity counters; detailed engine diagnostics require an admin key.",
+        hint: "Non-admin keys receive aggregate counters and sizes only.",
       },
       {
         title: "Explain a query",

@@ -3709,6 +3709,7 @@ fn default_health_type() -> String {
 
 async fn health_handler(
     State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
     AxumQuery(params): AxumQuery<HealthParams>,
 ) -> impl IntoResponse {
     let status_body = serde_json::json!({"status": "healthy"});
@@ -3719,39 +3720,49 @@ async fn health_handler(
             (StatusCode::OK, Json(status_body)).into_response()
         }
         _ => {
-            // Readiness: check engine health.
+            // Readiness: check engine health. Failure reasons and recovery
+            // counters are administrative diagnostics; public probes only
+            // need the health status.
+            let (show_details, slide_headers) = match validate_session_and_slide(&state, &headers) {
+                Ok((_, role, _, slide)) if role == "admin" => (true, slide),
+                _ => (false, HeaderMap::new()),
+            };
 
             // 1. Flusher thread must be alive.
             if !state.engine.is_flusher_alive() {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(serde_json::json!({
+                let body = if show_details {
+                    serde_json::json!({
                         "status": "unhealthy",
                         "reason": "flusher thread is not running"
-                    })),
-                )
+                    })
+                } else {
+                    serde_json::json!({"status": "unhealthy"})
+                };
+                return (StatusCode::SERVICE_UNAVAILABLE, slide_headers, Json(body))
                     .into_response();
             }
 
             // 2. Queued commits must be making progress (flusher not stuck).
             if let Err(reason) = state.engine.commit_queue_health(Duration::from_secs(5)) {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(serde_json::json!({
-                        "status": "unhealthy",
-                        "reason": reason
-                    })),
-                )
+                let body = if show_details {
+                    serde_json::json!({"status": "unhealthy", "reason": reason})
+                } else {
+                    serde_json::json!({"status": "unhealthy"})
+                };
+                return (StatusCode::SERVICE_UNAVAILABLE, slide_headers, Json(body))
                     .into_response();
             }
 
             // 3. If recovery had issues, surface them in the response body.
-            //    The DB is still healthy (it recovered), but operators should know.
-            if let Some(report) = state.engine.recovery_report()
+            //    The DB is still healthy (it recovered), but administrators
+            //    should know.
+            if show_details
+                && let Some(report) = state.engine.recovery_report()
                 && report.had_issues
             {
                 return (
                     StatusCode::OK,
+                    slide_headers,
                     Json(serde_json::json!({
                         "status": "healthy",
                         "recovery": {
@@ -3764,7 +3775,7 @@ async fn health_handler(
                     .into_response();
             }
 
-            (StatusCode::OK, Json(status_body)).into_response()
+            (StatusCode::OK, slide_headers, Json(status_body)).into_response()
         }
     }
 }
@@ -3815,24 +3826,33 @@ async fn static_handler(uri: axum::http::Uri) -> impl IntoResponse {
     }
 }
 
-async fn system_config_handler(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+async fn system_config_handler(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     // Public: the dashboard reads the security mode here before logging in.
     // Browser requests from other origins are refused by `http_guard`.
-
+    // The configured bind host is administrative metadata and is only
+    // returned to an authenticated admin session.
     let config = state.config.clone();
+    let (show_admin, slide_headers) = match validate_session_and_slide(&state, &headers) {
+        Ok((_, role, _, slide)) if role == "admin" => (true, slide),
+        _ => (false, HeaderMap::new()),
+    };
 
-    // Return only essential configuration that UI needs (no sensitive data)
-    let response = serde_json::json!({
+    let mut response = serde_json::json!({
         "version": config.version,
-        "host": config.server.host,
         "webui_port": config.server.webui_port,
         "db_port": config.server.db_port,
         "security": {
             "mode": config.security.mode
         }
     });
+    if show_admin {
+        response["host"] = serde_json::Value::String(config.server.host);
+    }
 
-    (StatusCode::OK, Json(response)).into_response()
+    (StatusCode::OK, slide_headers, Json(response)).into_response()
 }
 
 #[cfg(test)]
