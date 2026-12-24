@@ -3,6 +3,7 @@ import ForceGraph3D from "react-force-graph-3d";
 import type { ForceGraphMethods, NodeObject } from "react-force-graph-3d";
 import type { Record as LivenRecord } from "../types";
 import { ZoomIn, ZoomOut, Maximize } from "lucide-react";
+import { linkTooltipLabel, nodeTooltipLabel } from "../utils/graphTooltip";
 
 interface GraphNode {
   id: string;
@@ -797,10 +798,10 @@ export default function GraphView({ records }: GraphViewProps) {
         width={dimensions.width}
         height={dimensions.height}
         backgroundColor="rgba(0,0,0,0)"
-        nodeLabel="name"
+        nodeLabel={nodeTooltipLabel}
         nodeColor={getNodeColor}
         nodeVal={getNodeSize}
-        linkLabel="label"
+        linkLabel={linkTooltipLabel}
         linkWidth={1.5}
         linkDirectionalArrowLength={4}
         linkDirectionalArrowRelPos={1}
