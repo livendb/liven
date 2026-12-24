@@ -17,7 +17,7 @@ COPY ui .
 RUN pnpm build
 
 # ── Build & benchmark stage ──
-FROM rust:1.88-bookworm
+FROM rust:1.99-bookworm
 WORKDIR /app
 # Install build dependencies
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \

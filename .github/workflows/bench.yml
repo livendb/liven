@@ -42,14 +42,6 @@ on:
         default: uniform
         type: choice
         options: [uniform, zipf, sequential]
-  push:
-    branches: [main]
-    paths:
-      - "src/storage.rs"
-      - "benches/load_bench.rs"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/bench.yml"
   schedule:
     # Weekly baseline, Monday 03:00 UTC.
     - cron: "0 3 * * 1"
