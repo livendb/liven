@@ -3,6 +3,14 @@
 All notable changes to LivenDB are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow semver.
 
+## [0.4.2]
+
+Maintenance release. No runtime, API or storage format changes.
+
+### Changed
+
+- Update the README workflow status badge to the `Release Liven` workflow.
+
 ## [0.4.1]
 
 Initial read-only Model Context Protocol integration. No storage format changes.
