@@ -39,7 +39,7 @@ cargo build --release --features full
 
 - Unit tests live alongside the code in `#[cfg(test)]` modules.
 - Property tests use `proptest`; integration tests go in `tests/`.
-- Benchmarks are in `benches/` and use `criterion`.
+- Benchmarks are in `benches/` and use `criterion`. See the [HNSW benchmark guide](benches/README.md) for reproducible recall workloads and measurement methodology.
 
 ## Code Style
 
