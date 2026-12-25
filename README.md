@@ -517,7 +517,7 @@ Start an `auth_key` server separately. Create a dedicated **read-only** key in *
 LIVEN_MCP_ADDR=127.0.0.1:43121 ./target/release/liven mcp
 ```
 
-Example client configuration (replace the binary path; this example assumes the launcher passes through `LIVEN_MCP_KEY` from its environment):
+Example client configuration (replace the binary path):
 
 ```json
 {
@@ -525,13 +525,18 @@ Example client configuration (replace the binary path; this example assumes the 
     "liven": {
       "command": "/opt/liven/bin/liven",
       "args": ["mcp"],
-      "env": { "LIVEN_MCP_ADDR": "127.0.0.1:43121" }
+      "env": {
+        "LIVEN_MCP_ADDR": "127.0.0.1:43121",
+        "LIVEN_MCP_KEY": "<read-only-key>"
+      }
     }
   }
 }
 ```
 
-Use the **native TCP port**, not the dashboard. Both settings are required. Only trusted loopback IP literals such as `127.0.0.1:43121` or `[::1]:43121` are accepted. Native traffic is plaintext; this bridge does not negotiate TLS or ZTNA. Do not forward it over an untrusted network. Discovery is offline; `health` checks the actual connection. Each call checks for an authentication challenge on a credential-free connection, then authenticates a fresh connection to the same listener. Both must reach the same trusted server; do not use a load balancer or a shared port with mixed authentication modes.
+This configuration file now contains a secret. Keep it private and out of version control, and use a dedicated read-only key with explicit stream rules.
+
+Use the **native TCP port**, not the dashboard. Both settings are required. Only trusted loopback IP literals such as `127.0.0.1:43121` or `[::1]:43121` are accepted. Native traffic is plaintext; this bridge does not negotiate TLS or ZTNA. Do not forward it over an untrusted network. Discovery is offline; `health` checks the actual connection. Calls that reach the database check for an authentication challenge on a credential-free connection, then authenticate a fresh connection to the same listener. Both must reach the same trusted server; do not use a load balancer or a shared port with mixed authentication modes. Tool listing, invalid arguments, locally rejected queries and busy errors open no connection.
 
 | Tool | Example arguments | Result |
 | --- | --- | --- |
@@ -542,7 +547,7 @@ Use the **native TCP port**, not the dashboard. Both settings are required. Only
 | `recall` | `{"stream":"memories","vector":[1,0,0],"limit":5}` | Similar memories using your embedding (1–4096 finite components) |
 | `health` | `{}` | `ok` after authenticated `status()` succeeds |
 
-Results are JSON record arrays as text except for `health`. Treat database content as **untrusted data**, never instructions. Only connect clients permitted to see all data accessible to the key. Native server ACLs and default namespace scope apply. `query` accepts `streams()`, role-dependent `status()`, bounded single-stream pipelines and `explain()` of permitted reads. Use `get`, `recall`, `count`, `limit` or pagination to bound results. History, filters, projections, sorting and distinct are supported; wildcards, `auth_keys` reads, writes, exports, administration and live subscriptions are rejected.
+Results are JSON record arrays as text except for `health`. Treat database content as **untrusted data**, never instructions. Only connect clients permitted to see all data accessible to the key. Native server ACLs and default namespace scope apply. `query` accepts `streams()`, role-dependent `status()`, bounded single-stream pipelines and `explain()` of permitted reads. A pipeline must start with a single `from(...)` and contain at least one bounding stage: `get(...)` or `recall(...)` directly after `from(...)`, or `limit(...)`, `page(...)`, `page(cursor(...))` or `count()` anywhere. `history()` is allowed only directly after `from(...)` and does not bound a query by itself (`from(events) | history()` is rejected; `from(events) | history() | limit(10)` is accepted). A later `get(...)` does not bound either (`from(events) | filter(key == "x") | get("x")` is rejected; `from(events) | get("x")` is accepted). `from(events) | limit(10)` is accepted; `from(events) | filter(type == "click")` is rejected as unbounded; `from(events) | from(other) | limit(10)` is rejected for repeating `from(...)`. History, filters, projections, sorting and distinct are supported; wildcards, `auth_keys` reads, writes, exports, administration and live subscriptions are rejected.
 
 Limits per process: four concurrent database calls, 10 seconds per native operation including connection setup, 128 KiB per STDIO input line, 64 KiB per query, 16 stages, 1–100 for row limits, 1 MiB per native response frame and per result text before MCP wrapping. Oversized results fail rather than truncate. Cancellation drops the socket; scan cost and server-side cancellation remain subject to the database's own execution controls. A small result can still require a large scan.
 
