@@ -259,9 +259,23 @@ impl AppendTarget {
 
 #[test]
 fn test_generate_sample_data() {
-    let target_dir = std::env::var("LIVEN_DATA_DIR").unwrap_or_else(|_| "./data".to_string());
+    let configured_dir = std::env::var("LIVEN_DATA_DIR").ok();
+    let server_listening = server_is_listening();
+    // Running the test suite must not open or mutate a real database directory.
+    // LIVEN_DATA_DIR explicitly opts in to seeding that directory.
+    let temp_dir = if !server_listening && configured_dir.is_none() {
+        Some(tempfile::tempdir().expect("create temporary sample data directory"))
+    } else {
+        None
+    };
+    let target_dir = configured_dir.unwrap_or_else(|| {
+        temp_dir
+            .as_ref()
+            .map(|dir| dir.path().display().to_string())
+            .unwrap_or_else(|| "./data".to_string())
+    });
 
-    let mut target = if server_is_listening() {
+    let mut target = if server_listening {
         const UI_ADDR: &str = "127.0.0.1:43120";
         println!(
             "A LIVEN server is running; pushing sample data through {} so the live index sees it.",
@@ -1117,8 +1131,12 @@ fn test_generate_sample_data() {
 
     // Close target to flush all remaining segments to disk
     drop(target);
-    println!(
-        "✨ Generated sample database segments successfully persisted at '{}'.",
-        target_dir
-    );
+    if temp_dir.is_some() {
+        println!("✨ Generated sample database successfully in an isolated temporary directory.");
+    } else {
+        println!(
+            "✨ Generated sample database segments successfully persisted at '{}'.",
+            target_dir
+        );
+    }
 }
