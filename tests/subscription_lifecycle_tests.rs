@@ -14,7 +14,7 @@ use liven::types::DataValue;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio_util::codec::Framed;
 
 const ADMIN_KEY: &str = "admin-key-for-subscription-lifecycle-tests-0123456789abcdef";
@@ -189,9 +189,11 @@ async fn status_active_connections(db_port: u16, key: &str) -> usize {
 }
 
 async fn ws_connect(ui_port: u16, session: &str) -> TcpStream {
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{ui_port}"))
-        .await
-        .unwrap();
+    let stream = TcpStream::connect(("127.0.0.1", ui_port)).await.unwrap();
+    ws_upgrade(stream, ui_port, session).await
+}
+
+async fn ws_upgrade(mut stream: TcpStream, ui_port: u16, session: &str) -> TcpStream {
     let req = format!(
         "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{ui_port}\r\n\
          Upgrade: websocket\r\nConnection: Upgrade\r\n\
@@ -1009,6 +1011,335 @@ async fn subscription_historical_replay_errors_are_reported_without_registration
         assert!(text.contains(needle), "{query}: {text}");
         assert_eq!(server.engine.broadcast_subscriber_count(), baseline);
     }
+}
+
+#[tokio::test]
+async fn native_tail_resume_replays_durable_records_then_live() {
+    let server = start_server().await;
+    let baseline = server.engine.broadcast_subscriber_count();
+    let first = server
+        .engine
+        .append("events", "e1", DataValue::UInt(1), false)
+        .unwrap();
+    let second = server
+        .engine
+        .append("events", "e2", DataValue::UInt(2), false)
+        .unwrap();
+    let mut conn = native_connect(server.db_port, ADMIN_KEY).await;
+    conn.send(LivenFrame::Query(format!(
+        r#"tail("events", after({}))"#,
+        first.sequence_id
+    )))
+    .await
+    .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(3), conn.next())
+        .await
+        .expect("resume replay timed out")
+        .expect("connection closed")
+        .expect("decode error");
+    let LivenFrame::Records(records) = frame else {
+        panic!("expected resumed records, got {frame:?}");
+    };
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key.as_str(), "e2");
+    assert_eq!(records[0].sequence_id, second.sequence_id);
+
+    let third = server
+        .engine
+        .append("events", "e3", DataValue::UInt(3), false)
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(3), conn.next())
+        .await
+        .expect("live tail timed out")
+        .expect("connection closed")
+        .expect("decode error");
+    let LivenFrame::Records(records) = frame else {
+        panic!("expected live record, got {frame:?}");
+    };
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key.as_str(), "e3");
+    assert_eq!(records[0].sequence_id, third.sequence_id);
+
+    drop(conn);
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.broadcast_subscriber_count() == baseline
+        })
+        .await,
+        "resumed tail subscription leaked after disconnect"
+    );
+}
+
+#[tokio::test]
+async fn native_listen_after_skips_snapshot_and_resumes_durable_events() {
+    let server = start_server().await;
+    let baseline = server.engine.broadcast_subscriber_count();
+    let first = server
+        .engine
+        .append("events", "h1", DataValue::UInt(1), false)
+        .unwrap();
+    server
+        .engine
+        .append("events", "h2", DataValue::UInt(2), false)
+        .unwrap();
+    let mut conn = native_connect(server.db_port, ADMIN_KEY).await;
+    conn.send(LivenFrame::Query(format!(
+        r#"from("events").listen(after({}))"#,
+        first.sequence_id
+    )))
+    .await
+    .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(3), conn.next())
+        .await
+        .expect("resume replay timed out")
+        .expect("connection closed")
+        .expect("decode error");
+    let LivenFrame::Records(records) = frame else {
+        panic!("expected resumed records, got {frame:?}");
+    };
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key.as_str(), "h2");
+
+    server
+        .engine
+        .append("events", "h3", DataValue::UInt(3), false)
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(3), conn.next())
+        .await
+        .expect("live listen timed out")
+        .expect("connection closed")
+        .expect("decode error");
+    let LivenFrame::Records(records) = frame else {
+        panic!("expected live record, got {frame:?}");
+    };
+    assert_eq!(records[0].key.as_str(), "h3");
+
+    drop(conn);
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.broadcast_subscriber_count() == baseline
+        })
+        .await,
+        "resumed listen subscription leaked after disconnect"
+    );
+}
+
+async fn connect_with_small_receive_buffer(port: u16) -> TcpStream {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(256 * 1024).unwrap();
+    socket.connect(([127, 0, 0, 1], port).into()).await.unwrap()
+}
+
+fn seed_large_replay(engine: &StorageEngine) -> (u64, Vec<u64>) {
+    let cursor = engine
+        .append("events", "start", DataValue::Null, false)
+        .unwrap()
+        .sequence_id;
+    let payload = DataValue::String("v".repeat(256 * 1024));
+    let sequences = (0..48)
+        .map(|i| {
+            engine
+                .append("events", &format!("replay-{i}"), payload.clone(), false)
+                .unwrap()
+                .sequence_id
+        })
+        .collect();
+    (cursor, sequences)
+}
+
+async fn replay_sequence(conn: &mut Framed<TcpStream, LivenCodec>) -> u64 {
+    let frame = tokio::time::timeout(Duration::from_secs(3), conn.next())
+        .await
+        .expect("replay timed out")
+        .expect("connection closed during replay")
+        .expect("replay frame failed to decode");
+    let LivenFrame::Records(records) = frame else {
+        panic!("expected replay records, got {frame:?}");
+    };
+    assert_eq!(records.len(), 1);
+    records[0].sequence_id
+}
+
+#[tokio::test]
+async fn native_partial_durable_replay_half_close_releases_and_resumes() {
+    let server = start_server().await;
+    let baseline = server.engine.broadcast_subscriber_count();
+    let (start, sequences) = seed_large_replay(&server.engine);
+    let codec = || LivenCodec::new(true).with_max_frame_len(512 * 1024);
+
+    let replay_queries: [fn(u64) -> String; 2] = [
+        |cursor| format!(r#"tail("events", after({cursor}))"#),
+        |cursor| format!(r#"from("events").listen(after({cursor}))"#),
+    ];
+    for query in replay_queries {
+        let stream = connect_with_small_receive_buffer(server.db_port).await;
+        let mut conn = Framed::new(stream, codec());
+        conn.send(LivenFrame::Connect {
+            client_id: ADMIN_KEY.to_string(),
+            protocol_version: Some(1),
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), conn.next()).await,
+            Ok(Some(Ok(LivenFrame::Ok)))
+        ));
+        conn.send(LivenFrame::Query(query(start))).await.unwrap();
+        let last_seen = replay_sequence(&mut conn).await;
+        assert_eq!(last_seen, sequences[0]);
+        assert_eq!(server.engine.broadcast_subscriber_count(), baseline + 1);
+
+        // Keep the read half open without draining the rest of the replay.
+        conn.get_mut().shutdown().await.unwrap();
+        assert!(
+            wait_for(Duration::from_secs(3), || {
+                server.engine.broadcast_subscriber_count() == baseline
+                    && server.engine.conn_semaphore.available_permits()
+                        == server.engine.max_connections
+            })
+            .await,
+            "half-close did not release subscription and connection during replay"
+        );
+        drop(conn);
+
+        let mut resumed = native_connect(server.db_port, ADMIN_KEY).await;
+        *resumed.codec_mut() = codec();
+        resumed
+            .send(LivenFrame::Query(query(last_seen)))
+            .await
+            .unwrap();
+        for &sequence in &sequences[1..] {
+            assert_eq!(replay_sequence(&mut resumed).await, sequence);
+        }
+        drop(resumed);
+        assert!(
+            wait_for(Duration::from_secs(3), || {
+                server.engine.broadcast_subscriber_count() == baseline
+                    && server.engine.conn_semaphore.available_permits()
+                        == server.engine.max_connections
+            })
+            .await,
+            "resumed subscription did not clean up"
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_tail_resume_rejects_ahead_and_protected_streams() {
+    let server = start_server().await;
+    let baseline = server.engine.broadcast_subscriber_count();
+    let first = server
+        .engine
+        .append("events", "e1", DataValue::UInt(1), false)
+        .unwrap();
+    let ahead = first.sequence_id + 100;
+    let mut conn = native_connect(server.db_port, ADMIN_KEY).await;
+    conn.send(LivenFrame::Query(format!(
+        r#"tail("events", after({ahead}))"#
+    )))
+    .await
+    .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(3), conn.next())
+        .await
+        .expect("error timed out")
+        .expect("connection closed")
+        .expect("decode error");
+    match frame {
+        LivenFrame::Err(message) => {
+            assert!(message.contains("ahead of current sequence"), "{message}");
+        }
+        other => panic!("expected error, got {other:?}"),
+    }
+    assert_eq!(server.engine.broadcast_subscriber_count(), baseline);
+
+    // A non-admin key cannot subscribe to the protected authentication stream,
+    // including through the resumable tail form.
+    let mut operator = native_connect(server.db_port, OPERATOR_KEY).await;
+    operator
+        .send(LivenFrame::Query(
+            r#"tail("auth_keys", after(0))"#.to_string(),
+        ))
+        .await
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(3), operator.next())
+        .await
+        .expect("protected error timed out")
+        .expect("connection closed")
+        .expect("decode error");
+    match frame {
+        LivenFrame::Err(message) => {
+            assert!(message.contains("permission denied"), "{message}");
+        }
+        other => panic!("expected protected-stream error, got {other:?}"),
+    }
+    assert_eq!(server.engine.broadcast_subscriber_count(), baseline);
+}
+
+#[tokio::test]
+async fn websocket_stalled_replay_releases_subscription_without_draining() {
+    let server = start_server().await;
+    let baseline = server.engine.broadcast_subscriber_count();
+    let (start, _) = seed_large_replay(&server.engine);
+    let session = login(server.ui_port, ADMIN_KEY).await;
+    let stream = connect_with_small_receive_buffer(server.ui_port).await;
+    let mut ws = ws_upgrade(stream, server.ui_port, &session).await;
+    let query = serde_json::json!({
+        "type": "query",
+        "query": format!(r#"tail("events", after({start}))"#),
+    });
+    ws_send_text(&mut ws, &query.to_string()).await;
+    ws_read_until(&mut ws, "replay-0").await;
+    assert_eq!(server.engine.broadcast_subscriber_count(), baseline + 1);
+
+    // The application pong competes with replay for the sender. Neither can
+    // rely on the peer draining its receive buffer to unblock socket cleanup.
+    ws_send_text(&mut ws, r#"{"type":"ping"}"#).await;
+    assert!(
+        wait_for(Duration::from_secs(10), || {
+            server.engine.broadcast_subscriber_count() == baseline
+        })
+        .await,
+        "stalled replay retained the subscription"
+    );
+}
+
+#[tokio::test]
+async fn websocket_tail_resume_replays_durable_then_live_records() {
+    let server = start_server().await;
+    let baseline = server.engine.broadcast_subscriber_count();
+    let first = server
+        .engine
+        .append("events", "ws1", DataValue::UInt(1), false)
+        .unwrap();
+    server
+        .engine
+        .append("events", "ws2", DataValue::UInt(2), false)
+        .unwrap();
+    let session = login(server.ui_port, ADMIN_KEY).await;
+    let mut ws = ws_connect(server.ui_port, &session).await;
+    let msg = serde_json::json!({
+        "type": "query",
+        "query": format!(r#"tail("events", after({}))"#, first.sequence_id),
+    })
+    .to_string();
+    ws_send_text(&mut ws, &msg).await;
+    let resumed = ws_read_until(&mut ws, "ws2").await;
+    assert!(resumed.contains("query_result"), "{resumed}");
+    assert!(!resumed.contains("ws1"), "snapshot must not be replayed");
+    server
+        .engine
+        .append("events", "ws3", DataValue::UInt(3), false)
+        .unwrap();
+    let live = ws_read_until(&mut ws, "ws3").await;
+    assert!(live.contains("query_result"), "{live}");
+    drop(ws);
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            server.engine.broadcast_subscriber_count() == baseline
+        })
+        .await,
+        "websocket resumed tail subscription leaked after disconnect"
+    );
 }
 
 #[tokio::test]

@@ -673,13 +673,39 @@ impl LivenClient {
         }
     }
 
+    fn tail_query(stream_name: &str, after_sequence: Option<u64>) -> String {
+        let stream = serde_json::to_string(stream_name).unwrap_or_else(|_| "\"\"".to_string());
+        match after_sequence {
+            Some(sequence) => format!("tail({stream}, after({sequence}))"),
+            None => format!("tail({stream})"),
+        }
+    }
+
     /// Initiates a real-time tail subscription query on a specific stream.
-    pub async fn tail_stream(mut self, stream_name: &str, format: &str) -> io::Result<()> {
-        let query_str = format!("tail(\"{}\")", stream_name);
+    pub async fn tail_stream(self, stream_name: &str, format: &str) -> io::Result<()> {
+        self.tail_stream_query(Self::tail_query(stream_name, None), format)
+            .await
+    }
+
+    /// Resumes a tail subscription after `after_sequence` from the durable log.
+    pub async fn tail_stream_after(
+        self,
+        stream_name: &str,
+        format: &str,
+        after_sequence: u64,
+    ) -> io::Result<()> {
+        self.tail_stream_query(Self::tail_query(stream_name, Some(after_sequence)), format)
+            .await
+    }
+
+    async fn tail_stream_query(mut self, query_str: String, format: &str) -> io::Result<()> {
         self.framed.send(LivenFrame::Query(query_str)).await?;
 
         while let Some(res) = self.framed.next().await {
             match res? {
+                LivenFrame::Err(message) => {
+                    return Err(io::Error::new(io::ErrorKind::Other, message));
+                }
                 LivenFrame::Records(records) => {
                     for record in records {
                         if format == "json" {
@@ -723,12 +749,32 @@ impl LivenClient {
     /// Initiates a real-time query subscription on a specific stream using the tail method,
     /// returning an asynchronous Stream of Record items.
     pub async fn listen(
-        mut self,
+        self,
         stream_name: &str,
     ) -> io::Result<
         std::pin::Pin<Box<dyn futures_util::Stream<Item = io::Result<Record>> + Send + 'static>>,
     > {
-        let query_str = format!("tail(\"{}\")", stream_name);
+        self.listen_query(Self::tail_query(stream_name, None)).await
+    }
+
+    /// Resumes a tail subscription after `after_sequence` from the durable log.
+    pub async fn listen_after(
+        self,
+        stream_name: &str,
+        after_sequence: u64,
+    ) -> io::Result<
+        std::pin::Pin<Box<dyn futures_util::Stream<Item = io::Result<Record>> + Send + 'static>>,
+    > {
+        self.listen_query(Self::tail_query(stream_name, Some(after_sequence)))
+            .await
+    }
+
+    async fn listen_query(
+        mut self,
+        query_str: String,
+    ) -> io::Result<
+        std::pin::Pin<Box<dyn futures_util::Stream<Item = io::Result<Record>> + Send + 'static>>,
+    > {
         self.framed.send(LivenFrame::Query(query_str)).await?;
 
         let state = (self.framed, Vec::<Record>::new());
@@ -745,6 +791,12 @@ impl LivenClient {
                             let rec = records.remove(0);
                             return Some((Ok(rec), (framed, records)));
                         }
+                    }
+                    Some(Ok(LivenFrame::Err(message))) => {
+                        return Some((
+                            Err(io::Error::new(io::ErrorKind::Other, message)),
+                            (framed, Vec::new()),
+                        ));
                     }
                     Some(Ok(other)) => {
                         return Some((

@@ -2,10 +2,11 @@
 use crate::codec::{LivenCodec, LivenFrame};
 use crate::error::{LivenError, WireError};
 use crate::executor::{
-    EngineBlockingGuard, execute_query_for_access_cancellable, execute_query_stream_for_access,
-    try_apply_pipeline_stages_to_vec, validate_live_pipeline,
+    EngineBlockingGuard, PreparedSubscription, execute_query_for_access_cancellable,
+    execute_query_stream_for_access, prepare_pipeline_subscription, prepare_tail_subscription,
+    validate_live_pipeline,
 };
-use crate::parser::parse_query;
+use crate::parser::{parse_query, parse_tail_query};
 use crate::security::{AUTH_SYSTEM_STREAM, AccessPolicy, StreamRule};
 use crate::storage::StorageEngine;
 use crate::types::{DataValue, ExportFormat, PipelineStage, Query, Record};
@@ -1451,23 +1452,38 @@ pub async fn run_server(
                                 crate::codec::LivenFrame::Query(query_str) => {
                                     if let Err(e) = crate::executor::authorize_query_str(&query_str, &access) {
                                         let err = WireError::from_liven(&e);
-                                        let _ = writer
-                                            .send(crate::codec::LivenFrame::Err(err.into_message()))
-                                            .await;
+                                        let frame = LivenFrame::Err(err.into_message());
+                                        let sent = if parse_tail_query(&query_str).is_some()
+                                            || matches!(parse_query(&query_str), Ok(Query::Listen { .. }))
+                                        {
+                                            send_native_subscription_frame(
+                                                &mut writer, &mut reader, &mut close_rx_fused, frame,
+                                            ).await
+                                        } else {
+                                            writer.send(frame).await.is_ok()
+                                        };
+                                        if !sent {
+                                            break;
+                                        }
                                         continue;
                                     }
 
-                                    let query_trimmed = query_str.trim();
                                     let parsed_query = parse_query(&query_str);
-                                    if let Ok(Query::Listen { pipeline: pipeline_stages }) = parsed_query {
+                                    if let Ok(Query::Listen {
+                                        pipeline: pipeline_stages,
+                                        after_sequence,
+                                    }) = parsed_query
+                                    {
                                         if let Err(e) = validate_live_pipeline(&pipeline_stages) {
                                             let err = WireError::from_liven(&e);
-                                            let _ = writer
-                                                .send(crate::codec::LivenFrame::Err(err.into_message()))
-                                                .await;
+                                            if !send_native_subscription_frame(
+                                                &mut writer, &mut reader, &mut close_rx_fused,
+                                                LivenFrame::Err(err.into_message()),
+                                            ).await {
+                                                break;
+                                            }
                                             continue;
                                         }
-                                        let engine_listen = engine_client.clone();
                                         // Historical replay can be large; keep it
                                         // off the connection future and cancel the scan
                                         // cooperatively if the client disconnects.
@@ -1519,13 +1535,16 @@ pub async fn run_server(
                                         let cancel_guard = CancelGuard::new(cancel.clone());
                                         let replay_task = spawn_gated(permits, move || {
                                             if cancel.load(Ordering::Relaxed) {
-                                                return Ok(Vec::new());
+                                                return Err(LivenError::Subscription(
+                                                    "subscription cancelled".into(),
+                                                ));
                                             }
-                                            crate::executor::replay_live_pipeline(
-                                                &replay_engine,
-                                                &replay_pipeline,
-                                                Some(&replay_access),
-                                                &replay_tags,
+                                            prepare_pipeline_subscription(
+                                                replay_engine,
+                                                replay_pipeline,
+                                                Some(replay_access),
+                                                replay_tags,
+                                                after_sequence,
                                                 Some(&cancel),
                                             )
                                         });
@@ -1536,142 +1555,101 @@ pub async fn run_server(
                                             res = replay_task => res,
                                         };
                                         drop(cancel_guard);
-                                        let records = match replay {
-                                            Ok(Ok(records)) => records,
-                                            Ok(Err(e)) => {
-                                                let err = WireError::from_liven(&e);
-                                                let _ = writer
-                                                    .send(crate::codec::LivenFrame::Err(err.into_message()))
-                                                    .await;
-                                                continue;
-                                            }
-                                            Err(e) => {
-                                                let err = WireError::from_liven(&LivenError::Internal(
-                                                    format!("Historical replay task failed: {e}"),
-                                                ));
-                                                let _ = writer
-                                                    .send(crate::codec::LivenFrame::Err(err.into_message()))
-                                                    .await;
-                                                continue;
-                                            }
-                                        };
-                                        if !records.is_empty() {
-                                            let sent = tokio::select! {
-                                                biased;
-                                                _ = &mut close_rx_fused => false,
-                                                res = writer.send(crate::codec::LivenFrame::Records(records)) => res.is_ok(),
-                                            };
-                                            if !sent {
-                                                break;
-                                            }
+                                        let prepared = replay.unwrap_or_else(|e| {
+                                            Err(LivenError::Internal(format!("Historical replay task failed: {e}")))
+                                        });
+                                        if serve_native_subscription(
+                                            &mut writer, &mut reader, &mut close_rx_fused,
+                                            prepared, after_sequence.is_some(),
+                                        ).await {
+                                            break;
                                         }
-                                        // Subscribe to live records matching the pipeline
-                                        let mut rx = engine_client.subscribe();
-                                        'listen: loop {
-                                            tokio::select! {
-                                                biased;
-                                                _ = &mut close_rx_fused => {
-                                                    break 'listen;
-                                                }
-                                                _ = next_frame(&mut reader, None) => {
-                                                    // Client disconnected or sent data while subscribed.
-                                                    break 'listen;
-                                                }
-                                                rec_res = rx.recv() => {
-                                                    match rec_res {
-                                                        Ok(record) => {
-                                                            if !record.namespace.is_empty()
-                                                                || !access.allows_stream(&record.stream_name, crate::security::CAP_READ)
-                                                                || (!allowed_tags.is_empty() && !allowed_tags.contains(&(record.type_tag as u32)))
-                                                            {
-                                                                continue;
-                                                            }
-                                                            let mut vec = vec![record];
-                                                            match try_apply_pipeline_stages_to_vec(
-                                                                &mut vec,
-                                                                &engine_listen,
-                                                                &pipeline_stages,
-                                                            ) {
-                                                                Ok(()) if vec.is_empty() => continue,
-                                                                Ok(()) => {
-                                                                    let sent = tokio::select! {
-                                                                        biased;
-                                                                        _ = &mut close_rx_fused => false,
-                                                                        res = writer.send(crate::codec::LivenFrame::Records(vec)) => res.is_ok(),
-                                                                    };
-                                                                    if !sent {
-                                                                        break 'listen;
-                                                                    }
-                                                                }
-                                                                Err(e) => {
-                                                                    drop(rx);
-                                                                    let err = WireError::from_liven(&e);
-                                                                    tokio::select! {
-                                                                        biased;
-                                                                        _ = &mut close_rx_fused => {},
-                                                                        _ = writer.send(crate::codec::LivenFrame::Err(err.into_message())) => {},
-                                                                    }
-                                                                    break 'listen;
-                                                                }
-                                                            }
-                                                        }
-                                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                                                        Err(_) => break 'listen,
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        break;
+                                        continue;
                                     }
 
-                                    let is_tail = (query_trimmed.starts_with("tail(\"") && query_trimmed.ends_with("\")"))
-                                        || (query_trimmed.starts_with("tail('") && query_trimmed.ends_with("')"));
-
-                                    if is_tail {
-                                        let stream_name = if query_trimmed.starts_with("tail(\"") {
-                                            query_trimmed["tail(\"".len()..query_trimmed.len() - "\")".len()].to_string()
-                                        } else {
-                                            query_trimmed["tail('".len()..query_trimmed.len() - "')".len()].to_string()
-                                        };
-
-                                        let mut rx = engine_client.subscribe();
-                                        'tail: loop {
-                                            tokio::select! {
-                                                biased;
-                                                _ = &mut close_rx_fused => {
-                                                    break 'tail;
-                                                }
-                                                _ = next_frame(&mut reader, None) => {
-                                                    // Client disconnected or sent data while subscribed.
-                                                    break 'tail;
-                                                }
-                                                rec_res = rx.recv() => {
-                                                    match rec_res {
-                                                        Ok(record) => {
-                                                            if record.namespace.is_empty()
-                                                                && (record.stream_name == stream_name || stream_name == "*")
-                                                                && !access.is_protected_stream(&record.stream_name)
-                                                            {
-                                                                let is_tag_allowed = allowed_tags.is_empty() || allowed_tags.contains(&(record.type_tag as u32));
-                                                                if is_tag_allowed {
-                                                                    let sent = tokio::select! {
-                                                                        biased;
-                                                                        _ = &mut close_rx_fused => false,
-                                                                        res = writer.send(crate::codec::LivenFrame::Records(vec![record])) => res.is_ok(),
-                                                                    };
-                                                                    if !sent {
-                                                                        break 'tail;
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                                                        Err(_) => break 'tail,
-                                                    }
-                                                }
+                                    let parsed_tail = match parse_tail_query(&query_str) {
+                                        Some(Ok(tail)) => Some(tail),
+                                        Some(Err(e)) => {
+                                            let err = WireError::new("parse_error", format!("Parser error: {e}"));
+                                            if !send_native_subscription_frame(
+                                                &mut writer, &mut reader, &mut close_rx_fused,
+                                                LivenFrame::Err(err.into_message()),
+                                            ).await {
+                                                break;
                                             }
+                                            continue;
                                         }
-                                        break;
+                                        None => None,
+                                    };
+                                    if let Some(tail) = parsed_tail {
+                                        let prepared = if let Some(after) = tail.after_sequence {
+                                            let permits = tokio::select! {
+                                                biased;
+                                                _ = &mut close_rx_fused => break,
+                                                _ = next_frame(&mut reader, None) => break,
+                                                res = acquire_blocking_permits(&state.blocking_gate, Some(&state.query_gate)) => res,
+                                            };
+                                            let permits = match permits {
+                                                Ok((permits, _)) => permits,
+                                                Err(e) => {
+                                                    let err = WireError::from_liven(&e);
+                                                    if !send_native_subscription_frame(
+                                                        &mut writer, &mut reader, &mut close_rx_fused,
+                                                        LivenFrame::Err(err.into_message()),
+                                                    ).await {
+                                                        break;
+                                                    }
+                                                    continue;
+                                                }
+                                            };
+                                            let tail_engine = engine_client.clone();
+                                            let tail_stream = tail.stream_name.clone();
+                                            let tail_access = access.clone();
+                                            let tail_tags = allowed_tags.clone();
+                                            let cancel = Arc::new(AtomicBool::new(false));
+                                            let cancel_guard = CancelGuard::new(cancel.clone());
+                                            let task = spawn_gated(permits, move || {
+                                                if cancel.load(Ordering::Relaxed) {
+                                                    return Err(LivenError::Subscription(
+                                                        "subscription cancelled".into(),
+                                                    ));
+                                                }
+                                                prepare_tail_subscription(
+                                                    tail_engine,
+                                                    tail_stream,
+                                                    Some(after),
+                                                    Some(tail_access),
+                                                    tail_tags,
+                                                    Some(&cancel),
+                                                )
+                                            });
+                                            let result = tokio::select! {
+                                                biased;
+                                                _ = &mut close_rx_fused => break,
+                                                _ = next_frame(&mut reader, None) => break,
+                                                res = task => res,
+                                            };
+                                            drop(cancel_guard);
+                                            result.unwrap_or_else(|e| {
+                                                Err(LivenError::Internal(format!("Historical replay task failed: {e}")))
+                                            })
+                                        } else {
+                                            prepare_tail_subscription(
+                                                engine_client.clone(),
+                                                tail.stream_name.clone(),
+                                                None,
+                                                Some(access.clone()),
+                                                allowed_tags.clone(),
+                                                None,
+                                            )
+                                        };
+                                        if serve_native_subscription(
+                                            &mut writer, &mut reader, &mut close_rx_fused,
+                                            prepared, tail.after_sequence.is_some(),
+                                        ).await {
+                                            break;
+                                        }
+                                        continue;
                                     } else {
                                         let query = match parsed_query {
                                             Ok(query) => query,
@@ -1878,6 +1856,89 @@ where
         Some(at) => tokio::time::timeout_at(at, reader.next()).await.ok(),
         None => Some(reader.next().await),
     }
+}
+
+async fn send_native_subscription_frame(
+    writer: &mut (impl futures_util::Sink<LivenFrame> + Unpin),
+    reader: &mut (impl futures_util::Stream + Unpin),
+    close: &mut tokio::sync::oneshot::Receiver<()>,
+    frame: LivenFrame,
+) -> bool {
+    // Any input ends the subscription, including EOF on a peer half-close.
+    tokio::select! {
+        biased;
+        _ = close => false,
+        _ = reader.next() => false,
+        result = writer.send(frame) => result.is_ok(),
+    }
+}
+
+// Returns true when the connection must close. Only a successfully reported
+// preparation error leaves the connection available for another request.
+async fn serve_native_subscription(
+    writer: &mut (impl futures_util::Sink<LivenFrame> + Unpin),
+    reader: &mut (impl futures_util::Stream + Unpin),
+    close: &mut tokio::sync::oneshot::Receiver<()>,
+    prepared: crate::error::Result<PreparedSubscription>,
+    durable_replay: bool,
+) -> bool {
+    let (records, mut live) = match prepared {
+        Ok(prepared) => prepared.into_parts(),
+        Err(e) => {
+            let frame = LivenFrame::Err(WireError::from_liven(&e).into_message());
+            return !send_native_subscription_frame(writer, reader, close, frame).await;
+        }
+    };
+    if durable_replay {
+        // History can exceed the client's frame limit in aggregate.
+        for record in records {
+            if !send_native_subscription_frame(
+                writer,
+                reader,
+                close,
+                LivenFrame::Records(vec![record]),
+            )
+            .await
+            {
+                return true;
+            }
+        }
+    } else if !records.is_empty()
+        && !send_native_subscription_frame(writer, reader, close, LivenFrame::Records(records))
+            .await
+    {
+        return true;
+    }
+
+    loop {
+        let item = tokio::select! {
+            biased;
+            _ = &mut *close => break,
+            _ = reader.next() => break,
+            item = live.next() => item,
+        };
+        match item {
+            Some(Ok(record)) => {
+                if !send_native_subscription_frame(
+                    writer,
+                    reader,
+                    close,
+                    LivenFrame::Records(vec![record]),
+                )
+                .await
+                {
+                    break;
+                }
+            }
+            Some(Err(e)) => {
+                let frame = LivenFrame::Err(WireError::from_liven(&e).into_message());
+                send_native_subscription_frame(writer, reader, close, frame).await;
+                break;
+            }
+            None => break,
+        }
+    }
+    true
 }
 
 pub fn check_query_capabilities(query_str: &str, capabilities: u8) -> bool {
@@ -2183,6 +2244,52 @@ enum WsResponse {
     },
 }
 
+type WsSender = tokio::sync::Mutex<futures_util::stream::SplitSink<WebSocket, Message>>;
+
+async fn send_ws_subscription_response(sender: &WsSender, response: WsResponse) -> bool {
+    let Ok(text) = serde_json::to_string(&response) else {
+        return false;
+    };
+    // Include lock acquisition: another socket writer may also be backpressured.
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), async {
+            sender.lock().await.send(Message::Text(text)).await
+        })
+        .await,
+        Ok(Ok(()))
+    )
+}
+
+fn ws_subscription_error(error: &LivenError) -> WsResponse {
+    let wire_error = WireError::from_liven(error);
+    WsResponse::Error {
+        code: Some(wire_error.code),
+        message: wire_error.message,
+    }
+}
+
+async fn send_ws_subscription(
+    sender: &WsSender,
+    stream: impl futures_util::Stream<Item = crate::error::Result<Record>>,
+) -> bool {
+    tokio::pin!(stream);
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(record) => {
+                if !send_ws_subscription_response(sender, WsResponse::QueryResult { data: record })
+                    .await
+                {
+                    return false;
+                }
+            }
+            Err(e) => {
+                return send_ws_subscription_response(sender, ws_subscription_error(&e)).await;
+            }
+        }
+    }
+    true
+}
+
 // Only server-wide values belong here. Session checks and delivery stay per socket.
 struct DashboardMetrics {
     latest: tokio::sync::watch::Sender<Option<String>>,
@@ -2302,43 +2409,95 @@ async fn handle_socket(
     let blocking_gate = state.blocking_gate.clone();
     let query_gate = state.query_gate.clone();
 
+    let (query_running, query_stopped) = tokio::sync::oneshot::channel::<()>();
     let mut query_task = TaskGuard::new(tokio::spawn(async move {
+        // A failed or timed-out subscription send ends the socket, even if
+        // its reader is waiting for the same sender lock (e.g. to send a pong).
+        let _query_running = query_running;
         while let Some((query_str, query_access)) = query_rx.recv().await {
-            let query_trimmed = query_str.trim();
-            let is_tail = (query_trimmed.starts_with("tail(\"") && query_trimmed.ends_with("\")"))
-                || (query_trimmed.starts_with("tail('") && query_trimmed.ends_with("')"));
-
-            if is_tail {
-                let stream_name = if query_trimmed.starts_with("tail(\"") {
-                    query_trimmed["tail(\"".len()..query_trimmed.len() - "\")".len()].to_string()
-                } else {
-                    query_trimmed["tail('".len()..query_trimmed.len() - "')".len()].to_string()
-                };
-
-                let mut rx = engine_query.subscribe();
-                loop {
-                    match rx.recv().await {
-                        Ok(record) => {
-                            if record.namespace.is_empty()
-                                && (record.stream_name == stream_name || stream_name == "*")
-                                && !query_access.is_protected_stream(&record.stream_name)
-                            {
-                                let resp = WsResponse::QueryResult { data: record };
-                                if let Ok(msg_str) = serde_json::to_string(&resp) {
-                                    let mut sender_guard = sender_for_query.lock().await;
-                                    if sender_guard.send(Message::Text(msg_str)).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
+            let parsed_tail = parse_tail_query(&query_str);
+            if let Some(tail) = parsed_tail {
+                let tail = match tail {
+                    Ok(tail) => tail,
+                    Err(e) => {
+                        let resp = WsResponse::Error {
+                            code: Some("parse_error".to_string()),
+                            message: e,
+                        };
+                        if !send_ws_subscription_response(&sender_for_query, resp).await {
+                            return;
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(_) => break,
+                        continue;
                     }
+                };
+                let prepared = if let Some(after) = tail.after_sequence {
+                    let (permits, _) =
+                        match acquire_blocking_permits(&blocking_gate, Some(&query_gate)).await {
+                            Ok(permits) => permits,
+                            Err(e) => {
+                                if !send_ws_subscription_response(
+                                    &sender_for_query,
+                                    ws_subscription_error(&e),
+                                )
+                                .await
+                                {
+                                    return;
+                                }
+                                continue;
+                            }
+                        };
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let _cancel_guard = CancelGuard::new(cancel.clone());
+                    let tail_engine = engine_query.clone();
+                    let tail_access = query_access.clone();
+                    spawn_gated_wait(permits, move || {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(LivenError::Subscription("subscription cancelled".into()));
+                        }
+                        prepare_tail_subscription(
+                            tail_engine,
+                            tail.stream_name,
+                            Some(after),
+                            Some(tail_access),
+                            Vec::new(),
+                            Some(&cancel),
+                        )
+                    })
+                    .await
+                    .and_then(|result| result)
+                } else {
+                    prepare_tail_subscription(
+                        engine_query.clone(),
+                        tail.stream_name,
+                        None,
+                        Some(query_access.clone()),
+                        Vec::new(),
+                        None,
+                    )
+                };
+                let sent = match prepared {
+                    Ok(prepared) => {
+                        send_ws_subscription(&sender_for_query, prepared.into_stream()).await
+                    }
+                    Err(e) => {
+                        send_ws_subscription_response(&sender_for_query, ws_subscription_error(&e))
+                            .await
+                    }
+                };
+                if !sent {
+                    return;
                 }
             } else {
                 match parse_query(&query_str) {
-                    Ok(Query::Listen { pipeline } | Query::Pipeline(pipeline)) => {
+                    Ok(query @ (Query::Listen { .. } | Query::Pipeline(_))) => {
+                        let (pipeline, after_sequence) = match query {
+                            Query::Listen {
+                                pipeline,
+                                after_sequence,
+                            } => (pipeline, after_sequence),
+                            Query::Pipeline(pipeline) => (pipeline, None),
+                            _ => unreachable!(),
+                        };
                         let stream = async {
                             validate_live_pipeline(&pipeline)?;
                             let (permits, _) =
@@ -2351,51 +2510,23 @@ async fn handle_socket(
                                 query_access,
                                 permits.into_vec(),
                                 cancel,
+                                after_sequence,
                             )
                             .await
                         }
                         .await;
-                        let stream = match stream {
-                            Ok(stream) => stream,
+                        let sent = match stream {
+                            Ok(stream) => send_ws_subscription(&sender_for_query, stream).await,
                             Err(e) => {
-                                let wire_err = WireError::from_liven(&e);
-                                let resp = WsResponse::Error {
-                                    code: Some(wire_err.code),
-                                    message: wire_err.message,
-                                };
-                                if let Ok(msg_str) = serde_json::to_string(&resp) {
-                                    let mut sender_guard = sender_for_query.lock().await;
-                                    let _ = sender_guard.send(Message::Text(msg_str)).await;
-                                }
-                                continue;
+                                send_ws_subscription_response(
+                                    &sender_for_query,
+                                    ws_subscription_error(&e),
+                                )
+                                .await
                             }
                         };
-                        let mut stream = Box::pin(stream);
-                        while let Some(item) = stream.next().await {
-                            match item {
-                                Ok(record) => {
-                                    let resp = WsResponse::QueryResult { data: record };
-                                    if let Ok(msg_str) = serde_json::to_string(&resp) {
-                                        let mut sender_guard = sender_for_query.lock().await;
-                                        if sender_guard.send(Message::Text(msg_str)).await.is_err()
-                                        {
-                                            break;
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    let wire_err = WireError::from_liven(&e);
-                                    let resp = WsResponse::Error {
-                                        code: Some(wire_err.code),
-                                        message: wire_err.message,
-                                    };
-                                    if let Ok(msg_str) = serde_json::to_string(&resp) {
-                                        let mut sender_guard = sender_for_query.lock().await;
-                                        let _ = sender_guard.send(Message::Text(msg_str)).await;
-                                    }
-                                    break;
-                                }
-                            }
+                        if !sent {
+                            return;
                         }
                     }
                     Ok(Query::ListStreams) => match crate::executor::execute_query_for_access(
@@ -2455,7 +2586,13 @@ async fn handle_socket(
     // still valid before forwarding each WsRequest::Query to the processing task.
     let mut access = AccessPolicy::from_role(&session_role, &session_stream_rules);
 
-    let mut close_rx_fused = close_rx;
+    let close = async {
+        tokio::select! {
+            _ = close_rx => {},
+            _ = query_stopped => {},
+        }
+    };
+    tokio::pin!(close);
     let mut pending_message: Option<Result<Message, axum::Error>> = None;
     'socket: loop {
         let msg = if let Some(pending) = pending_message.take() {
@@ -2463,7 +2600,7 @@ async fn handle_socket(
         } else {
             tokio::select! {
                 biased;
-                _ = &mut close_rx_fused => break 'socket,
+                _ = &mut close => break 'socket,
                 msg = receiver.next() => msg,
             }
         };
@@ -2503,7 +2640,7 @@ async fn handle_socket(
                                     tokio::pin!(send_error);
                                     tokio::select! {
                                         biased;
-                                        _ = &mut close_rx_fused => break 'socket,
+                                        _ = &mut close => break 'socket,
                                         _ = &mut send_error => {}
                                     }
                                 }
@@ -2516,7 +2653,7 @@ async fn handle_socket(
                                 loop {
                                     tokio::select! {
                                         biased;
-                                        _ = &mut close_rx_fused => break 'socket,
+                                        _ = &mut close => break 'socket,
                                         res = &mut send_query => {
                                             if res.is_err() {
                                                 break 'socket;
@@ -2551,7 +2688,7 @@ async fn handle_socket(
                                 tokio::pin!(send_pong);
                                 let sent = tokio::select! {
                                     biased;
-                                    _ = &mut close_rx_fused => false,
+                                    _ = &mut close => false,
                                     ok = &mut send_pong => ok,
                                 };
                                 if !sent {

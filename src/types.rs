@@ -247,8 +247,14 @@ pub enum Query {
     },
     /// Real-time subscription query: executes the pipeline historically
     /// then streams matching live records. Used via .listen() suffix.
+    ///
+    /// When `after_sequence` is set, the subscription skips the snapshot
+    /// replay and instead replays durable frames with sequence strictly
+    /// greater than that value before streaming live records.
     Listen {
         pipeline: Vec<PipelineStage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_sequence: Option<u64>,
     },
     /// Explain the execution plan of a query without running it.
     /// Returns a `Vec<Record>` describing each pipeline stage and its estimated cost.
@@ -416,9 +422,15 @@ impl Query {
             Query::RotateTenantKey { tenant } => {
                 format!("rotate_tenant_key({})", quote_dsl(tenant))
             }
-            Query::Listen { pipeline } => {
+            Query::Listen {
+                pipeline,
+                after_sequence,
+            } => {
                 let base = Query::Pipeline(pipeline.clone()).to_dsl_string();
-                format!("{} .listen()", base)
+                match after_sequence {
+                    Some(seq) => format!("{} .listen(after({}))", base, seq),
+                    None => format!("{} .listen()", base),
+                }
             }
             Query::Explain { inner_query } => {
                 format!("explain({})", inner_query.to_dsl_string())

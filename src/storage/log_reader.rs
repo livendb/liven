@@ -30,6 +30,9 @@ use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use super::scan_cancelled;
 
 const READ_BUFFER_BYTES: usize = 256 * 1024;
 
@@ -159,10 +162,21 @@ impl SegmentLogScanner {
     /// Return the next committed frame whose sequence is greater than
     /// `after_seq`, or `None` at the end of the segment or at a tear.
     pub(crate) fn next_frame(&mut self) -> crate::error::Result<Option<LogFrame>> {
+        self.next_frame_through(u64::MAX, None)
+    }
+
+    fn next_frame_through(
+        &mut self,
+        target_seq: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> crate::error::Result<Option<LogFrame>> {
         if self.done {
             return Ok(None);
         }
         loop {
+            if scan_cancelled(cancel) {
+                return Ok(None);
+            }
             if self.pos + 26 > self.scan_end {
                 if self.pos < self.scan_end {
                     let offset = self.pos;
@@ -190,6 +204,10 @@ impl SegmentLogScanner {
             }
             let (seq_id, timestamp, type_tag, flags, payload_len, declared_crc) =
                 decode_frame_header(&header);
+            if seq_id > target_seq {
+                self.done = true;
+                return Ok(None);
+            }
             let frame_len = 26u64 + payload_len as u64;
             if frame_offset + frame_len > self.scan_end {
                 self.stop_with_tear(frame_offset, TearKind::Payload, payload_len as u64, None);
@@ -357,6 +375,7 @@ pub(crate) struct LogReader {
     _dir: PathBuf,
     cipher: Option<Arc<dyn Cipher>>,
     after_seq: u64,
+    target_seq: u64,
     segments: Vec<SegmentDescriptor>,
     next_segment: usize,
     current: Option<SegmentLogScanner>,
@@ -374,15 +393,38 @@ impl LogReader {
         after_seq: u64,
         cipher: Option<Arc<dyn Cipher>>,
     ) -> crate::error::Result<Self> {
+        Ok(
+            Self::open_filtered(data_dir, after_seq, u64::MAX, cipher, None, |_| true)?
+                .expect("uncancellable log reader"),
+        )
+    }
+
+    /// Apply the caller's publication filter before opening segment files.
+    /// Cancellation returns no reader rather than a partial inventory.
+    pub(crate) fn open_filtered(
+        data_dir: impl AsRef<Path>,
+        after_seq: u64,
+        target_seq: u64,
+        cipher: Option<Arc<dyn Cipher>>,
+        cancel: Option<&AtomicBool>,
+        include_segment: impl Fn(u64) -> bool,
+    ) -> crate::error::Result<Option<Self>> {
+        if scan_cancelled(cancel) {
+            return Ok(None);
+        }
         let dir = data_dir.as_ref().to_path_buf();
         let mut all_segments = Vec::new();
         for entry in fs::read_dir(&dir).map_err(LivenError::Io)? {
+            if scan_cancelled(cancel) {
+                return Ok(None);
+            }
             let entry = entry.map_err(LivenError::Io)?;
             let path = entry.path();
             if path.is_file()
                 && path.extension().and_then(|s| s.to_str()) == Some("liven")
                 && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
                 && let Ok(segment_id) = stem.parse::<u64>()
+                && include_segment(segment_id)
             {
                 all_segments.push((segment_id, path));
             }
@@ -397,6 +439,9 @@ impl LogReader {
 
         let mut segments = Vec::new();
         for (segment_id, path) in all_segments {
+            if scan_cancelled(cancel) {
+                return Ok(None);
+            }
             let file = File::open(&path).map_err(LivenError::Io)?;
             let file_len = file.metadata().map_err(LivenError::Io)?.len();
             let (format, frame_start) = detect_segment_format(&file, segment_id)?;
@@ -423,6 +468,9 @@ impl LogReader {
             let Some(first_seq) = read_first_frame_seq(&file, frame_start, scan_end) else {
                 continue;
             };
+            if first_seq > target_seq {
+                continue;
+            }
             segments.push(SegmentDescriptor {
                 segment_id,
                 path,
@@ -434,10 +482,14 @@ impl LogReader {
             });
         }
         segments.sort_by_key(|d| (d.first_seq, d.segment_id));
-        Ok(Self {
+        if scan_cancelled(cancel) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
             _dir: dir,
             cipher,
             after_seq,
+            target_seq,
             segments,
             next_segment: 0,
             current: None,
@@ -445,7 +497,7 @@ impl LogReader {
             expected_next: after_seq.saturating_add(1),
             pending: None,
             finished: false,
-        })
+        }))
     }
 
     fn open_next_segment(&mut self) -> crate::error::Result<bool> {
@@ -472,13 +524,25 @@ impl LogReader {
 
     /// Yield the next sequence-ordered frame, a gap marker, or end.
     pub(crate) fn next(&mut self) -> crate::error::Result<LogReadStep> {
+        self.next_with_cancel(None)
+    }
+
+    /// Yield frames through the target. The caller must check cancellation
+    /// before treating `End` as exhaustion.
+    pub(crate) fn next_with_cancel(
+        &mut self,
+        cancel: Option<&AtomicBool>,
+    ) -> crate::error::Result<LogReadStep> {
+        if scan_cancelled(cancel) || self.last_seen_seq >= self.target_seq {
+            return Ok(LogReadStep::End);
+        }
         if let Some(frame) = self.pending.take() {
             self.expected_next = frame.seq_id.saturating_add(1);
             self.last_seen_seq = self.last_seen_seq.max(frame.seq_id);
             return Ok(LogReadStep::Frame(frame));
         }
         loop {
-            if self.finished {
+            if scan_cancelled(cancel) || self.finished {
                 return Ok(LogReadStep::End);
             }
             if self.current.is_none() && !self.open_next_segment()? {
@@ -489,7 +553,10 @@ impl LogReader {
                 .current
                 .as_mut()
                 .expect("current scanner")
-                .next_frame()?;
+                .next_frame_through(self.target_seq, cancel)?;
+            if scan_cancelled(cancel) {
+                return Ok(LogReadStep::End);
+            }
             match next {
                 Some(frame) => {
                     if frame.seq_id > self.expected_next {
@@ -636,6 +703,18 @@ mod tests {
         assert!(past.is_empty() && gaps.is_empty());
         let (way_past, gaps) = collect_steps(dir.path(), 1_000);
         assert!(way_past.is_empty() && gaps.is_empty());
+    }
+
+    #[test]
+    fn filtered_reader_stops_at_the_target_inside_a_segment() {
+        let dir = tempdir().unwrap();
+        append_plain(dir.path(), 10, 1024 * 1024);
+        let mut reader = LogReader::open_filtered(dir.path(), 6, 8, None, None, |_| true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reader.next_frame().unwrap().unwrap().seq_id, 7);
+        assert_eq!(reader.next_frame().unwrap().unwrap().seq_id, 8);
+        assert!(matches!(reader.next().unwrap(), LogReadStep::End));
     }
 
     #[test]

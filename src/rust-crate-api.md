@@ -15,8 +15,16 @@ post-quantum signing (`pqc`).
   use CRUD helpers, subscriptions, namespaces and the embedded memory store
   (`Liven::memory`, `Liven::memory_in`).
 - `liven::client::LivenClient` — async TCP client with the same CRUD and
-  pipeline helpers, `query`/`run`, `listen`/`tail_stream`, and memory helpers
-  (`remember`, `recall`, `forget`, `history`).
+  pipeline helpers, `query`/`run`, `listen`/`tail_stream` plus sequence-resumable
+  `listen_after`/`tail_stream_after`, and memory helpers (`remember`, `recall`,
+  `forget`, `history`).
+- `liven::executor::execute_query_stream` / `execute_query_stream_after` —
+  embedded live pipeline streams; `after_sequence` resumes strictly after a
+  durable `sequence_id` instead of scanning current state. Resume with the same
+  query and visibility from the last processed event or a reported lag cursor.
+  Snapshot rows are not safe checkpoints for a partial snapshot. Resume fails
+  before delivery if log history has a gap or matching records exceed
+  `limits.max_scan_results` (a row count, not a byte limit).
 - `liven::query::{Pipeline, Filter}` — typed query and filter builders.
   Execute with `Liven::run` / `LivenClient::run`, or send DSL through `query`.
 - `liven::memory::{MemoryStore, NewMemory, Recalled, MemoryRecord}` — embedded

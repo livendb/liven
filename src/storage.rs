@@ -176,6 +176,11 @@ impl PositionalReader for File {
 /// counter seeding.
 const COMPACTION_ID_BASE: u64 = u64::MAX / 2;
 
+fn inactive_at(segment_id: u64, active_id: u64) -> bool {
+    // Rollover can create higher normal IDs after the active ID was captured.
+    segment_id < active_id || segment_id >= COMPACTION_ID_BASE
+}
+
 /// Magic at the start of a v2 segment file.
 pub const SEGMENT_MAGIC: [u8; 8] = *b"LIVENv2\0";
 /// Fixed v2 segment header length.
@@ -5598,6 +5603,19 @@ impl StorageEngine {
     ) -> crate::error::Result<Vec<Record>> {
         self.ensure_writable()?;
         let admission = self.stream_admission.read().unwrap();
+        let rx = self.enqueue_tombstone_batch_ns(namespace, stream_name, keys)?;
+        drop(admission);
+        Ok(rx.recv().map_err(|_| LivenError::FlusherTerminated)??)
+    }
+
+    // Caller holds shared or exclusive write admission.
+    fn enqueue_tombstone_batch_ns(
+        &self,
+        namespace: &[String],
+        stream_name: &str,
+        keys: &[String],
+    ) -> crate::error::Result<std::sync::mpsc::Receiver<Result<Vec<Record>, ring_buffer::AckError>>>
+    {
         self.register_stream(namespace, stream_name, Registration::Admitted)?;
         let ns_ram = self.namespace_counter(namespace);
 
@@ -5617,15 +5635,47 @@ impl StorageEngine {
             response_tx,
         };
         self.ring_buffer.tx_send(entry)?;
-        drop(admission);
-        let records = rx.recv().map_err(|e| {
-            LivenError::Internal(format!("LogRingBuffer coordination error: {}", e))
-        })??;
-        Ok(records)
+        Ok(rx)
     }
 
-    /// Persist a stream-drop marker so recovery does not re-register a dropped
-    /// stream from its historical frames.
+    /// Fence queued and raw writers before enumerating keys. An append admitted
+    /// after the marker recreates the name instead of surviving the drop.
+    pub(crate) fn drop_stream(&self, stream_name: &str) -> crate::error::Result<usize> {
+        let _stripe = self.lock_stream_writes(&[], stream_name);
+        let _exclusive = self.stream_admission.write().unwrap();
+        self.ensure_writable()?;
+        self.wait_for_admitted_writes()?;
+        if !self.stream_exists_ns(&[], stream_name) {
+            return Err(LivenError::Query(format!(
+                "Stream '{stream_name}' does not exist"
+            )));
+        }
+        let keys = self.list_keys(stream_name);
+        if !keys.is_empty() {
+            self.enqueue_tombstone_batch_ns(&[], stream_name, &keys)?
+                .recv()
+                .map_err(|_| LivenError::FlusherTerminated)??;
+        }
+        self.persist_drop_marker_ns(&[], stream_name)?;
+        self.memory_indexes.forget_stream(&[], stream_name);
+        Ok(keys.len())
+    }
+
+    // Caller holds exclusive write admission. An empty FIFO batch acknowledges
+    // earlier publication without adding a durable frame.
+    fn wait_for_admitted_writes(&self) -> crate::error::Result<()> {
+        let (response_tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.ring_buffer.tx_send(ring_buffer::LogEntry::Batch {
+            namespace: Vec::new(),
+            ns_ram: self.namespace_counter(&[]),
+            records: Vec::new(),
+            response_tx,
+        })?;
+        rx.recv().map_err(|_| LivenError::FlusherTerminated)??;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn append_drop_marker_ns(
         &self,
         namespace: &[String],
@@ -5633,6 +5683,15 @@ impl StorageEngine {
     ) -> crate::error::Result<()> {
         self.ensure_writable()?;
         let _exclusive = self.stream_admission.write().unwrap();
+        self.persist_drop_marker_ns(namespace, stream_name)
+    }
+
+    // Caller holds exclusive write admission.
+    fn persist_drop_marker_ns(
+        &self,
+        namespace: &[String],
+        stream_name: &str,
+    ) -> crate::error::Result<()> {
         let ns_ram = self.namespace_counter(namespace);
         let (response_tx, rx) = std::sync::mpsc::sync_channel(1);
         self.ring_buffer
@@ -7658,7 +7717,7 @@ impl StorageEngine {
                 && path.extension().and_then(|s| s.to_str()) == Some("liven")
                 && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
                 && let Ok(segment_id) = stem.parse::<u64>()
-                && segment_id != active_id
+                && inactive_at(segment_id, active_id)
             {
                 inactive_segments.push((segment_id, path));
             }
@@ -7676,7 +7735,7 @@ impl StorageEngine {
         let mut active_pointers_to_rewrite = Vec::new();
         for entry in self.skipmap.iter() {
             let pointer = *entry.value();
-            if pointer.segment_id != active_id {
+            if inactive_at(pointer.segment_id, active_id) {
                 active_pointers_to_rewrite.push((entry.key().clone(), pointer));
             }
         }
@@ -10505,7 +10564,6 @@ fn execute_batch_append(
                         }
                     }
 
-                    let _ = broadcast_tx.send(record.clone());
                     replies.push(PendingReply::Record {
                         response_tx,
                         record,
@@ -10565,7 +10623,6 @@ fn execute_batch_append(
                         }
                     }
 
-                    let _ = broadcast_tx.send(record.clone());
                     replies.push(PendingReply::Record {
                         response_tx,
                         record,
@@ -10645,7 +10702,6 @@ fn execute_batch_append(
                             }
                         }
 
-                        let _ = broadcast_tx.send(record.clone());
                         added_records.push(record);
                         offset_acc += frame_len;
                     }
@@ -10682,6 +10738,7 @@ fn execute_batch_append(
             meta.file_len = offset_acc;
         }
     }
+    // Subscribers must not see a record ahead of the durable replay watermark.
     current_sequence_id.store(current_seq, Ordering::SeqCst);
     for reply in replies {
         match reply {
@@ -10689,12 +10746,16 @@ fn execute_batch_append(
                 response_tx,
                 record,
             } => {
+                let _ = broadcast_tx.send(record.clone());
                 let _ = response_tx.send(Ok(record));
             }
             PendingReply::Batch {
                 response_tx,
                 records,
             } => {
+                for record in &records {
+                    let _ = broadcast_tx.send(record.clone());
+                }
                 let _ = response_tx.send(Ok(records));
             }
             PendingReply::DropStream { response_tx } => {
@@ -11152,6 +11213,10 @@ impl StorageEngine {
         self.max_scan_results = val;
     }
 
+    pub(crate) fn max_scan_results(&self) -> usize {
+        self.max_scan_results
+    }
+
     pub fn active_handles_count(&self) -> usize {
         self.file_handles.read().unwrap().len()
     }
@@ -11209,7 +11274,7 @@ impl StorageEngine {
                 && path.extension().and_then(|s| s.to_str()) == Some("liven")
                 && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
                 && let Ok(segment_id) = stem.parse::<u64>()
-                && segment_id != active_id
+                && inactive_at(segment_id, active_id)
             {
                 segments.push((segment_id, path));
             }
@@ -11546,6 +11611,114 @@ impl StorageEngine {
         self.current_sequence_id
             .load(Ordering::SeqCst)
             .saturating_sub(1)
+    }
+
+    fn pin_durable_replay(
+        &self,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<std::sync::RwLockReadGuard<'_, ()>> {
+        if cancel.is_none() {
+            return Some(self.backup_lock.read().unwrap());
+        }
+        while !scan_cancelled(cancel) {
+            match self.backup_lock.try_read() {
+                Ok(pin) => return Some(pin),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => panic!("failed to acquire replay backup pin: {err}"),
+            }
+        }
+        None
+    }
+
+    /// Replay committed durable frames with sequence strictly greater than
+    /// `after_seq` through `target_seq`, in sequence order, passing each
+    /// decoded record to `visit`. Used by sequence-based subscription replay.
+    ///
+    /// Returns a clear `Subscription` error when retention or compaction has
+    /// removed a frame required to cover the requested range. Cancellation
+    /// stops the replay early without reporting the unread tail as a gap.
+    pub(crate) fn replay_durable_after(
+        &self,
+        after_seq: u64,
+        target_seq: u64,
+        stream_filter: Option<&str>,
+        cancel: Option<&AtomicBool>,
+        mut visit: impl FnMut(Record) -> crate::error::Result<()>,
+    ) -> crate::error::Result<()> {
+        if target_seq <= after_seq {
+            return Ok(());
+        }
+        // Pin the input files. Compaction can rename its output before it
+        // takes the write lock, but publishes its metadata under that lock.
+        let Some(_backup) = self.pin_durable_replay(cancel) else {
+            return Ok(());
+        };
+        let reader = log_reader::LogReader::open_filtered(
+            &self.data_dir,
+            after_seq,
+            target_seq,
+            self.cipher.clone(),
+            cancel,
+            |id| {
+                id < COMPACTION_ID_BASE
+                    || id <= self.max_segment_id
+                    || self.history_segments.read().unwrap().contains_key(&id)
+            },
+        );
+        if scan_cancelled(cancel) {
+            return Ok(());
+        }
+        let Some(mut reader) = reader? else {
+            return Ok(());
+        };
+        let mut last_seen = after_seq;
+        while last_seen < target_seq {
+            let step = reader.next_with_cancel(cancel);
+            if scan_cancelled(cancel) {
+                return Ok(());
+            }
+            match step? {
+                log_reader::LogReadStep::Frame(frame) => {
+                    last_seen = frame.seq_id;
+                    if frame.shredded || frame.flags & FLAG_STREAM_DROP != 0 {
+                        continue;
+                    }
+                    if let Some(stream) = stream_filter
+                        && let Some(parsed) = frame.parsed.as_ref()
+                        && (!parsed.namespace.is_empty() || parsed.stream_name != stream)
+                    {
+                        continue;
+                    }
+                    let record = decode_frame_payload(
+                        self.cipher.as_deref(),
+                        &frame.payload,
+                        frame.crc32,
+                        frame.segment_id,
+                        frame.file_offset,
+                        frame.seq_id,
+                        frame.timestamp,
+                        frame.type_tag,
+                        frame.flags,
+                    )?;
+                    visit(record)?;
+                }
+                log_reader::LogReadStep::Gap(gap) => {
+                    return Err(LivenError::Subscription(format!(
+                        "requested subscription history after sequence {after_seq} is no longer available: retention or compaction removed required frames after sequence {} (next available sequence is {})",
+                        gap.after_seq, gap.next_seq
+                    )));
+                }
+                log_reader::LogReadStep::End => break,
+            }
+        }
+        if last_seen < target_seq {
+            return Err(LivenError::Subscription(format!(
+                "requested subscription history after sequence {after_seq} through sequence {target_seq} is no longer available: retention or compaction removed required frames (history ends at sequence {last_seen})"
+            )));
+        }
+        Ok(())
     }
 
     pub(crate) fn integrity_ref(&self) -> Option<&Arc<Integrity>> {
@@ -13047,6 +13220,69 @@ mod stream_registry_tests {
         e.append("old", "k", DataValue::Int(2), false).unwrap();
     }
 
+    #[test]
+    fn drop_stream_tombstones_a_racing_raw_upsert() {
+        let dir = tempdir().unwrap();
+        let e = Arc::new(snapshot_options(dir.path()).open().unwrap());
+        let timeout = Duration::from_secs(10);
+        let flush = e.active_file.lock().unwrap();
+        let (admitted_tx, admitted_rx) = std::sync::mpsc::channel();
+        let (enqueue_tx, enqueue_rx) = std::sync::mpsc::channel();
+        let writer = e.clone();
+        let upsert = std::thread::spawn(move || {
+            AFTER_ADMISSION.set(Some(Box::new(move || {
+                admitted_tx.send(()).unwrap();
+                enqueue_rx.recv_timeout(timeout).unwrap();
+            })));
+            writer.replace("s", "racing", DataValue::Int(7))
+        });
+        admitted_rx.recv_timeout(timeout).unwrap();
+
+        let other = e.clone();
+        let dropper = std::thread::spawn(move || other.drop_stream("s"));
+        let stripe = e.write_locks.stripe(&[], "s");
+        let start = std::time::Instant::now();
+        while e.write_locks.stripes[stripe].try_lock().is_ok() {
+            assert!(start.elapsed() < timeout, "drop did not take its stripe");
+            std::thread::yield_now();
+        }
+        enqueue_tx.send(()).unwrap();
+
+        // Keep the upsert uncommitted until drop has queued its drain fence.
+        let start = std::time::Instant::now();
+        while e.pending_flush_entries.load(Ordering::SeqCst) < 2 {
+            assert!(
+                !dropper.is_finished(),
+                "drop finished before the upsert committed"
+            );
+            assert!(
+                start.elapsed() < timeout,
+                "drop did not queue behind the upsert"
+            );
+            std::thread::yield_now();
+        }
+        drop(flush);
+        let upsert = upsert.join().unwrap().unwrap();
+        assert_eq!(dropper.join().unwrap().unwrap(), 1);
+        assert!(e.get("s", "racing").unwrap().is_none());
+        assert!(!e.stream_exists_ns(&[], "s"));
+
+        let mut seen = Vec::new();
+        e.replay_durable_after(0, e.last_sequence_id(), None, None, |record| {
+            seen.push(record);
+            Ok(())
+        })
+        .unwrap();
+        let [written, tombstone] = seen.as_slice() else {
+            panic!("expected an upsert and a tombstone, got {seen:?}");
+        };
+        assert_eq!(written.sequence_id, upsert.sequence_id);
+        assert_eq!(written.value, DataValue::Int(7));
+        assert_eq!(tombstone.sequence_id, upsert.sequence_id + 1);
+        assert_eq!(tombstone.key, upsert.key);
+        assert_eq!(tombstone.flags, FLAG_TOMBSTONE);
+    }
+
     pub(super) fn before_enqueue() {
         if let Some(check) = AFTER_ADMISSION.take() {
             check();
@@ -13403,5 +13639,145 @@ mod stream_registry_tests {
             .unwrap();
         assert!(e.stream_exists_ns(&a, "shared"));
         assert!(!e.stream_exists_ns(&b, "shared"));
+    }
+}
+
+#[cfg(test)]
+mod durable_replay_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn open(dir: &Path) -> StorageEngine {
+        StorageOptions::new(dir)
+            .snapshot_interval_secs(0)
+            .shutdown_snapshot(false)
+            .open()
+            .unwrap()
+    }
+
+    #[test]
+    fn durable_replay_cancels_while_waiting_for_the_backup_pin() {
+        let dir = tempdir().unwrap();
+        let e = open(dir.path());
+        let end = e
+            .append("s", "k", DataValue::Null, false)
+            .unwrap()
+            .sequence_id;
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let exclusive = e.backup_lock.write().unwrap();
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let (engine, cancel_flag) = (&e, &cancel);
+            scope.spawn(move || {
+                started_tx.send(()).unwrap();
+                let result = engine.replay_durable_after(0, end, None, Some(cancel_flag), |_| {
+                    panic!("a cancelled replay must not deliver a record")
+                });
+                done_tx.send(result).unwrap();
+            });
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let early = done_rx.recv_timeout(Duration::from_millis(30));
+            cancel.store(true, Ordering::Relaxed);
+            let cancelled = done_rx.recv_timeout(Duration::from_secs(2));
+            drop(exclusive);
+            assert!(matches!(
+                early,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            cancelled
+                .expect("replay must stop before the backup pin is released")
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn durable_replay_cancels_mid_scan_without_reporting_a_gap() {
+        let dir = tempdir().unwrap();
+        let e = open(dir.path());
+        let first = e.append("s", "first", DataValue::Int(1), false).unwrap();
+        let last = e.append("s", "last", DataValue::Int(2), false).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+
+        e.replay_durable_after(0, last.sequence_id, None, Some(&cancel), |record| {
+            seen.push(record.sequence_id);
+            cancel.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(seen, [first.sequence_id]);
+        assert!(e.backup_lock.try_write().is_ok());
+    }
+
+    #[test]
+    fn ordinary_append_commits_during_durable_replay_without_extending_its_cut() {
+        let dir = tempdir().unwrap();
+        let e = open(dir.path());
+        let first = e.append("s", "first", DataValue::Int(1), false).unwrap();
+        let cut = e.append("s", "cut", DataValue::Int(2), false).unwrap();
+        let mut seen = Vec::new();
+
+        std::thread::scope(|scope| {
+            e.replay_durable_after(0, cut.sequence_id, None, None, |record| {
+                if record.sequence_id == first.sequence_id {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let writer = &e;
+                    scope.spawn(move || {
+                        let result = writer.append("s", "later", DataValue::Int(3), false);
+                        let _ = tx.send(result);
+                    });
+                    let appended = rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("append must finish before replay resumes")
+                        .unwrap();
+                    assert_eq!(appended.sequence_id, cut.sequence_id + 1);
+                }
+                seen.push(record.sequence_id);
+                Ok(())
+            })
+            .unwrap();
+        });
+
+        assert_eq!(seen, [first.sequence_id, cut.sequence_id]);
+        assert_eq!(
+            e.get("s", "later").unwrap().unwrap().value,
+            DataValue::Int(3)
+        );
+    }
+
+    #[test]
+    fn durable_replay_skips_unpublished_compaction_output_before_opening_it() {
+        let dir = tempdir().unwrap();
+        let e = open(dir.path());
+        let record = e.append("s", "live", DataValue::Int(1), false).unwrap();
+        let unpublished = COMPACTION_ID_BASE;
+        assert!(unpublished > e.max_segment_id);
+        assert!(
+            !e.history_segments
+                .read()
+                .unwrap()
+                .contains_key(&unpublished)
+        );
+
+        // A wrong-id header makes any attempt to inspect this unpublished path observable.
+        fs::write(
+            e.segment_path(unpublished),
+            SegmentHeaderV2::new(unpublished + 1).encode(),
+        )
+        .unwrap();
+        assert!(matches!(
+            log_reader::LogReader::open(dir.path(), 0, None),
+            Err(LivenError::SegmentIdMismatch { segment_id, .. }) if segment_id == unpublished
+        ));
+
+        let mut seen = Vec::new();
+        e.replay_durable_after(0, record.sequence_id, None, None, |record| {
+            seen.push(record.sequence_id);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, [record.sequence_id]);
     }
 }

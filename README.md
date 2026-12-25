@@ -314,7 +314,35 @@ let mut stream = client.listen("events").await?;
 while let Some(Ok(record)) = stream.next().await {
     println!("Got: {}", record.key);
 }
+
+// Resume after a sequence id when a subscription was interrupted or lagged.
+// Replays durable frames with sequence_id > last_seq, then streams live.
+let mut resumed = client.listen_after("events", last_seq).await?;
+while let Some(Ok(record)) = resumed.next().await {
+    println!("Resumed: {} seq={}", record.key, record.sequence_id);
+}
 ```
+
+A fresh `.listen()` sends a current-state scan, then matching events after its
+initial cutoff in sequence order. The scan is not an atomic snapshot or a
+history of changes. If disconnected before finishing initialization, start a
+fresh snapshot rather than using a snapshot row as a resume checkpoint.
+
+`from("events").listen(after(N))`, `tail("events", after(N))`, and embedded
+`execute_query_stream_after` replay durable events strictly after `N` before
+switching to live delivery. After a disconnect, use the last event your
+application processed. On broadcast overflow the server terminates the
+subscription and reports a safe cursor, which can include filtered-out records;
+use it only with the same query and visibility rules and after processing the
+preceding output. Delivery is not exactly-once; deduplicate by `sequence_id`
+when reconnecting. A stream name can be followed across drop and recreation:
+key tombstones are ordinary events subject to filtering, not a stream lifecycle
+notification.
+
+Resume fails without sending partial results if required global log history was
+removed by retention or compaction, the cursor is ahead of the log, or matching
+replay output exceeds `limits.max_scan_results`. This is a record-count limit,
+not a byte budget or a bound on the number of frames scanned.
 
 ### Custom configuration
 

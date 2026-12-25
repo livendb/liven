@@ -323,6 +323,17 @@ impl Pipeline {
     pub fn build_listen(self) -> Query {
         Query::Listen {
             pipeline: self.stages,
+            after_sequence: None,
+        }
+    }
+
+    /// Consume the builder and produce a resumable `Query::Listen` that starts
+    /// after `after_sequence` from the durable log instead of replaying a
+    /// snapshot.
+    pub fn build_listen_after(self, after_sequence: u64) -> Query {
+        Query::Listen {
+            pipeline: self.stages,
+            after_sequence: Some(after_sequence),
         }
     }
 

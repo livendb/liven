@@ -1,11 +1,12 @@
 use crate::error::LivenError;
+use crate::security::{AccessPolicy, CAP_READ};
 use crate::storage::StorageEngine;
 use crate::storage::key::IndexKey;
 use crate::types::Query;
 use crate::types::{AggregateStrategy, DataValue, FilterExpr, Op, PipelineStage, Record};
 use futures_util::stream::{self, Stream};
 use rayon::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
@@ -188,9 +189,10 @@ fn collect_streams_for_query(query: &Query, out: &mut Vec<String>) {
         | Query::Forget { stream_name, .. }
         | Query::Empty { stream_name }
         | Query::Drop { stream_name } => push_unique_stream(out, stream_name),
-        Query::Pipeline(stages) | Query::Listen { pipeline: stages } => {
-            collect_streams_for_stages(stages, out)
-        }
+        Query::Pipeline(stages)
+        | Query::Listen {
+            pipeline: stages, ..
+        } => collect_streams_for_stages(stages, out),
         Query::PipelineUpdate { pipeline, .. } | Query::PipelineDelete { pipeline } => {
             collect_streams_for_stages(pipeline, out)
         }
@@ -281,7 +283,7 @@ pub fn authorize_query(
             };
             authorize_pipeline(stages, required, access)
         }
-        Query::Listen { pipeline } => {
+        Query::Listen { pipeline, .. } => {
             let required = if pipeline
                 .iter()
                 .any(|s| matches!(s, PipelineStage::Delete | PipelineStage::Trash))
@@ -311,18 +313,7 @@ pub fn authorize_query(
     }
 }
 
-fn tail_stream_name(query_str: &str) -> Option<&str> {
-    let q = query_str.trim();
-    if q.starts_with("tail(\"") && q.ends_with("\")") {
-        return Some(&q["tail(\"".len()..q.len() - "\")".len()]);
-    }
-    if q.starts_with("tail('") && q.ends_with("')") {
-        return Some(&q["tail('".len()..q.len() - "')".len()]);
-    }
-    None
-}
-
-/// Authorize a raw query string (including `tail("...")` and `.listen()`).
+/// Authorize a raw query string (including `tail("..."[, after(N)])` and `.listen()`).
 pub fn authorize_query_str(
     query_str: &str,
     access: &crate::security::AccessPolicy,
@@ -330,8 +321,11 @@ pub fn authorize_query_str(
     if access.is_admin() {
         return Ok(());
     }
-    if let Some(stream) = tail_stream_name(query_str) {
-        return authorize_stream_access(stream, crate::security::CAP_READ, access);
+    if let Some(tail) = crate::parser::parse_tail_query(query_str) {
+        return match tail {
+            Ok(tail) => authorize_stream_access(&tail.stream_name, CAP_READ, access),
+            Err(_) => Err(LivenError::InsufficientCapabilities),
+        };
     }
     match crate::parser::parse_query(query_str) {
         Ok(query) => authorize_query(&query, access),
@@ -1173,7 +1167,10 @@ pub fn execute_explain(engine: &StorageEngine, query: &Query) -> Vec<Record> {
     let total_keys = engine.skipmap.len();
 
     match query {
-        Query::Pipeline(stages) | Query::Listen { pipeline: stages } => {
+        Query::Pipeline(stages)
+        | Query::Listen {
+            pipeline: stages, ..
+        } => {
             let has_key_equality = stages
                 .iter()
                 .any(|s| matches!(s, PipelineStage::Get { .. }))
@@ -2345,23 +2342,7 @@ fn execute_query_visible(
             }])
         }
         Query::Drop { stream_name } => {
-            let _guard = engine.lock_stream_writes(&[], stream_name);
-            if !engine.stream_exists_ns(&[], stream_name) {
-                return Err(LivenError::Query(format!(
-                    "Stream '{}' does not exist",
-                    stream_name
-                )));
-            }
-            let keys = engine.list_keys(stream_name);
-            let affected_rows = keys.len();
-            if !keys.is_empty() {
-                let _ = engine.append_tombstone_batch(stream_name, &keys)?;
-            }
-            // Persist the stream drop so recovery does not re-register the
-            // stream from its historical frames.
-            engine.append_drop_marker_ns(&[], stream_name)?;
-            // The flusher removes the registration when the drop commits.
-            engine.memory_indexes.forget_stream(&[], stream_name);
+            let affected_rows = engine.drop_stream(stream_name)?;
             let timestamp = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -2679,9 +2660,15 @@ fn execute_query_visible(
             }])
         }
         Query::Explain { inner_query } => Ok(execute_explain(engine, inner_query)),
-        Query::Listen { pipeline } => {
-            replay_live_pipeline(engine, pipeline, visibility, &[], cancel)
-        }
+        Query::Listen {
+            pipeline,
+            after_sequence,
+        } => match after_sequence {
+            Some(after) => {
+                replay_durable_pipeline_records(engine, pipeline, visibility, &[], *after, cancel)
+            }
+            None => replay_live_pipeline(engine, pipeline, visibility, &[], cancel),
+        },
     }
 }
 
@@ -2690,26 +2677,28 @@ pub fn execute_query_historical(engine: &StorageEngine, stages: &[PipelineStage]
     try_execute_query_historical_visible(engine, stages, |_| true, None).unwrap_or_default()
 }
 
-fn live_record_visible(record: &Record, access: Option<&crate::security::AccessPolicy>) -> bool {
+fn live_record_visible(record: &Record, access: Option<&AccessPolicy>) -> bool {
     record.namespace.is_empty()
-        && access.is_none_or(|a| a.allows_stream(&record.stream_name, crate::security::CAP_READ))
+        && access.is_none_or(|a| a.allows_stream(&record.stream_name, CAP_READ))
 }
 
-pub(crate) fn replay_live_pipeline(
+fn record_allowed(record: &Record, access: Option<&AccessPolicy>, allowed_tags: &[u32]) -> bool {
+    live_record_visible(record, access)
+        && (allowed_tags.is_empty() || allowed_tags.contains(&(record.type_tag as u32)))
+}
+
+fn validate_live_subscription(
     engine: &StorageEngine,
     stages: &[PipelineStage],
-    access: Option<&crate::security::AccessPolicy>,
-    allowed_tags: &[u32],
-    cancel: Option<&AtomicBool>,
-) -> crate::error::Result<Vec<Record>> {
+    access: Option<&AccessPolicy>,
+    snapshot: bool,
+) -> crate::error::Result<()> {
     validate_live_pipeline(stages)?;
     if let Some(access) = access {
-        authorize_pipeline(stages, crate::security::CAP_READ, access)?;
+        authorize_pipeline(stages, CAP_READ, access)?;
     }
-    if cancel_requested(cancel) {
-        return Ok(Vec::new());
-    }
-    if let Some(PipelineStage::From { stream_name }) = stages.first()
+    if snapshot
+        && let Some(PipelineStage::From { stream_name }) = stages.first()
         && !engine.stream_exists_ns(&[], stream_name)
     {
         return Err(LivenError::Query(format!(
@@ -2717,15 +2706,383 @@ pub(crate) fn replay_live_pipeline(
             stream_name
         )));
     }
-    try_execute_query_historical_visible(
+    Ok(())
+}
+
+fn scan_live_snapshot(
+    engine: &StorageEngine,
+    stages: &[PipelineStage],
+    access: Option<&AccessPolicy>,
+    allowed_tags: &[u32],
+    through_sequence: u64,
+    cancel: Option<&AtomicBool>,
+) -> crate::error::Result<Vec<Record>> {
+    if cancel_requested(cancel) {
+        return Ok(Vec::new());
+    }
+    let mut records = match stages.first() {
+        Some(PipelineStage::From { stream_name }) => {
+            engine.scan_live_stream_with_cancel(stream_name, usize::MAX, cancel)?
+        }
+        _ => {
+            let limit = engine.max_scan_results();
+            let mut records = Vec::new();
+            for stream in engine.list_streams() {
+                if cancel_requested(cancel) {
+                    return Ok(Vec::new());
+                }
+                if access.is_some_and(|policy| !policy.allows_stream(&stream, CAP_READ)) {
+                    continue;
+                }
+                let remaining = limit - records.len();
+                let mut rows = engine.scan_live_stream_with_cancel(&stream, remaining, cancel)?;
+                if rows.len() == remaining {
+                    return Err(LivenError::Query(format!(
+                        "Scan result limit reached ({limit} records) for subscription snapshot"
+                    )));
+                }
+                records.append(&mut rows);
+            }
+            records.sort_unstable_by_key(|record| record.sequence_id);
+            records
+        }
+    };
+    // Anything newer belongs to the receiver, even if the scan already saw it.
+    // Otherwise a newer snapshot row could hide an unseen update or tombstone.
+    records
+        .retain(|r| r.sequence_id <= through_sequence && record_allowed(r, access, allowed_tags));
+    try_apply_pipeline_stages_to_vec_inner(&mut records, engine, stages, cancel)?;
+    if cancel_requested(cancel) {
+        return Ok(Vec::new());
+    }
+    Ok(records)
+}
+
+pub(crate) fn replay_live_pipeline(
+    engine: &StorageEngine,
+    stages: &[PipelineStage],
+    access: Option<&AccessPolicy>,
+    allowed_tags: &[u32],
+    cancel: Option<&AtomicBool>,
+) -> crate::error::Result<Vec<Record>> {
+    validate_live_subscription(engine, stages, access, true)?;
+    scan_live_snapshot(engine, stages, access, allowed_tags, u64::MAX, cancel)
+}
+
+fn replay_durable_pipeline_records(
+    engine: &StorageEngine,
+    stages: &[PipelineStage],
+    access: Option<&AccessPolicy>,
+    allowed_tags: &[u32],
+    after_sequence: u64,
+    cancel: Option<&AtomicBool>,
+) -> crate::error::Result<Vec<Record>> {
+    validate_live_subscription(engine, stages, access, false)?;
+    let spec = SubscriptionSpec::pipeline(stages.to_vec(), access.cloned(), allowed_tags.to_vec());
+    collect_durable_subscription_records(
         engine,
-        stages,
-        |record| {
-            live_record_visible(record, access)
-                && (allowed_tags.is_empty() || allowed_tags.contains(&(record.type_tag as u32)))
-        },
+        &spec,
+        after_sequence,
+        engine.last_sequence_id(),
         cancel,
     )
+}
+
+fn collect_durable_subscription_records(
+    engine: &StorageEngine,
+    spec: &SubscriptionSpec,
+    after_sequence: u64,
+    target: u64,
+    cancel: Option<&AtomicBool>,
+) -> crate::error::Result<Vec<Record>> {
+    if cancel_requested(cancel) {
+        return Err(LivenError::Subscription("subscription cancelled".into()));
+    }
+    if after_sequence > target {
+        return Err(LivenError::Subscription(format!(
+            "subscription resume sequence {after_sequence} is ahead of current sequence {target}"
+        )));
+    }
+    let limit = engine.max_scan_results();
+    let mut records = Vec::new();
+    engine.replay_durable_after(
+        after_sequence,
+        target,
+        spec.prefilter_stream(),
+        cancel,
+        |record| {
+            let mut out = spec.process_record(engine, record)?;
+            if out.len() > limit - records.len() {
+                return Err(LivenError::Subscription(format!(
+                    "subscription replay after sequence {after_sequence} exceeds max_scan_results ({limit} records); no replay was delivered"
+                )));
+            }
+            records.append(&mut out);
+            Ok(())
+        },
+    )?;
+    if cancel_requested(cancel) {
+        return Err(LivenError::Subscription("subscription cancelled".into()));
+    }
+    Ok(records)
+}
+
+#[derive(Clone)]
+enum SubscriptionFilter {
+    Pipeline(Vec<PipelineStage>),
+    #[cfg(feature = "server")]
+    Tail {
+        stream_name: String,
+    },
+}
+
+struct SubscriptionSpec {
+    filter: SubscriptionFilter,
+    visibility: Option<AccessPolicy>,
+    allowed_tags: Vec<u32>,
+}
+
+impl SubscriptionSpec {
+    fn pipeline(
+        stages: Vec<PipelineStage>,
+        visibility: Option<AccessPolicy>,
+        allowed_tags: Vec<u32>,
+    ) -> Self {
+        Self {
+            filter: SubscriptionFilter::Pipeline(stages),
+            visibility,
+            allowed_tags,
+        }
+    }
+
+    #[cfg(feature = "server")]
+    fn tail(stream_name: String, visibility: Option<AccessPolicy>, allowed_tags: Vec<u32>) -> Self {
+        Self {
+            filter: SubscriptionFilter::Tail { stream_name },
+            visibility,
+            allowed_tags,
+        }
+    }
+
+    fn prefilter_stream(&self) -> Option<&str> {
+        match &self.filter {
+            SubscriptionFilter::Pipeline(stages) => match stages.first() {
+                Some(PipelineStage::From { stream_name }) => Some(stream_name.as_str()),
+                _ => None,
+            },
+            #[cfg(feature = "server")]
+            SubscriptionFilter::Tail { stream_name } if stream_name != "*" => {
+                Some(stream_name.as_str())
+            }
+            #[cfg(feature = "server")]
+            SubscriptionFilter::Tail { .. } => None,
+        }
+    }
+
+    fn process_record(
+        &self,
+        engine: &StorageEngine,
+        record: Record,
+    ) -> crate::error::Result<Vec<Record>> {
+        if !record_allowed(&record, self.visibility.as_ref(), &self.allowed_tags) {
+            return Ok(Vec::new());
+        }
+        match &self.filter {
+            #[cfg(feature = "server")]
+            SubscriptionFilter::Tail { stream_name } => {
+                if stream_name == "*" || record.stream_name == *stream_name {
+                    Ok(vec![record])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            SubscriptionFilter::Pipeline(stages) => {
+                let mut records = vec![record];
+                try_apply_pipeline_stages_to_vec(&mut records, engine, stages)?;
+                Ok(records)
+            }
+        }
+    }
+}
+
+pub(crate) struct PreparedSubscription {
+    historical: Vec<Record>,
+    live: LiveSubscription,
+}
+
+impl PreparedSubscription {
+    #[cfg(feature = "server")]
+    pub(crate) fn into_parts(self) -> (Vec<Record>, LiveSubscription) {
+        (self.historical, self.live)
+    }
+
+    pub(crate) fn into_stream(self) -> impl Stream<Item = crate::error::Result<Record>> {
+        build_prepared_stream(self.historical, self.live)
+    }
+}
+
+pub(crate) struct LiveSubscription {
+    engine: Arc<StorageEngine>,
+    spec: SubscriptionSpec,
+    rx: Option<tokio::sync::broadcast::Receiver<Record>>,
+    pending: VecDeque<Record>,
+    cursor: u64,
+    finished: bool,
+}
+
+impl LiveSubscription {
+    fn from_resume(
+        engine: Arc<StorageEngine>,
+        spec: SubscriptionSpec,
+        rx: tokio::sync::broadcast::Receiver<Record>,
+        cursor: u64,
+    ) -> Self {
+        Self {
+            engine,
+            spec,
+            rx: Some(rx),
+            pending: VecDeque::new(),
+            cursor,
+            finished: false,
+        }
+    }
+
+    fn finish_with(&mut self) {
+        self.finished = true;
+        self.rx = None;
+        self.pending.clear();
+    }
+
+    fn accept_live_record(&mut self, record: Record) -> crate::error::Result<()> {
+        let seq = record.sequence_id;
+        if seq <= self.cursor {
+            return Ok(());
+        }
+        let outputs = self.spec.process_record(&self.engine, record)?;
+        self.cursor = self.cursor.max(seq);
+        self.pending.extend(outputs);
+        Ok(())
+    }
+
+    fn lagged_error(&self, missed: u64) -> LivenError {
+        LivenError::Subscription(format!(
+            "subscriber lagged by {missed} event(s); missed events after sequence {}; resume with after({}) (records after that sequence may be replayed again; delivery is not exactly-once)",
+            self.cursor, self.cursor
+        ))
+    }
+
+    pub(crate) async fn next(&mut self) -> Option<crate::error::Result<Record>> {
+        loop {
+            if self.finished {
+                return None;
+            }
+            if let Some(record) = self.pending.pop_front() {
+                return Some(Ok(record));
+            }
+
+            let Some(rx) = self.rx.as_mut() else {
+                self.finish_with();
+                return None;
+            };
+            match rx.recv().await {
+                Ok(record) => {
+                    if let Err(error) = self.accept_live_record(record) {
+                        self.finish_with();
+                        return Some(Err(error));
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                    let error = self.lagged_error(missed);
+                    self.finish_with();
+                    return Some(Err(error));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    self.finish_with();
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+fn build_prepared_stream(
+    historical: Vec<Record>,
+    live: LiveSubscription,
+) -> impl Stream<Item = crate::error::Result<Record>> {
+    let state = Some((historical.into_iter(), live));
+    stream::unfold(state, |state| async move {
+        let (mut historical, mut live) = state?;
+        if let Some(record) = historical.next() {
+            return Some((Ok(record), Some((historical, live))));
+        }
+        let item = live.next().await?;
+        Some((item, Some((historical, live))))
+    })
+}
+
+pub(crate) fn prepare_pipeline_subscription(
+    engine: Arc<StorageEngine>,
+    stages: Vec<PipelineStage>,
+    visibility: Option<AccessPolicy>,
+    allowed_tags: Vec<u32>,
+    after_sequence: Option<u64>,
+    cancel: Option<&AtomicBool>,
+) -> crate::error::Result<PreparedSubscription> {
+    validate_live_subscription(
+        &engine,
+        &stages,
+        visibility.as_ref(),
+        after_sequence.is_none(),
+    )?;
+    if cancel_requested(cancel) {
+        return Err(LivenError::Subscription("subscription cancelled".into()));
+    }
+    let rx = engine.subscribe();
+    let start_seq = engine.last_sequence_id();
+    let spec = SubscriptionSpec::pipeline(stages.clone(), visibility, allowed_tags);
+    let historical = match after_sequence {
+        Some(after) => {
+            collect_durable_subscription_records(&engine, &spec, after, start_seq, cancel)?
+        }
+        None => scan_live_snapshot(
+            &engine,
+            &stages,
+            spec.visibility.as_ref(),
+            &spec.allowed_tags,
+            start_seq,
+            cancel,
+        )?,
+    };
+    if cancel_requested(cancel) {
+        return Err(LivenError::Subscription("subscription cancelled".into()));
+    }
+    let live = LiveSubscription::from_resume(engine, spec, rx, start_seq);
+    Ok(PreparedSubscription { historical, live })
+}
+
+#[cfg(feature = "server")]
+pub(crate) fn prepare_tail_subscription(
+    engine: Arc<StorageEngine>,
+    stream_name: String,
+    after_sequence: Option<u64>,
+    visibility: Option<AccessPolicy>,
+    allowed_tags: Vec<u32>,
+    cancel: Option<&AtomicBool>,
+) -> crate::error::Result<PreparedSubscription> {
+    if cancel_requested(cancel) {
+        return Err(LivenError::Subscription("subscription cancelled".into()));
+    }
+    let spec = SubscriptionSpec::tail(stream_name, visibility, allowed_tags);
+    let rx = engine.subscribe();
+    let start_seq = engine.last_sequence_id();
+    let historical = match after_sequence {
+        Some(after) => {
+            collect_durable_subscription_records(&engine, &spec, after, start_seq, cancel)?
+        }
+        None => Vec::new(),
+    };
+    let live = LiveSubscription::from_resume(engine, spec, rx, start_seq);
+    Ok(PreparedSubscription { historical, live })
 }
 
 fn try_execute_query_historical_visible(
@@ -3482,92 +3839,92 @@ pub(crate) fn validate_live_pipeline(stages: &[PipelineStage]) -> crate::error::
 }
 
 /// Subscribe to a default-namespace pipeline of `from`, `filter`, `get` and `map`.
-/// Setup and synchronous historical replay fail before receiver registration.
-/// A live execution error is the final item and releases the receiver immediately.
-/// Replay and registration are not atomic; lagged broadcast events can be missed.
+///
+/// The broadcast receiver is opened before the historical snapshot scan, then
+/// buffered writes that commit during the scan are drained after the snapshot.
+/// This makes the replay-to-live transition gap-free when the broadcast buffer
+/// does not overflow. The initial rows are a live-state scan, not an atomic
+/// snapshot or a replay of historical changes. Do not checkpoint a partially
+/// consumed snapshot using its row sequences. A live execution error or
+/// broadcast lag is the final item and releases the receiver immediately.
 pub fn execute_query_stream(
     engine: Arc<StorageEngine>,
     stages: Vec<PipelineStage>,
 ) -> crate::error::Result<impl Stream<Item = crate::error::Result<Record>>> {
-    let historical = replay_live_pipeline(&engine, &stages, None, &[], None)?;
-    let rx = engine.subscribe();
-    Ok(build_query_stream(engine, stages, None, historical, rx))
+    let prepared = prepare_pipeline_subscription(engine, stages, None, Vec::new(), None, None)?;
+    Ok(prepared.into_stream())
+}
+
+/// Subscribe to the durable event log strictly after `after_sequence`, then
+/// continue with live events. No historical snapshot is replayed. The durable
+/// sequence range must still be retained and the matching results must fit
+/// `max_scan_results`; otherwise setup fails without registering a receiver.
+/// Resume from the last processed event using the same filters and visibility.
+pub fn execute_query_stream_after(
+    engine: Arc<StorageEngine>,
+    stages: Vec<PipelineStage>,
+    after_sequence: u64,
+) -> crate::error::Result<impl Stream<Item = crate::error::Result<Record>>> {
+    let prepared = prepare_pipeline_subscription(
+        engine,
+        stages,
+        None,
+        Vec::new(),
+        Some(after_sequence),
+        None,
+    )?;
+    Ok(prepared.into_stream())
 }
 
 /// Live-streaming pipeline query scoped to the caller's access policy.
 ///
-/// Historical replay runs on the blocking pool so a cancelled transport task
-/// can stop waiting for it. The live subscription is still opened only after
-/// the replay is collected, preserving the synchronous path's ordering.
+/// Subscription setup and historical replay run on the blocking pool so a
+/// cancelled transport task can stop waiting for them. The broadcast receiver
+/// is opened before the replay scan, preserving gap-free transition ordering.
 #[cfg(feature = "server")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_query_stream_for_access(
     engine: Arc<StorageEngine>,
     stages: Vec<PipelineStage>,
-    access: crate::security::AccessPolicy,
+    access: AccessPolicy,
     permits: Vec<tokio::sync::OwnedSemaphorePermit>,
     cancel: Arc<AtomicBool>,
+    after_sequence: Option<u64>,
 ) -> crate::error::Result<impl Stream<Item = crate::error::Result<Record>>> {
     validate_live_pipeline(&stages)?;
     let history_engine = engine.clone();
     let history_stages = stages.clone();
     let history_access = access.clone();
-    let historical = tokio::task::spawn_blocking(move || {
+    let prepared = tokio::task::spawn_blocking(move || {
         let _permits = permits;
         let _probe = BlockingProbeGuard::new();
         let _ctx = EngineBlockingGuard::enter();
-        replay_live_pipeline(
-            &history_engine,
-            &history_stages,
-            Some(&history_access),
-            &[],
+        prepare_pipeline_subscription(
+            history_engine,
+            history_stages,
+            Some(history_access),
+            Vec::new(),
+            after_sequence,
             Some(cancel.as_ref()),
         )
     })
     .await
     .map_err(|e| LivenError::Internal(format!("Historical replay task failed: {e}")))??;
-    let rx = engine.subscribe();
-    Ok(build_query_stream(
-        engine,
-        stages,
-        Some(access),
-        historical,
-        rx,
-    ))
+    Ok(prepared.into_stream())
 }
 
+// Kept for executor unit tests that inject non-standard stages directly.
+#[cfg(test)]
 fn build_query_stream(
     engine: Arc<StorageEngine>,
     stages: Vec<PipelineStage>,
-    visibility: Option<crate::security::AccessPolicy>,
+    visibility: Option<AccessPolicy>,
     historical: Vec<Record>,
     rx: tokio::sync::broadcast::Receiver<Record>,
 ) -> impl Stream<Item = crate::error::Result<Record>> {
-    // Keep the receiver in the continuation, not the closure: returning None
-    // as the next state drops it before the caller observes the terminal error.
-    let state = (rx, historical.into_iter(), engine, stages, visibility);
-    stream::unfold(Some(state), |state| async move {
-        let (mut rx, mut pending, engine, stages, visibility) = state?;
-        loop {
-            if let Some(record) = pending.next() {
-                return Some((Ok(record), Some((rx, pending, engine, stages, visibility))));
-            }
-            drop(pending);
-            let record = loop {
-                match rx.recv().await {
-                    Ok(record) if live_record_visible(&record, visibility.as_ref()) => {
-                        break record;
-                    }
-                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(_) => return None,
-                }
-            };
-            let mut records = vec![record];
-            if let Err(error) = try_apply_pipeline_stages_to_vec(&mut records, &engine, &stages) {
-                return Some((Err(error), None));
-            }
-            pending = records.into_iter();
-        }
-    })
+    let spec = SubscriptionSpec::pipeline(stages, visibility, Vec::new());
+    let live = LiveSubscription::from_resume(engine, spec, rx, 0);
+    build_prepared_stream(historical, live)
 }
 
 /// Run long, blocking work from a query without stalling an async worker:
@@ -3953,6 +4310,90 @@ mod live_stream_tests {
     use crate::storage::StorageOptions;
     use futures_util::StreamExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn snapshot_cut_does_not_hide_buffered_same_key_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(StorageEngine::new(dir.path(), 1024 * 1024).unwrap());
+        engine.append("s", "k", DataValue::UInt(0), false).unwrap();
+        let rx = engine.subscribe();
+        let cut = engine.last_sequence_id();
+        let stages = vec![PipelineStage::From {
+            stream_name: "s".into(),
+        }];
+
+        execute_query(
+            &engine,
+            &Query::Update {
+                stream_name: "s".into(),
+                key: "k".into(),
+                value: serde_json::json!(1),
+            },
+        )
+        .unwrap();
+        let updated = engine.get("s", "k").unwrap().unwrap();
+        let upserted = engine.replace("s", "k", DataValue::UInt(2)).unwrap();
+        let deleted = engine.append("s", "k", DataValue::Null, true).unwrap();
+        let reinserted = engine.append("s", "k", DataValue::UInt(3), false).unwrap();
+        assert_eq!(engine.drop_stream("s").unwrap(), 1);
+        let dropped_key_sequence = engine.last_sequence_id() - 1;
+        let recreated = engine.append("s", "k", DataValue::UInt(4), false).unwrap();
+
+        let snapshot = scan_live_snapshot(&engine, &stages, None, &[], cut, None).unwrap();
+        assert!(
+            snapshot.is_empty(),
+            "newer rows must come from the broadcast queue"
+        );
+        let spec = SubscriptionSpec::pipeline(stages, None, Vec::new());
+        let mut live = LiveSubscription::from_resume(engine, spec, rx, cut);
+        for (seq, tombstone) in [
+            (updated.sequence_id, false),
+            (upserted.sequence_id, false),
+            (deleted.sequence_id, true),
+            (reinserted.sequence_id, false),
+            (dropped_key_sequence, true),
+            (recreated.sequence_id, false),
+        ] {
+            let record = tokio::time::timeout(std::time::Duration::from_secs(2), live.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.sequence_id, seq);
+            assert_eq!(
+                record.flags & crate::storage::FLAG_TOMBSTONE != 0,
+                tombstone
+            );
+        }
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn fresh_tail_first_overflow_uses_its_initial_cutoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            StorageOptions::new(dir.path())
+                .broadcast_capacity(2)
+                .open()
+                .unwrap(),
+        );
+        let initial = engine
+            .append("s", "initial", DataValue::Null, false)
+            .unwrap();
+        let prepared =
+            prepare_tail_subscription(engine.clone(), "s".into(), None, None, vec![], None)
+                .unwrap();
+        for key in ["a", "b", "c"] {
+            engine.append("s", key, DataValue::Null, false).unwrap();
+        }
+        let mut stream = Box::pin(prepared.into_stream());
+        let error = stream.next().await.unwrap().unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("after({})", initial.sequence_id)),
+            "{error}"
+        );
+        assert!(stream.next().await.is_none());
+    }
 
     fn arm_read_counter(counter: Arc<AtomicUsize>) {
         crate::storage::set_read_test_hook(move || {

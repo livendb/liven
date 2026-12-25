@@ -113,6 +113,11 @@ fn every_query_variant_round_trips() {
         },
         Query::Listen {
             pipeline: pipeline.clone(),
+            after_sequence: None,
+        },
+        Query::Listen {
+            pipeline: pipeline.clone(),
+            after_sequence: Some(42),
         },
         Query::Explain {
             inner_query: Box::new(Query::Pipeline(pipeline)),

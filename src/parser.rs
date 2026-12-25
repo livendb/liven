@@ -98,6 +98,137 @@ fn split_pipeline_stages(input: &str) -> Vec<&str> {
     parts
 }
 
+/// Parsed `tail("stream"[, after(N)])` subscription form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TailQuery {
+    pub(crate) stream_name: String,
+    pub(crate) after_sequence: Option<u64>,
+}
+
+fn parse_after_sequence_arg(input: &str) -> Result<u64, String> {
+    let trimmed = input.trim();
+    let rest = trimmed
+        .strip_prefix("after")
+        .ok_or_else(|| "expected after(<sequence>)".to_string())?;
+    let rest = rest.trim_start();
+    let inner = rest
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .ok_or_else(|| "expected after(<sequence>)".to_string())?;
+    let digits = inner.trim();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("after(...) requires a non-negative integer sequence".to_string());
+    }
+    digits
+        .parse::<u64>()
+        .map_err(|_| "after(...) sequence is out of range".to_string())
+}
+
+fn split_tail_args(inner: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, c) in inner.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                args.push(inner[start..i].trim().to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    args.push(inner[start..].trim().to_string());
+    args
+}
+
+fn parse_tail_stream_literal(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.starts_with('"') {
+        let (remaining, value) = parse_string_literal(trimmed)
+            .map_err(|_| "expected a quoted stream name".to_string())?;
+        if !remaining.trim().is_empty() {
+            return Err("unexpected text after stream name".to_string());
+        }
+        return Ok(value);
+    }
+    if !trimmed.starts_with('\'') || !trimmed.ends_with('\'') || trimmed.len() < 2 {
+        return Err("expected a quoted stream name".to_string());
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let mut value = String::new();
+    let mut escaped = false;
+    for c in inner.chars() {
+        if escaped {
+            value.push(c);
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else {
+            value.push(c);
+        }
+    }
+    if escaped {
+        return Err("unterminated escape in stream name".to_string());
+    }
+    Ok(value)
+}
+
+/// Parse the raw `tail(...)` subscription form. Returns `None` when the input
+/// is not a `tail(...)` query.
+pub(crate) fn parse_tail_query(input: &str) -> Option<Result<TailQuery, String>> {
+    let trimmed = input.trim();
+    let rest = trimmed.strip_prefix("tail")?;
+    let rest = rest.trim_start();
+    if !rest.starts_with('(') {
+        return None;
+    }
+    Some(parse_tail_query_inner(rest))
+}
+
+fn parse_tail_query_inner(input: &str) -> Result<TailQuery, String> {
+    let inner = input
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .ok_or_else(|| "expected tail(\"stream\"[, after(N)])".to_string())?;
+    let args = split_tail_args(inner);
+    if args.is_empty() || args[0].is_empty() {
+        return Err("tail(...) requires a stream name".to_string());
+    }
+    if args.len() > 2 {
+        return Err("tail(...) accepts at most a stream name and after(N)".to_string());
+    }
+    let stream_name = parse_tail_stream_literal(&args[0])?;
+    let after_sequence = match args.len() {
+        1 => None,
+        2 => {
+            if args[1].is_empty() {
+                return Err("tail(...) has a trailing comma".to_string());
+            }
+            Some(parse_after_sequence_arg(&args[1])?)
+        }
+        _ => return Err("tail(...) accepts at most a stream name and after(N)".to_string()),
+    };
+    Ok(TailQuery {
+        stream_name,
+        after_sequence,
+    })
+}
+
 pub fn parse_pipeline(input: &str) -> Result<Vec<PipelineStage>, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -1341,16 +1472,25 @@ pub fn parse_query(input: &str) -> Result<Query, String> {
         // .listen() is a subscription qualifier. Parse as Query::Listen.
         // The remaining pipeline before .listen() is the subscription query.
         if let Some(args) = action_part.strip_prefix(".listen") {
-            if !args
+            let inner = args
                 .trim()
                 .strip_prefix('(')
                 .and_then(|s| s.strip_suffix(')'))
-                .is_some_and(|s| s.trim().is_empty())
-            {
-                return Err("Expected .listen() without arguments or trailing input".into());
-            }
+                .ok_or_else(|| {
+                    "Expected .listen() or .listen(after(<sequence>)) without trailing input"
+                        .to_string()
+                })?
+                .trim();
+            let after_sequence = if inner.is_empty() {
+                None
+            } else {
+                Some(parse_after_sequence_arg(inner).map_err(|e| format!(".listen: {e}"))?)
+            };
             let pipeline = parse_pipeline(pipeline_part)?;
-            return Ok(Query::Listen { pipeline });
+            return Ok(Query::Listen {
+                pipeline,
+                after_sequence,
+            });
         }
 
         let pipeline = parse_pipeline(pipeline_part)?;
@@ -1509,4 +1649,53 @@ pub fn parse_query(input: &str) -> Result<Query, String> {
 
     let pipeline = parse_pipeline(trimmed)?;
     Ok(Query::Pipeline(pipeline))
+}
+
+#[cfg(test)]
+mod tail_query_tests {
+    use super::*;
+
+    #[test]
+    fn parses_tail_stream_and_optional_resume_sequence() {
+        assert_eq!(
+            parse_tail_query(r#"tail("events")"#).unwrap().unwrap(),
+            TailQuery {
+                stream_name: "events".to_string(),
+                after_sequence: None,
+            }
+        );
+        assert_eq!(
+            parse_tail_query(r#"tail('events', after(17))"#)
+                .unwrap()
+                .unwrap(),
+            TailQuery {
+                stream_name: "events".to_string(),
+                after_sequence: Some(17),
+            }
+        );
+        assert_eq!(
+            parse_tail_query(r#"tail("stream,with,comma", after(0))"#)
+                .unwrap()
+                .unwrap()
+                .stream_name,
+            "stream,with,comma"
+        );
+        assert!(parse_tail_query("status()").is_none());
+        assert!(parse_tail_query("tail").is_none());
+        for bad in [
+            r#"tail("events", after(-1))"#,
+            r#"tail("events", after(abc))"#,
+            r#"tail("events", 3)"#,
+            r#"tail("events", after(1), after(2))"#,
+            r#"tail("events",)"#,
+            r#"tail(events)"#,
+            r#"tail("events") trailing"#,
+        ] {
+            let parsed = parse_tail_query(bad);
+            assert!(
+                parsed.is_some_and(|result| result.is_err()),
+                "{bad} must be rejected as a tail query"
+            );
+        }
+    }
 }

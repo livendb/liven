@@ -444,6 +444,29 @@ fn tail_queries_respect_rules() {
     let all_policy = policy_with(&[rule("*", &["read"])]);
     assert!(authorize_query_str(r#"tail("*")"#, &all_policy).is_ok());
     assert!(authorize_query_str(r#"tail("anything")"#, &all_policy).is_ok());
+
+    // Resumption must pass the same stream authorization as the original form,
+    // including wildcard and protected-stream checks.
+    assert!(authorize_query_str(r#"tail("memories-1", after(10))"#, &prefix_policy).is_ok());
+    let err = authorize_query_str(r#"tail("secret", after(10))"#, &prefix_policy).unwrap_err();
+    assert_eq!(err.to_string(), "permission denied for stream `secret`");
+    let err = authorize_query_str(r#"tail("*", after(10))"#, &prefix_policy).unwrap_err();
+    assert_eq!(err.to_string(), "permission denied for stream `*`");
+    assert!(authorize_query_str(r#"tail("*", after(10))"#, &all_policy).is_ok());
+    assert!(
+        authorize_query_str(
+            r#"from("memories-1") | filter(type == "x") .listen(after(10))"#,
+            &prefix_policy,
+        )
+        .is_ok()
+    );
+    let err = authorize_query_str(
+        r#"from("secret") | filter(type == "x") .listen(after(10))"#,
+        &prefix_policy,
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), "permission denied for stream `secret`");
+    assert!(authorize_query_str(r#"tail("auth_keys", after(10))"#, &prefix_policy).is_err());
 }
 
 #[test]

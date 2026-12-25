@@ -229,7 +229,9 @@ fn print_usage() {
     println!("  liven list [--auth-key <value>] List all available database streams");
     println!("  liven vibe [--auth-key <value>] Start interactive TUI query shell");
     println!("  liven tail <stream>     Tail real-time records from a stream");
-    println!("                         Options: [--format <text|json>] [--auth-key <value>]");
+    println!(
+        "                         Options: [--format <text|json>] [--after <sequence>] [--auth-key <value>]"
+    );
     println!("  liven import            Import JSONL or binary records");
     println!("                         Options: --path <path> [--dry-run] [--auth-key <value>]");
     println!("  liven export            Export stream records as JSONL or binary");
@@ -1666,6 +1668,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             let mut stream_name: Option<String> = None;
             let mut format = "text".to_string();
             let mut auth_key: Option<String> = None;
+            let mut after_sequence: Option<u64> = None;
 
             let mut idx = 2;
             while idx < args.len() {
@@ -1678,6 +1681,25 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                             println!(
                                 "\x1b[31m❌ Error: --format requires 'text' or 'json'.\x1b[0m"
                             );
+                            exit(1);
+                        }
+                    }
+                    "--after" => {
+                        if idx + 1 < args.len() {
+                            match args[idx + 1].parse::<u64>() {
+                                Ok(sequence) => {
+                                    after_sequence = Some(sequence);
+                                    idx += 2;
+                                }
+                                Err(_) => {
+                                    println!(
+                                        "\x1b[31m❌ Error: --after requires a non-negative sequence id.\x1b[0m"
+                                    );
+                                    exit(1);
+                                }
+                            }
+                        } else {
+                            println!("\x1b[31m❌ Error: --after requires a sequence id.\x1b[0m");
                             exit(1);
                         }
                     }
@@ -1705,7 +1727,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 Some(name) => name,
                 None => {
                     println!(
-                        "\x1b[31m❌ Error: Missing stream name. Usage: liven tail <stream_name> [--format <text|json>] [--auth-key <value>]\x1b[0m"
+                        "\x1b[31m❌ Error: Missing stream name. Usage: liven tail <stream_name> [--format <text|json>] [--after <sequence>] [--auth-key <value>]\x1b[0m"
                     );
                     exit(1);
                 }
@@ -1751,7 +1773,15 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             };
-            if let Err(e) = client.tail_stream(&stream_name, &format).await {
+            let result = match after_sequence {
+                Some(sequence) => {
+                    client
+                        .tail_stream_after(&stream_name, &format, sequence)
+                        .await
+                }
+                None => client.tail_stream(&stream_name, &format).await,
+            };
+            if let Err(e) = result {
                 println!("\x1b[31m❌ Stream tail error: {}\x1b[0m", e);
                 exit(1);
             }
