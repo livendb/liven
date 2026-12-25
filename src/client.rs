@@ -5,6 +5,63 @@ use std::io;
 use tokio::net::TcpStream;
 use tokio_util::codec::Framed;
 
+/// Run one native query against a trusted plaintext loopback listener.
+/// The auth-mode probe and query require two connections to the same server.
+#[cfg(feature = "mcp")]
+pub async fn mcp_query(
+    address: &str,
+    key: &str,
+    query: &str,
+) -> Result<serde_json::Value, &'static str> {
+    const AUTH_ERROR: &str = "authentication failed";
+    let address = address
+        .parse::<std::net::SocketAddr>()
+        .ok()
+        .filter(|addr| addr.ip().is_loopback())
+        .ok_or("expected a loopback socket address")?;
+    if key.trim().is_empty() {
+        return Err(AUTH_ERROR);
+    }
+
+    let connect = || async {
+        let socket = TcpStream::connect(address)
+            .await
+            .map_err(|_| "connection failed")?;
+        let codec = LivenCodec::new(true).with_max_frame_len(1024 * 1024);
+        Ok::<_, &'static str>(Framed::new(socket, codec))
+    };
+
+    // Auth-disabled servers also acknowledge Connect. An unauthenticated
+    // request must instead produce auth_required and closes that connection.
+    {
+        let mut probe = connect().await?;
+        probe
+            .send(LivenFrame::Query(String::new()))
+            .await
+            .map_err(|_| AUTH_ERROR)?;
+        match probe.next().await {
+            Some(Ok(LivenFrame::Err(message))) if message.starts_with("auth_required:") => {}
+            _ => return Err(AUTH_ERROR),
+        }
+    }
+
+    let mut framed = connect().await?;
+    framed
+        .send(LivenFrame::Connect {
+            client_id: key.to_owned(),
+            protocol_version: Some(1),
+        })
+        .await
+        .map_err(|_| AUTH_ERROR)?;
+    if !matches!(framed.next().await, Some(Ok(LivenFrame::Ok))) {
+        return Err(AUTH_ERROR);
+    }
+
+    let mut client = LivenClient { framed };
+    let records = client.query(query).await.map_err(|_| "query failed")?;
+    serde_json::to_value(records).map_err(|_| "invalid query result")
+}
+
 pub struct LivenClient {
     framed: Framed<TcpStream, LivenCodec>,
 }

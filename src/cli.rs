@@ -219,6 +219,8 @@ fn print_usage() {
     println!("\x1b[0m");
     println!("\x1b[36m LIVEN CLI\x1b[0m");
     println!("Usage:");
+    #[cfg(feature = "mcp")]
+    println!("  liven mcp   Read-only STDIO bridge (LIVEN_MCP_ADDR and LIVEN_MCP_KEY)");
     println!(
         "  liven start [--config <path>] [--no-ui] [--repair] [--strict-recovery]   Start the database server"
     );

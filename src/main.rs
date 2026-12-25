@@ -12,6 +12,8 @@
 )]
 
 mod cli;
+#[cfg(feature = "mcp")]
+mod mcp;
 
 #[cfg(feature = "tui")]
 mod tui;
@@ -35,6 +37,14 @@ fn init_logging() {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Check if this is a status command - if so, run it without logging
     let args: Vec<String> = std::env::args().collect();
+    // MCP owns stdout. Skip the normal logger and all database startup paths.
+    #[cfg(feature = "mcp")]
+    if args.get(1).is_some_and(|arg| arg == "mcp") {
+        if args.len() != 2 {
+            return Err("usage: liven mcp (set LIVEN_MCP_ADDR and LIVEN_MCP_KEY)".into());
+        }
+        return mcp::run().await.map_err(Into::into);
+    }
     if args.len() > 1 && args[1] == "status" {
         // Run status command without initializing logging
         cli::run_cli().await

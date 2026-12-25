@@ -3,6 +3,42 @@
 All notable changes to LivenDB are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow semver.
 
+## [0.4.1]
+
+Initial read-only Model Context Protocol integration. No storage format changes.
+
+### Added
+
+- Optional `mcp` Cargo feature (included in `full`) using the official `rmcp`
+  SDK. The same `liven` binary now exposes `liven mcp`, an independent STDIO
+  process that connects to a running LivenDB instance over the authenticated
+  native protocol. `liven start` does not start MCP, and MCP does not open the
+  storage engine or database files directly.
+- Read-only MCP tools: `list_streams`, `get_record`, `query`, `history`,
+  `recall` and `health`.
+- Structural read-only query validation over the existing query parser AST,
+  including nested `explain()` queries and pipeline stages. Writes, destructive
+  and administrative operations, protected-stream reads, exports and live
+  subscriptions are rejected.
+- Bounded MCP input, query, result and concurrency limits plus cancellation
+  and a 10-second native operation timeout.
+
+### Security
+
+- `liven mcp` requires explicit `LIVEN_MCP_ADDR` and `LIVEN_MCP_KEY`
+  configuration, accepts only loopback native addresses and verifies that the
+  server requires authentication before sending the key. Existing role,
+  stream-rule and namespace authorization still applies on the server.
+- MCP reserves stdout for protocol messages, keeps credentials out of logs and
+  tool results, returns generic errors and labels database records as
+  untrusted data. Use a dedicated read-only key with stream-level permissions.
+
+### Fixed
+
+- `tests/generate_sample_data.rs` no longer opens the real `./data` directory
+  during `cargo test`; it uses an isolated temporary directory unless
+  `LIVEN_DATA_DIR` explicitly opts in to seeding a database path.
+
 ## [0.4.0]
 
 Security, durability and resource-accounting release. It does not introduce a

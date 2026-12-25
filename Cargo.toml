@@ -1,6 +1,6 @@
 [package]
 name = "liven"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 license = "Apache-2.0"
 description = "LIVEN is a fast, lightweight database built to capture, store, and stream data in real time."
@@ -42,7 +42,8 @@ path = "src/main.rs"
 # Use `--features full` for the server binary: it is what releases, the
 # Docker image and `cargo install liven --features full` ship.
 default = ["integrity"]
-full = ["server", "tui", "tls", "integrity", "crypto", "pqc"]
+full = ["server", "tui", "tls", "integrity", "crypto", "pqc", "mcp"]
+mcp = ["dep:rmcp"]
 # Test-only crash injection and power-loss simulation hooks. OFF in release
 # binaries: without it, no env reads and no hot-path checks are compiled in.
 # Enabled automatically for `cargo test` and `cargo bench` through the self
@@ -79,6 +80,7 @@ pqc = [
 
 
 [dependencies]
+rmcp = { version = "3.17", optional = true, default-features = false, features = ["server", "macros"] }
 # Always compiled — core database
 tokio = { version = "1.38", features = ["full"] }
 tokio-util = { version = "0.7.11", features = ["codec"] }
