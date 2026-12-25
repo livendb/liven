@@ -45,6 +45,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return mcp::run().await.map_err(Into::into);
     }
+    #[cfg(not(feature = "mcp"))]
+    if args.get(1).is_some_and(|arg| arg == "mcp") {
+        eprintln!(
+            "This command requires the 'mcp' feature.\nRecompile with: cargo build --features mcp (or --features full)"
+        );
+        std::process::exit(1);
+    }
     if args.len() > 1 && args[1] == "status" {
         // Run status command without initializing logging
         cli::run_cli().await
