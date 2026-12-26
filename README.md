@@ -9,7 +9,7 @@
 
 <p align="center">
   <a href="https://github.com/livendb/liven/actions/workflows/release.yml">
-    <img src="https://img.shields.io/github/actions/workflow/status/livendb/liven/release.yml?branch=main&label=Build&logo=github" alt="Build">
+    <img src="https://img.shields.io/github/actions/workflow/status/livendb/liven/release.yml?label=Release&logo=github" alt="Release">
   </a>
   <a href="https://github.com/livendb/liven/pkgs/container/liven">
     <img src="https://img.shields.io/badge/ghcr.io-liven-blue?logo=docker" alt="GHCR">
