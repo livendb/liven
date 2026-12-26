@@ -720,7 +720,7 @@ impl LivenClient {
         while let Some(res) = self.framed.next().await {
             match res? {
                 LivenFrame::Err(message) => {
-                    return Err(io::Error::new(io::ErrorKind::Other, message));
+                    return Err(io::Error::other(message));
                 }
                 LivenFrame::Records(records) => {
                     for record in records {
@@ -809,10 +809,7 @@ impl LivenClient {
                         }
                     }
                     Some(Ok(LivenFrame::Err(message))) => {
-                        return Some((
-                            Err(io::Error::new(io::ErrorKind::Other, message)),
-                            (framed, Vec::new()),
-                        ));
+                        return Some((Err(io::Error::other(message)), (framed, Vec::new())));
                     }
                     Some(Ok(other)) => {
                         return Some((

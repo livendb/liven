@@ -819,8 +819,8 @@ async fn replay_to_live_transition_is_gap_free_with_concurrent_writes() {
         keys.push(record.key.to_string());
     }
     assert_eq!(keys[0], "seed");
-    for i in 1..=20 {
-        assert_eq!(keys[i], format!("live{i}"));
+    for (i, key) in keys.iter().enumerate().skip(1) {
+        assert_eq!(key, &format!("live{i}"));
     }
 }
 

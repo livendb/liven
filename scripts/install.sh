@@ -2,14 +2,14 @@
 # LIVEN — curl https://livendb.com/install | sh
 #
 # One-liner installer. Downloads the latest LIVEN release binary
-# for your platform, verifies it with SHA256 (and GPG if available),
+# for your platform, verifies it against the release SHA256SUMS,
 # and installs it to /usr/local/bin.
 #
 # Usage:
 #   curl --proto '=https' --tlsv1.2 -sSfL https://livendb.com/install | sh
 #   curl ... | sh -s -- --dir ~/.local/bin          # custom install dir
 #   curl ... | sh -s -- --no-service                 # skip systemd/launchd
-#   curl ... | sh -s -- --version 0.0.1             # specific version
+#   curl ... | sh -s -- --version v0.5.0            # specific release tag
 #
 # Environment variables:
 #   LIVEN_VERSION    — release tag (default: latest)
@@ -25,7 +25,7 @@ set -e
 REPO="livendb/liven"
 BASE_URL="https://github.com/${REPO}/releases"
 ARTIFACT_NAME="liven"
-GPG_KEY_ID=""                                   # optional: packager GPG key ID
+
 
 # ── Parse args ────────────────────────────────────────────────────────
 
@@ -97,9 +97,9 @@ echo "Release: ${VERSION}"
 
 # ── Download ──────────────────────────────────────────────────────────
 
-ARCHIVE="${ARTIFACT_NAME}-${PLATFORM}.tar.gz"
-ARCHIVE_URL="${BASE_URL}/download/${VERSION}/${ARCHIVE}"
-CHECKSUM_URL="${ARCHIVE_URL}.sha256"
+ARCHIVE="${ARTIFACT_NAME}-${PLATFORM}.zip"
+RELEASE_URL="${BASE_URL}/download/${VERSION}"
+ARCHIVE_URL="${RELEASE_URL}/${ARCHIVE}"
 
 TMP_DIR="$(mktemp -d 2>/dev/null || mktemp -d -t liven-install)"
 cd "${TMP_DIR}"
@@ -109,56 +109,41 @@ trap cleanup EXIT
 
 echo "Downloading ${ARCHIVE_URL} ..."
 curl -sSfL -o "${ARCHIVE}" "${ARCHIVE_URL}"
-curl -sSfL -o "${ARCHIVE}.sha256" "${CHECKSUM_URL}" || true
-
-# ── Verify SHA256 ─────────────────────────────────────────────────────
-
-if [ -f "${ARCHIVE}.sha256" ]; then
-  echo "Verifying SHA256 checksum..."
-  if command -v sha256sum >/dev/null; then
-    sha256sum -c "${ARCHIVE}.sha256"
-  elif command -v shasum >/dev/null; then
-    shasum -a 256 -c "${ARCHIVE}.sha256"
-  else
-    # Manual verification
-    EXPECTED="$(cat "${ARCHIVE}.sha256" | awk '{print $1}')"
-    if command -v openssl >/dev/null; then
-      GOT="$(openssl dgst -sha256 "${ARCHIVE}" | awk '{print $NF}')"
-    elif command -v python3 >/dev/null; then
-      GOT="$(python3 -c "import hashlib; print(hashlib.sha256(open('${ARCHIVE}','rb').read()).hexdigest())")"
-    else
-      echo "Warning: no checksum tool found. Skipping verification."
-      GOT="${EXPECTED}"
-    fi
-    if [ "${GOT}" != "${EXPECTED}" ]; then
-      echo "Checksum mismatch! Expected ${EXPECTED}, got ${GOT}"
-      exit 1
-    fi
-  fi
-  echo "Checksum verified."
+if ! curl -sSfL -o SHA256SUMS "${RELEASE_URL}/SHA256SUMS" || [ ! -s SHA256SUMS ]; then
+  echo 'Missing or empty release SHA256SUMS.' >&2
+  exit 1
 fi
 
-# ── Optional GPG verification ─────────────────────────────────────────
-
-if [ -n "${GPG_KEY_ID}" ] && [ -f "${ARCHIVE}.sig" ] && command -v gpg >/dev/null; then
-  echo "Verifying GPG signature..."
-  gpg --keyserver keyserver.ubuntu.com --recv-keys "${GPG_KEY_ID}" 2>/dev/null || true
-  if gpg --verify "${ARCHIVE}.sig" "${ARCHIVE}" 2>/dev/null; then
-    echo "GPG signature verified (key: ${GPG_KEY_ID})."
-  else
-    echo "Warning: GPG signature could not be verified."
-  fi
+EXPECTED="$(awk -v file="${ARCHIVE}" '$2 == file {print $1}' SHA256SUMS)"
+if [ -z "${EXPECTED}" ]; then
+  echo "No release checksum for ${ARCHIVE}." >&2
+  exit 1
 fi
+if command -v sha256sum >/dev/null; then
+  GOT="$(sha256sum "${ARCHIVE}" | awk '{print $1}')"
+elif command -v shasum >/dev/null; then
+  GOT="$(shasum -a 256 "${ARCHIVE}" | awk '{print $1}')"
+elif command -v openssl >/dev/null; then
+  GOT="$(openssl dgst -sha256 "${ARCHIVE}" | awk '{print $NF}')"
+else
+  echo 'No SHA-256 verification tool found.' >&2
+  exit 1
+fi
+if [ "${GOT}" != "${EXPECTED}" ]; then
+  echo "Checksum mismatch for ${ARCHIVE}." >&2
+  exit 1
+fi
+echo 'Checksum verified.'
 
 # ── Extract ───────────────────────────────────────────────────────────
 
 echo "Extracting..."
-tar -xzf "${ARCHIVE}"
+unzip -oq "${ARCHIVE}"
 BINARY="./${ARTIFACT_NAME}"
 
 if [ ! -f "${BINARY}" ]; then
   echo "Binary not found in archive. Contents:"
-  tar -tzf "${ARCHIVE}"
+  unzip -l "${ARCHIVE}"
   exit 1
 fi
 

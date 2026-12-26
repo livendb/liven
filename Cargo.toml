@@ -1,6 +1,6 @@
 [package]
 name = "liven"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "LIVEN is a fast, lightweight database built to capture, store, and stream data in real time."
@@ -22,6 +22,7 @@ include = [
     "/README.md",
     "/LICENSE",
     "/NOTICE",
+    "/ui/dist/.gitkeep",
     "/ui/dist/*.html",
     "/ui/dist/*.svg",
     "/ui/dist/assets/**",

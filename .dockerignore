@@ -3,8 +3,11 @@
 .gitignore
 .gitattributes
 
-# Rust build artifacts
+# Build and release artifacts
 target/
+artifacts/
+release-assets/
+bench-results/
 
 # Node.js
 node_modules/
@@ -23,8 +26,19 @@ Thumbs.db
 
 # LIVEN data
 data/
-*.liven
+backups/
+**/*.liven
+**/*.anchor
 liven.pid
+
+# Local credentials and private material
+**/certs/
+**/.env
+**/.env.*
+**/*.key
+**/*.pem
+**/*.pfx
+**/*.p12
 
 # CI
 .github/
