@@ -84,27 +84,25 @@ mod imp {
         let mut group = c.benchmark_group("decode_frame");
         for size in [64usize, 1024, 16 * 1024] {
             let value = DataValue::String("x".repeat(size));
-            let (flags, payload) = liven::storage::bench_encode_payload_for_frame(
-                &ns,
-                "s",
-                "k",
-                &value,
-                true,
-                Some(cipher),
-                true,
-                false,
-                7,
-                1_700_000_000_000,
-            )
-            .unwrap();
             let type_tag = value.type_tag();
-            group.bench_with_input(
-                BenchmarkId::new("encrypted", size),
-                &payload,
-                |b, payload| {
+            for (label, encrypt) in [("plaintext", false), ("encrypted", true)] {
+                let (flags, payload) = liven::storage::bench_encode_payload_for_frame(
+                    &ns,
+                    "s",
+                    "k",
+                    &value,
+                    true,
+                    if encrypt { Some(cipher) } else { None },
+                    encrypt,
+                    false,
+                    7,
+                    1_700_000_000_000,
+                )
+                .unwrap();
+                group.bench_with_input(BenchmarkId::new(label, size), &payload, |b, payload| {
                     b.iter(|| {
                         let rec = liven::storage::bench_decode_frame_payload(
-                            Some(cipher),
+                            if encrypt { Some(cipher) } else { None },
                             black_box(payload),
                             7,
                             1_700_000_000_000,
@@ -114,8 +112,8 @@ mod imp {
                         .unwrap();
                         black_box(rec);
                     });
-                },
-            );
+                });
+            }
         }
         group.finish();
     }

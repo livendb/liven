@@ -19,33 +19,85 @@ use criterion::{
 use liven::embed::{Liven, LivenConfig};
 use liven::executor::execute_query;
 use liven::parser::{parse_pipeline, parse_query};
-use liven::storage::StorageEngine;
-use liven::types::{DataValue, PipelineStage, Query};
+use liven::storage::{StorageEngine, StorageOptions};
+use liven::types::{AggregateStrategy, DataValue, FilterExpr, Op, PipelineStage, Query};
 use std::sync::Arc;
 use std::time::Duration;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 fn make_engine(suffix: &str, segment_mb: u64) -> (StorageEngine, tempfile::TempDir) {
+    make_engine_bytes(suffix, segment_mb * 1024 * 1024)
+}
+
+fn make_engine_bytes(suffix: &str, segment_bytes: u64) -> (StorageEngine, tempfile::TempDir) {
     let dir = tempfile::Builder::new()
         .prefix(&format!("liven_bench_{}_", suffix))
         .tempdir()
         .expect("tempdir");
-    let engine =
-        StorageEngine::new(dir.path(), segment_mb * 1024 * 1024).expect("StorageEngine::new");
+    // The legacy StorageEngine::new default of a 16 MiB primary-index budget
+    // made long append benchmarks start failing once the key count grew past
+    // the budget; errors were previously swallowed by `let _ =`. Use an
+    // explicit budget and fail loudly on any write error.
+    let engine = StorageOptions::new(dir.path())
+        .segment_size(segment_bytes)
+        .max_index_ram_bytes(2 * 1024 * 1024 * 1024)
+        .max_fds(256)
+        .max_streams_per_namespace(64)
+        .snapshot_interval_secs(0)
+        .open()
+        .expect("StorageOptions::open");
     (engine, dir)
 }
 
-fn populate(engine: &StorageEngine, stream: &str, count: usize) {
-    for i in 0..count {
-        engine
-            .append(
-                stream,
-                &format!("key_{:08}", i),
-                DataValue::String(format!(r#"{{"index":{},"msg":"log {}" }}"#, i, i)),
-                false,
-            )
-            .expect("populate");
+/// Populate via batched acknowledgements. Setup is untimed; this keeps the
+/// Criterion run focused on the measured operation instead of spending most of
+/// its wall time fsyncing fixture rows one by one.
+fn populate_batch(engine: &StorageEngine, stream: &str, count: usize) {
+    const BATCH: usize = 1_000;
+    let mut start = 0;
+    while start < count {
+        let end = (start + BATCH).min(count);
+        let batch: Vec<(String, String, DataValue)> = (start..end)
+            .map(|i| {
+                (
+                    stream.to_string(),
+                    format!("key_{:08}", i),
+                    DataValue::String(format!(r#"{{"index":{},"msg":"log {}" }}"#, i, i)),
+                )
+            })
+            .collect();
+        let expected = batch.len();
+        let written = engine.append_batch(batch).expect("populate batch");
+        assert_eq!(written.len(), expected, "short populate batch");
+        start = end;
+    }
+}
+
+fn populate_query_fixture(engine: &StorageEngine, stream: &str, count: usize) {
+    const BATCH: usize = 1_000;
+    let mut start = 0;
+    while start < count {
+        let end = (start + BATCH).min(count);
+        let batch: Vec<(String, String, DataValue)> = (start..end)
+            .map(|i| {
+                let status = if i % 10 == 0 { "error" } else { "ok" };
+                (
+                    stream.to_string(),
+                    format!("key_{:08}", i),
+                    DataValue::String(format!(
+                        r#"{{"index":{},"status":"{}","value":{}}}"#,
+                        i, status, i
+                    )),
+                )
+            })
+            .collect();
+        let expected = batch.len();
+        assert_eq!(
+            engine.append_batch(batch).expect("query fixture").len(),
+            expected
+        );
+        start = end;
     }
 }
 
@@ -65,16 +117,27 @@ fn bench_parser(c: &mut Criterion) {
     // but keep them grouped so they finish together
 
     let simple = r#"from("logs") | filter(status == "error") | limit(10)"#;
+    let complex = r#"from("telemetry") | filter(voltage > 12.5) | window(5000, average) | enrich("customers", "customer_id") | export(csv)"#;
+    // Previously the Result was discarded, so an invalid fixture would have
+    // benchmarked only the parser's error path. Fail before timing instead.
+    assert!(
+        parse_pipeline(simple).is_ok(),
+        "simple parser fixture is invalid"
+    );
+    assert!(
+        parse_pipeline(complex).is_ok(),
+        "complex parser fixture is invalid"
+    );
+
     group.bench_function("simple", |b| {
         b.iter(|| {
-            let _ = black_box(parse_pipeline(black_box(simple)));
+            let _ = black_box(parse_pipeline(black_box(simple)).expect("parse simple"));
         })
     });
 
-    let complex = r#"from("telemetry") | filter(voltage > 12.5) | window(5000, average) | enrich("customers", "customer_id") | export(csv)"#;
     group.bench_function("complex", |b| {
         b.iter(|| {
-            let _ = black_box(parse_pipeline(black_box(complex)));
+            let _ = black_box(parse_pipeline(black_box(complex)).expect("parse complex"));
         })
     });
 
@@ -98,12 +161,16 @@ fn bench_append(c: &mut Criterion) {
             b.iter(|| {
                 let key = format!("k_{}", idx);
                 idx += 1;
-                let _ = black_box(engine.append(
-                    "events",
-                    &key,
-                    DataValue::String(r#"{"type":"click"}"#.to_string()),
-                    false,
-                ));
+                let _ = black_box(
+                    engine
+                        .append(
+                            "events",
+                            &key,
+                            DataValue::String(r#"{"type":"click"}"#.to_string()),
+                            false,
+                        )
+                        .expect("single append"),
+                );
             })
         });
     }
@@ -129,7 +196,8 @@ fn bench_append(c: &mut Criterion) {
                         })
                         .collect();
                     counter += size;
-                    let _ = black_box(engine.append_batch(batch));
+                    let written = black_box(engine.append_batch(batch).expect("append batch"));
+                    assert_eq!(written.len(), size, "short append batch acknowledgement");
                 })
             },
         );
@@ -153,12 +221,16 @@ fn bench_upsert(c: &mut Criterion) {
             b.iter(|| {
                 let key = format!("k_{}", idx);
                 idx += 1;
-                let _ = black_box(engine.append(
-                    "events",
-                    &key,
-                    DataValue::String(r#"{"v":1}"#.to_string()),
-                    false,
-                ));
+                let _ = black_box(
+                    engine
+                        .append(
+                            "events",
+                            &key,
+                            DataValue::String(r#"{"v":1}"#.to_string()),
+                            false,
+                        )
+                        .expect("upsert append"),
+                );
             })
         });
     }
@@ -179,11 +251,15 @@ fn bench_upsert(c: &mut Criterion) {
         let mut version = 1u64;
         group.bench_function("existing_key", |b| {
             b.iter(|| {
-                let _ = black_box(engine.replace(
-                    "events",
-                    "fixed_key",
-                    DataValue::String(format!(r#"{{"v":{}}}"#, version)),
-                ));
+                let _ = black_box(
+                    engine
+                        .replace(
+                            "events",
+                            "fixed_key",
+                            DataValue::String(format!(r#"{{"v":{}}}"#, version)),
+                        )
+                        .expect("replace"),
+                );
                 version += 1;
             })
         });
@@ -204,7 +280,7 @@ fn bench_point_lookup(c: &mut Criterion) {
     // Reduced dataset sizes — 100K takes too long to populate repeatedly
     for key_count in [1_000usize, 10_000] {
         let (engine, _dir) = make_engine(&format!("lookup_{}", key_count), 200);
-        populate(&engine, "logs", key_count);
+        populate_batch(&engine, "logs", key_count);
 
         let mid_key = format!("key_{:08}", key_count / 2);
 
@@ -213,7 +289,8 @@ fn bench_point_lookup(c: &mut Criterion) {
             &key_count,
             |b, _| {
                 b.iter(|| {
-                    let _ = black_box(engine.get("logs", black_box(&mid_key)));
+                    let got = black_box(engine.get("logs", black_box(&mid_key)).expect("get"));
+                    assert!(got.is_some(), "existing point lookup missed");
                 })
             },
         );
@@ -223,7 +300,12 @@ fn bench_point_lookup(c: &mut Criterion) {
             &key_count,
             |b, _| {
                 b.iter(|| {
-                    let _ = black_box(engine.get("logs", black_box("key_not_exists")));
+                    let got = black_box(
+                        engine
+                            .get("logs", black_box("key_not_exists"))
+                            .expect("get missing"),
+                    );
+                    assert!(got.is_none(), "missing point lookup unexpectedly hit");
                 })
             },
         );
@@ -242,7 +324,8 @@ fn bench_point_lookup(c: &mut Criterion) {
             &key_count,
             |b, _| {
                 b.iter(|| {
-                    let _ = black_box(execute_query(&engine, black_box(&typed_query)));
+                    let out = execute_query(&engine, black_box(&typed_query)).expect("typed query");
+                    assert_eq!(out.len(), 1, "typed point lookup returned wrong count");
                 })
             },
         );
@@ -255,7 +338,12 @@ fn bench_point_lookup(c: &mut Criterion) {
             |b, _| {
                 b.iter(|| {
                     let query = parse_query(black_box(&query_str)).expect("parse");
-                    let _ = black_box(execute_query(&engine, &query));
+                    let out = execute_query(&engine, &query).expect("parse+execute query");
+                    assert_eq!(
+                        out.len(),
+                        1,
+                        "parse+execute point lookup returned wrong count"
+                    );
                 })
             },
         );
@@ -275,13 +363,18 @@ fn bench_point_lookup(c: &mut Criterion) {
             },
         )
         .expect("Liven::open_with_config");
-        populate(&embedded.engine(), "logs", key_count);
+        populate_batch(&embedded.engine(), "logs", key_count);
         group.bench_with_input(
             BenchmarkId::new("embedded_liven", key_count),
             &key_count,
             |b, _| {
                 b.iter(|| {
-                    let _ = black_box(embedded.get("logs", black_box(mid_key.as_str())));
+                    let out = black_box(
+                        embedded
+                            .get("logs", black_box(mid_key.as_str()))
+                            .expect("embedded get"),
+                    );
+                    assert_eq!(out.len(), 1, "embedded point lookup returned wrong count");
                 })
             },
         );
@@ -299,26 +392,35 @@ fn bench_scan(c: &mut Criterion) {
     // Reduced dataset — 50K was too slow, 10K is representative
     for record_count in [1_000usize, 5_000, 10_000] {
         let (engine, _dir) = make_engine(&format!("scan_{}", record_count), 200);
-        populate(&engine, "logs", record_count);
+        populate_batch(&engine, "logs", record_count);
 
+        // Throughput is labelled with the number of records actually processed
+        // by each benchmark: a full scan processes record_count, the limited
+        // scan returns/processes at most 100, and pipeline limit(50) at most 50.
         group.throughput(Throughput::Elements(record_count as u64));
-
         group.bench_with_input(
             BenchmarkId::new("full_scan", record_count),
             &record_count,
             |b, _| {
                 b.iter(|| {
-                    let _ = black_box(engine.scan_historical());
+                    let out = black_box(engine.scan_historical().expect("scan_historical"));
+                    assert_eq!(out.len(), record_count, "full scan record count");
                 })
             },
         );
 
+        group.throughput(Throughput::Elements(100));
         group.bench_with_input(
             BenchmarkId::new("scan_limited_100", record_count),
             &record_count,
             |b, _| {
                 b.iter(|| {
-                    let _ = black_box(engine.scan_historical_limited(100));
+                    let out = black_box(
+                        engine
+                            .scan_historical_limited(100)
+                            .expect("scan_historical_limited"),
+                    );
+                    assert_eq!(out.len(), record_count.min(100), "limited scan count");
                 })
             },
         );
@@ -329,12 +431,14 @@ fn bench_scan(c: &mut Criterion) {
             },
             PipelineStage::Limit { count: 50 },
         ]);
+        group.throughput(Throughput::Elements(50));
         group.bench_with_input(
             BenchmarkId::new("pipeline_limit_50", record_count),
             &record_count,
             |b, _| {
                 b.iter(|| {
-                    let _ = black_box(execute_query(&engine, &query));
+                    let out = execute_query(&engine, &query).expect("limit query");
+                    assert_eq!(out.len(), record_count.min(50), "limited pipeline count");
                 })
             },
         );
@@ -349,35 +453,98 @@ fn bench_time_range(c: &mut Criterion) {
         .sample_size(20)
         .measurement_time(Duration::from_secs(3));
 
-    // Reduced to 10K records — enough to exercise the index
+    // The old benchmark populated a JSON `ts` field with a 2023 timestamp and
+    // queried that range against the engine's record.timestamp (assigned at
+    // write time), so every query returned zero rows. Spread fixture writes
+    // over a short wall-clock window and query the real timestamps instead.
     let (engine, _dir) = make_engine("time_range", 200);
-    let base_ts: i64 = 1_700_000_000_000;
-
-    for i in 0..10_000usize {
-        engine
-            .append(
-                "events",
-                &format!("key_{:08}", i),
-                DataValue::String(format!(r#"{{"ts":{}}}"#, base_ts + i as i64)),
-                false,
-            )
-            .expect("append");
+    for batch in 0..20usize {
+        let rows: Vec<(String, String, DataValue)> = (0..500)
+            .map(|j| {
+                let i = batch * 500 + j;
+                (
+                    "events".to_string(),
+                    format!("key_{:08}", i),
+                    DataValue::String(format!(r#"{{"ts":{}}}"#, 1_700_000_000_000i64 + i as i64)),
+                )
+            })
+            .collect();
+        assert_eq!(engine.append_batch(rows).expect("time fixture").len(), 500);
+        std::thread::sleep(Duration::from_millis(5));
     }
 
-    for result_count in [100usize, 1_000, 5_000] {
-        group.throughput(Throughput::Elements(result_count as u64));
+    let records = engine
+        .scan_live_stream("events", usize::MAX)
+        .expect("collect fixture timestamps");
+    assert_eq!(records.len(), 10_000, "time fixture row count");
+    let mut stamps: Vec<i64> = records.iter().map(|r| r.timestamp).collect();
+    stamps.sort_unstable();
+    let min_ts = stamps[0];
+    let max_ts = *stamps.last().unwrap();
+    let ranges = [
+        ("full", min_ts, max_ts),
+        ("last_half", stamps[stamps.len() / 2], max_ts),
+        ("last_10pct", stamps[stamps.len() * 9 / 10], max_ts),
+    ];
+
+    for (label, start, end) in ranges {
+        let actual = engine
+            .scan_by_time_range("events", start, end)
+            .expect("time range check")
+            .len();
+        assert!(actual > 0, "time range {label} returned no rows");
+        group.throughput(Throughput::Elements(actual as u64));
         group.bench_with_input(
-            BenchmarkId::new("timestamp_index", result_count),
-            &result_count,
-            |b, &n| {
-                let start = base_ts;
-                let end = base_ts + n as i64;
+            BenchmarkId::new("timestamp_index", format!("{label}_{actual}")),
+            &(),
+            |b, _| {
                 b.iter(|| {
-                    let _ = black_box(engine.scan_by_time_range("events", start, end));
+                    let out = black_box(
+                        engine
+                            .scan_by_time_range("events", start, end)
+                            .expect("time range scan"),
+                    );
+                    assert_eq!(out.len(), actual, "time range result count");
                 })
             },
         );
     }
+
+    // Executor fast path for a timestamp range filter (pushdown to the index).
+    let start = stamps[stamps.len() / 2];
+    let query = Query::Pipeline(vec![
+        PipelineStage::From {
+            stream_name: "events".to_string(),
+        },
+        PipelineStage::Filter {
+            expr: FilterExpr::And {
+                left: Box::new(FilterExpr::Simple {
+                    field: "timestamp".to_string(),
+                    operator: Op::GtEq,
+                    value: DataValue::Int(start),
+                }),
+                right: Box::new(FilterExpr::Simple {
+                    field: "timestamp".to_string(),
+                    operator: Op::LtEq,
+                    value: DataValue::Int(max_ts),
+                }),
+            },
+        },
+    ]);
+    let expected = execute_query(&engine, &query)
+        .expect("executor time range")
+        .len();
+    group.throughput(Throughput::Elements(expected as u64));
+    group.bench_with_input(
+        BenchmarkId::new("executor_timestamp_filter", expected),
+        &(),
+        |b, _| {
+            b.iter(|| {
+                let out = execute_query(&engine, &query).expect("executor time range");
+                assert_eq!(out.len(), expected, "executor time range count");
+            })
+        },
+    );
 
     group.finish();
 }
@@ -387,43 +554,59 @@ fn bench_time_range(c: &mut Criterion) {
 fn bench_concurrent_reads(c: &mut Criterion) {
     let mut group = c.benchmark_group("concurrent");
     group
-        .sample_size(10) // thread spawning is expensive on macOS
+        .sample_size(10)
         .measurement_time(Duration::from_secs(5));
 
     let (engine, _dir) = make_engine("concurrent", 200);
-    populate(&engine, "logs", 5_000); // reduced from 10K
+    populate_batch(&engine, "logs", 10_000);
     let engine = Arc::new(engine);
-
-    // Pre-build keys outside the bench loop
-    let keys: Vec<String> = (0..5_000).map(|i| format!("key_{:08}", i)).collect();
+    let keys: Vec<String> = (0..10_000).map(|i| format!("key_{:08}", i)).collect();
     let keys = Arc::new(keys);
+    const OPS_PER_THREAD: usize = 2_000;
 
-    for thread_count in [1usize, 2, 4] {
-        // Reduced from [1,4,8,16] — 16 threads on M2 causes scheduler pressure
-        group.throughput(Throughput::Elements(thread_count as u64));
+    for thread_count in [1usize, 2, 4, 8] {
+        // Spawn threads in setup (excluded) and time only the read phase.
+        // The previous version spawned a thread per iteration, performed one
+        // read per thread, and timed thread creation and joining as if they
+        // were read throughput.
+        group.throughput(Throughput::Elements((thread_count * OPS_PER_THREAD) as u64));
         group.bench_with_input(
             BenchmarkId::new("read_threads", thread_count),
             &thread_count,
             |b, &n| {
-                b.iter(|| {
-                    let barrier = Arc::new(std::sync::Barrier::new(n + 1));
-                    let handles: Vec<_> = (0..n)
-                        .map(|t| {
-                            let engine = Arc::clone(&engine);
-                            let keys = Arc::clone(&keys);
-                            let barrier = Arc::clone(&barrier);
-                            std::thread::spawn(move || {
-                                barrier.wait();
-                                let key = &keys[t * 100 % keys.len()];
-                                let _ = engine.get("logs", key);
+                b.iter_batched(
+                    || {
+                        let ready = Arc::new(std::sync::Barrier::new(n + 1));
+                        let start = Arc::new(std::sync::Barrier::new(n + 1));
+                        let handles: Vec<_> = (0..n)
+                            .map(|t| {
+                                let engine = Arc::clone(&engine);
+                                let keys = Arc::clone(&keys);
+                                let ready = Arc::clone(&ready);
+                                let start = Arc::clone(&start);
+                                std::thread::spawn(move || {
+                                    ready.wait();
+                                    start.wait();
+                                    for j in 0..OPS_PER_THREAD {
+                                        let idx = (t * 997 + j * 31) % keys.len();
+                                        let out =
+                                            engine.get("logs", &keys[idx]).expect("concurrent get");
+                                        assert!(out.is_some(), "concurrent read missed");
+                                    }
+                                })
                             })
-                        })
-                        .collect();
-                    barrier.wait();
-                    for h in handles {
-                        h.join().unwrap();
-                    }
-                })
+                            .collect();
+                        ready.wait();
+                        (handles, start)
+                    },
+                    |(handles, start)| {
+                        start.wait();
+                        for h in handles {
+                            h.join().expect("reader thread panicked");
+                        }
+                    },
+                    BatchSize::PerIteration,
+                )
             },
         );
     }
@@ -439,50 +622,54 @@ fn bench_concurrent_append(c: &mut Criterion) {
         .sample_size(10)
         .measurement_time(Duration::from_secs(5));
 
+    const OPS_PER_WRITER: usize = 64;
     for thread_count in [1usize, 2, 4, 8] {
-        group.throughput(Throughput::Elements(thread_count as u64));
+        group.throughput(Throughput::Elements((thread_count * OPS_PER_WRITER) as u64));
         group.bench_with_input(
             BenchmarkId::new("writers", thread_count),
             &thread_count,
             |b, &n| {
+                // Fresh engine and ready-spawned workers are setup (excluded).
+                // Timed work is exactly the durable append calls plus join.
                 b.iter_batched(
                     || {
-                        let (engine, _dir) = make_engine("concurrent_append", 50);
+                        let (engine, dir) = make_engine("concurrent_append", 50);
                         let engine = Arc::new(engine);
-                        let counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
-                        let barrier = Arc::new(std::sync::Barrier::new(n + 1));
-                        (engine, counter, barrier)
-                    },
-                    |(engine, counter, barrier)| {
+                        let ready = Arc::new(std::sync::Barrier::new(n + 1));
+                        let start = Arc::new(std::sync::Barrier::new(n + 1));
                         let handles: Vec<_> = (0..n)
-                            .map(|_| {
+                            .map(|w| {
                                 let engine = Arc::clone(&engine);
-                                let counter = Arc::clone(&counter);
-                                let barrier = Arc::clone(&barrier);
+                                let ready = Arc::clone(&ready);
+                                let start = Arc::clone(&start);
                                 std::thread::spawn(move || {
-                                    barrier.wait();
-                                    for _ in 0..25 {
-                                        let idx = counter
-                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                        let key = format!("ck_{}", idx);
-                                        let _ = engine.append(
-                                            "events",
-                                            &key,
-                                            DataValue::String(r#"{"v":1}"#.to_string()),
-                                            false,
-                                        );
+                                    ready.wait();
+                                    start.wait();
+                                    for op in 0..OPS_PER_WRITER {
+                                        let key = format!("ck_{w}_{op}");
+                                        engine
+                                            .append(
+                                                "events",
+                                                &key,
+                                                DataValue::String("{\"v\":1}".to_string()),
+                                                false,
+                                            )
+                                            .expect("concurrent append");
                                     }
                                 })
                             })
                             .collect();
-                        barrier.wait();
-                        for h in handles {
-                            h.join().unwrap();
-                        }
-                        drop(engine);
+                        ready.wait();
+                        (handles, start, dir)
                     },
-                    BatchSize::SmallInput,
-                );
+                    |(handles, start, _dir)| {
+                        start.wait();
+                        for h in handles {
+                            h.join().expect("writer thread panicked");
+                        }
+                    },
+                    BatchSize::PerIteration,
+                )
             },
         );
     }
@@ -492,13 +679,36 @@ fn bench_concurrent_append(c: &mut Criterion) {
 
 // ── Compaction ────────────────────────────────────────────────────────────────
 
+fn segment_ids(dir: &std::path::Path) -> Vec<u64> {
+    let mut ids: Vec<u64> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let path = e.path();
+                    if path.extension().and_then(|s| s.to_str()) != Some("liven") {
+                        return None;
+                    }
+                    path.file_stem()?.to_str()?.parse::<u64>().ok()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort_unstable();
+    ids
+}
+
 fn bench_compaction(c: &mut Criterion) {
     let mut group = c.benchmark_group("compaction");
     group
         .sample_size(10)
-        .measurement_time(Duration::from_secs(10)); // compaction needs more time
+        .measurement_time(Duration::from_secs(10));
 
-    // Reduced record counts — 10K compaction setup was too slow per iteration
+    // The previous fixture used 1 MiB segments for 500/1,000 tiny records, so
+    // everything stayed in the active segment and compact() was a no-op. Use
+    // 16 KiB segments so multiple inactive segments exist, and replace half
+    // the keys to create superseded frames. Scalable compaction is covered by
+    // maintenance_bench.
     for record_count in [500usize, 1_000] {
         group.bench_with_input(
             BenchmarkId::new("compact", record_count),
@@ -506,30 +716,46 @@ fn bench_compaction(c: &mut Criterion) {
             |b, &n| {
                 b.iter_batched(
                     || {
-                        // Setup: fresh engine with n records across small segments
-                        let (engine, dir) = make_engine("compaction_setup", 1);
-                        populate(&engine, "logs", n);
-                        // Upsert half to create orphaned records
+                        let (engine, dir) = make_engine_bytes("compaction_setup", 16 * 1024);
+                        populate_batch(&engine, "logs", n);
                         for i in 0..(n / 2) {
-                            let _ = engine.append(
-                                "logs",
-                                &format!("key_{:08}", i),
-                                DataValue::Null,
-                                true,
-                            );
-                            let _ = engine.append(
-                                "logs",
-                                &format!("key_{:08}", i),
-                                DataValue::Int(i as i64 + 1),
-                                false,
-                            );
+                            engine
+                                .replace(
+                                    "logs",
+                                    &format!("key_{:08}", i),
+                                    DataValue::Int(i as i64 + 1),
+                                )
+                                .expect("compaction replace fixture");
                         }
-                        (engine, dir)
+                        let before = segment_ids(dir.path());
+                        assert!(
+                            before.len() >= 2,
+                            "compaction fixture produced only {} segment(s)",
+                            before.len()
+                        );
+                        (engine, dir, before, n)
                     },
-                    |(engine, _dir)| {
-                        let _ = black_box(engine.compact());
+                    |(engine, dir, before, n)| {
+                        engine.compact().expect("compact");
+                        assert_eq!(
+                            engine.live_key_count(),
+                            n,
+                            "compaction changed live key count"
+                        );
+                        let after = segment_ids(dir.path());
+                        const COMPACTION_ID_BASE: u64 = u64::MAX / 2;
+                        assert!(
+                            after.iter().any(|id| *id >= COMPACTION_ID_BASE),
+                            "compaction produced no compacted output segment"
+                        );
+                        assert!(
+                            after.len() <= before.len(),
+                            "compaction increased segment count: {} -> {}",
+                            before.len(),
+                            after.len()
+                        );
                     },
-                    BatchSize::SmallInput,
+                    BatchSize::PerIteration,
                 )
             },
         );
@@ -562,7 +788,11 @@ fn bench_vector(c: &mut Criterion) {
             b.iter(|| {
                 let key = format!("v_{}_{}", dims, v_idx);
                 v_idx += 1;
-                let _ = black_box(engine.append("vecs", &key, vec_val.clone(), false));
+                let _ = black_box(
+                    engine
+                        .append("vecs", &key, vec_val.clone(), false)
+                        .expect("append vector"),
+                );
             })
         });
 
@@ -573,7 +803,11 @@ fn bench_vector(c: &mut Criterion) {
                 b.iter(|| {
                     let key = format!("a_{}_{}", dims, a_idx);
                     a_idx += 1;
-                    let _ = black_box(engine.append("arrs", &key, arr_val.clone(), false));
+                    let _ = black_box(
+                        engine
+                            .append("arrs", &key, arr_val.clone(), false)
+                            .expect("append msgpack array"),
+                    );
                 })
             },
         );
@@ -601,13 +835,23 @@ fn bench_vector(c: &mut Criterion) {
 
     group.bench_function("lookup_quantized_512d", |b| {
         b.iter(|| {
-            let _ = black_box(engine.get("vecs", black_box("lookup_vec")));
+            let out = black_box(
+                engine
+                    .get("vecs", black_box("lookup_vec"))
+                    .expect("vector lookup"),
+            );
+            assert!(out.is_some(), "vector lookup missed");
         })
     });
 
     group.bench_function("lookup_msgpack_array_512d", |b| {
         b.iter(|| {
-            let _ = black_box(engine.get("arrs", black_box("lookup_arr")));
+            let out = black_box(
+                engine
+                    .get("arrs", black_box("lookup_arr"))
+                    .expect("array lookup"),
+            );
+            assert!(out.is_some(), "array lookup missed");
         })
     });
 
@@ -659,17 +903,154 @@ fn bench_vector_search(c: &mut Criterion) {
             },
         ]);
 
+        // Throughput is over the n vectors scanned by this brute-force path,
+        // not the 10 results returned. HNSW recall is benchmarked separately
+        // by hnsw_bench and is not comparable to this full scan.
         group.throughput(Throughput::Elements(n as u64));
+        let expected = execute_query(&engine, &q).expect("vector search check");
+        assert_eq!(expected.len(), 10, "vector search top-k count");
         group.bench_with_input(
-            BenchmarkId::new("k10", format!("{}_{}d", n, dims)),
+            BenchmarkId::new("bruteforce_k10", format!("{}_{}d", n, dims)),
             &(),
             |b, _| {
                 b.iter(|| {
-                    let _ = black_box(execute_query(&engine, &q));
+                    let out = execute_query(&engine, &q).expect("vector search");
+                    assert_eq!(out.len(), 10, "vector search top-k count");
                 })
             },
         );
     }
+
+    group.finish();
+}
+
+// ── Delete ────────────────────────────────────────────────────────────────────
+
+fn bench_delete(c: &mut Criterion) {
+    let mut group = c.benchmark_group("delete");
+    group
+        .sample_size(20)
+        .measurement_time(Duration::from_secs(3))
+        .throughput(Throughput::Elements(1));
+
+    let (engine, _dir) = make_engine("delete", 200);
+    populate_batch(&engine, "events", 20_000);
+    let keys: Vec<String> = (0..20_000).map(|i| format!("key_{:08}", i)).collect();
+    let mut idx = 0usize;
+    group.bench_function("tombstone", |b| {
+        b.iter(|| {
+            let key = &keys[idx % keys.len()];
+            idx += 1;
+            let _ = black_box(
+                engine
+                    .append("events", key, DataValue::Null, true)
+                    .expect("delete tombstone"),
+            );
+        })
+    });
+
+    group.finish();
+}
+
+// ── Query filter and aggregations ────────────────────────────────────────────
+
+fn bench_query_ops(c: &mut Criterion) {
+    let mut group = c.benchmark_group("query");
+    group
+        .sample_size(20)
+        .measurement_time(Duration::from_secs(3));
+
+    const ROWS: usize = 10_000;
+    let (engine, _dir) = make_engine("query_ops", 200);
+    populate_query_fixture(&engine, "logs", ROWS);
+
+    let filter_query = Query::Pipeline(vec![
+        PipelineStage::From {
+            stream_name: "logs".to_string(),
+        },
+        PipelineStage::Filter {
+            expr: FilterExpr::Simple {
+                field: "status".to_string(),
+                operator: Op::Eq,
+                value: DataValue::String("error".to_string()),
+            },
+        },
+    ]);
+    let filtered = execute_query(&engine, &filter_query).expect("filter fixture");
+    assert_eq!(filtered.len(), ROWS / 10, "filter selectivity");
+    group.throughput(Throughput::Elements(ROWS as u64));
+    group.bench_function("filter_scan", |b| {
+        b.iter(|| {
+            let out = execute_query(&engine, &filter_query).expect("filter scan");
+            assert_eq!(out.len(), ROWS / 10, "filter result count");
+        })
+    });
+
+    let count_query = Query::Pipeline(vec![
+        PipelineStage::From {
+            stream_name: "logs".to_string(),
+        },
+        PipelineStage::Count,
+    ]);
+    let counted = execute_query(&engine, &count_query).expect("count fixture");
+    assert!(
+        matches!(counted.as_slice(), [r] if matches!(&r.value, DataValue::UInt(v) if *v == ROWS as u64)),
+        "count aggregation result"
+    );
+    group.throughput(Throughput::Elements(ROWS as u64));
+    group.bench_function("aggregate_count", |b| {
+        b.iter(|| {
+            let out = execute_query(&engine, &count_query).expect("count aggregation");
+            assert_eq!(out.len(), 1, "count result shape");
+        })
+    });
+
+    let group_query = Query::Pipeline(vec![
+        PipelineStage::From {
+            stream_name: "logs".to_string(),
+        },
+        PipelineStage::Group {
+            field: "status".to_string(),
+            aggregations: vec!["count()".to_string()],
+        },
+    ]);
+    assert_eq!(
+        execute_query(&engine, &group_query)
+            .expect("group fixture")
+            .len(),
+        2,
+        "group result count"
+    );
+    group.throughput(Throughput::Elements(ROWS as u64));
+    group.bench_function("aggregate_group", |b| {
+        b.iter(|| {
+            let out = execute_query(&engine, &group_query).expect("group aggregation");
+            assert_eq!(out.len(), 2, "group result count");
+        })
+    });
+
+    let window_query = Query::Pipeline(vec![
+        PipelineStage::From {
+            stream_name: "logs".to_string(),
+        },
+        PipelineStage::Window {
+            duration_ms: 1_000,
+            strategy: AggregateStrategy::Count,
+        },
+    ]);
+    assert!(
+        !execute_query(&engine, &window_query)
+            .expect("window fixture")
+            .is_empty(),
+        "window result"
+    );
+    group.throughput(Throughput::Elements(ROWS as u64));
+    group.bench_function("aggregate_window", |b| {
+        b.iter(|| {
+            let out = execute_query(&engine, &window_query).expect("window aggregation");
+            assert!(!out.is_empty(), "window result");
+        })
+    });
 
     group.finish();
 }
@@ -695,12 +1076,20 @@ fn bench_codec(c: &mut Criterion) {
             BenchmarkId::new("encode_query", payload_bytes),
             &payload_bytes,
             |b, _| {
-                let mut dst = BytesMut::with_capacity(payload_bytes + 16);
-                let mut codec = LivenCodec::new(false);
-                b.iter(|| {
-                    dst.clear();
-                    let _ = black_box(codec.encode(black_box(frame.clone()), &mut dst));
-                })
+                // Frame cloning used to run inside the timed loop and dominated
+                // large-payload encodes. Clone in setup so only codec encode
+                // (including the destination buffer allocation) is timed.
+                b.iter_batched(
+                    || (frame.clone(), LivenCodec::new(false)),
+                    |(frame, mut codec)| {
+                        let mut dst = BytesMut::with_capacity(payload_bytes + 16);
+                        codec
+                            .encode(black_box(frame), &mut dst)
+                            .expect("encode query frame");
+                        black_box(dst);
+                    },
+                    BatchSize::SmallInput,
+                )
             },
         );
     }
@@ -710,12 +1099,17 @@ fn bench_codec(c: &mut Criterion) {
         group.throughput(Throughput::Bytes(dims as u64));
         let frame = LivenFrame::Vector(vec![42i8; dims]);
         group.bench_with_input(BenchmarkId::new("encode_vector", dims), &dims, |b, _| {
-            let mut dst = BytesMut::with_capacity(dims + 16);
-            let mut codec = LivenCodec::new(false);
-            b.iter(|| {
-                dst.clear();
-                let _ = black_box(codec.encode(black_box(frame.clone()), &mut dst));
-            })
+            b.iter_batched(
+                || (frame.clone(), LivenCodec::new(false)),
+                |(frame, mut codec)| {
+                    let mut dst = BytesMut::with_capacity(dims + 16);
+                    codec
+                        .encode(black_box(frame), &mut dst)
+                        .expect("encode vector frame");
+                    black_box(dst);
+                },
+                BatchSize::SmallInput,
+            )
         });
     }
 
@@ -737,6 +1131,8 @@ criterion_group! {
         bench_concurrent_reads,
         bench_concurrent_append,
         bench_compaction,
+        bench_delete,
+        bench_query_ops,
         bench_vector,
         bench_vector_search,
         bench_codec,

@@ -9,8 +9,9 @@
 //! separates insert, reopen/recovery, and point-read phases.
 
 use hdrhistogram::Histogram;
+use liven::executor::execute_query;
 use liven::storage::{RecoveryMode, StorageEngine};
-use liven::types::DataValue;
+use liven::types::{DataValue, FilterExpr, Op, PipelineStage, Query, Record};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde::Serialize;
@@ -22,6 +23,8 @@ use std::time::Duration;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const STREAM: &str = "bench";
+const EMBEDDED_WRITE_STREAM: &str = "bench_writes";
+const TCP_WRITE_STREAM: &str = "bench_tcp_writes";
 
 /// Raw admin key used by the benchmark server when `--auth-key` is set.
 #[cfg(feature = "server")]
@@ -62,10 +65,16 @@ struct Args {
     warm: Warm,
     seed: u64,
     mixed: bool,
+    mixed_ops: usize,
+    queries: bool,
+    concurrent_writes: usize,
+    tcp_writes: usize,
+    server_threads: usize,
     segment_mb: u64,
     max_fds: usize,
     max_index_ram_mb: usize,
     data_dir: Option<PathBuf>,
+    out_dir: Option<PathBuf>,
     skip_insert: bool,
     keep_data: bool,
     auth_key: bool,
@@ -87,10 +96,16 @@ impl Default for Args {
             warm: Warm::Hot,
             seed: 42,
             mixed: false,
+            mixed_ops: 0,
+            queries: false,
+            concurrent_writes: 0,
+            tcp_writes: 0,
+            server_threads: 0,
             segment_mb: 256,
             max_fds: 64,
             max_index_ram_mb: 1024,
             data_dir: None,
+            out_dir: None,
             skip_insert: false,
             keep_data: false,
             auth_key: false,
@@ -170,11 +185,29 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|e| format!("{e}"))?
             }
             "--data-dir" => a.data_dir = Some(PathBuf::from(next("--data-dir")?)),
+            "--out-dir" => a.out_dir = Some(PathBuf::from(next("--out-dir")?)),
             "--tag" => a.tag = next("--tag")?,
             "--skip-insert" => a.skip_insert = true,
             "--keep-data" => a.keep_data = true,
             "--auth-key" => a.auth_key = true,
             "--mixed" => a.mixed = true,
+            "--mixed-ops" => {
+                a.mixed_ops = next("--mixed-ops")?.parse().map_err(|e| format!("{e}"))?
+            }
+            "--query-phase" => a.queries = true,
+            "--concurrent-writes" => {
+                a.concurrent_writes = next("--concurrent-writes")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--tcp-writes" => {
+                a.tcp_writes = next("--tcp-writes")?.parse().map_err(|e| format!("{e}"))?
+            }
+            "--server-threads" => {
+                a.server_threads = next("--server-threads")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
             // Cargo appends this for `cargo bench`; harness=false does not consume it.
             "--bench" => {}
             "--help" | "-h" => {
@@ -230,8 +263,14 @@ fn print_help() {
          --segment-mb N         max segment size (default 256)\n\
          --max-fds N            file-handle cache limit (default 64)\n\
          --max-index-ram-mb N   explicit index budget (default 1024)\n\
-         --mixed                run optional 90/10 mixed phase\n\
+         --mixed                run 90/10 mixed phase for every thread/client config\n\
+         --mixed-ops N          operations per mixed config (default: --reads)\n\
+         --query-phase          run embedded query phase (full scan, filter, time range, count)\n\
+         --concurrent-writes N  single-record durable appends per embedded thread config\n\
+         --tcp-writes N         single-record durable inserts per TCP thread/client config\n\
+         --server-threads N     TCP server runtime worker threads (default: available cores)\n\
          --data-dir PATH        use an existing data dir (for profiling)\n\
+         --out-dir PATH         output directory for JSON/Markdown (default bench-results)\n\
          --tag NAME             suffix for output filenames\n\
          --skip-insert          skip insert/recover, use --data-dir\n\
          --keep-data            keep the temporary data dir\n\
@@ -297,6 +336,7 @@ fn pick_index(
 #[derive(Serialize, Clone, Default)]
 struct Lat {
     p50_ns: u64,
+    p95_ns: u64,
     p99_ns: u64,
     p999_ns: u64,
     max_ns: u64,
@@ -312,10 +352,59 @@ fn lat_from_values(values: &[u64]) -> Lat {
     }
     Lat {
         p50_ns: h.value_at_quantile(0.50),
+        p95_ns: h.value_at_quantile(0.95),
         p99_ns: h.value_at_quantile(0.99),
         p999_ns: h.value_at_quantile(0.999),
         max_ns: h.max(),
     }
+}
+
+#[cfg(unix)]
+fn cpu_time_ns() -> u64 {
+    unsafe {
+        let mut ru: libc::rusage = std::mem::zeroed();
+        if libc::getrusage(libc::RUSAGE_SELF, &mut ru) != 0 {
+            return 0;
+        }
+        let user = ru.ru_utime.tv_sec as u64 * 1_000_000_000 + ru.ru_utime.tv_usec as u64 * 1000;
+        let sys = ru.ru_stime.tv_sec as u64 * 1_000_000_000 + ru.ru_stime.tv_usec as u64 * 1000;
+        user + sys
+    }
+}
+
+#[cfg(not(unix))]
+fn cpu_time_ns() -> u64 {
+    0
+}
+
+#[cfg(unix)]
+fn peak_rss_bytes() -> u64 {
+    unsafe {
+        let mut ru: libc::rusage = std::mem::zeroed();
+        if libc::getrusage(libc::RUSAGE_SELF, &mut ru) != 0 {
+            return rss_bytes();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            ru.ru_maxrss as u64
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            ru.ru_maxrss as u64 * 1024
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn peak_rss_bytes() -> u64 {
+    rss_bytes()
+}
+
+fn cpu_utilization(cpu_start: u64, cpu_end: u64, elapsed_s: f64) -> f64 {
+    if elapsed_s <= 0.0 {
+        return 0.0;
+    }
+    cpu_end.saturating_sub(cpu_start) as f64 / (elapsed_s * 1e9) * 100.0
 }
 
 fn fmt_ns(ns: u64) -> String {
@@ -372,6 +461,27 @@ fn disk_stats(dir: &Path) -> (u64, u64) {
         }
     }
     (count, bytes)
+}
+
+fn dir_bytes(dir: &Path) -> u64 {
+    fn walk(dir: &Path, bytes: &mut u64) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Ok(meta) = path.metadata() {
+                if meta.is_dir() {
+                    walk(&path, bytes);
+                } else {
+                    *bytes += meta.len();
+                }
+            }
+        }
+    }
+    let mut bytes = 0;
+    walk(dir, &mut bytes);
+    bytes
 }
 
 fn cmd_stdout(program: &str, args: &[&str]) -> Option<String> {
@@ -508,6 +618,15 @@ struct Meta {
     storage: String,
     tag: String,
     args: String,
+    command: String,
+    version: String,
+    arch: String,
+    rustflags: String,
+    features: String,
+    sync_mode: String,
+    integrity: String,
+    encryption: String,
+    server_threads: usize,
 }
 
 #[derive(Serialize)]
@@ -521,18 +640,33 @@ struct InsertResult {
     batch_latency: Lat,
     disk_segments: u64,
     disk_bytes: u64,
+    dir_bytes: u64,
+    rss_before_bytes: u64,
     rss_bytes: u64,
+    peak_rss_bytes: u64,
+    cpu_utilization_pct: f64,
     index_ram_bytes: u64,
     skipmap_len: usize,
 }
 
 #[derive(Serialize)]
 struct RecoverResult {
-    rebuild_s: f64,
-    rss_before_bytes: u64,
-    rss_after_bytes: u64,
+    snapshot_open_s: f64,
+    snapshot_watermark: Option<u64>,
+    snapshot_bytes: u64,
+    snapshot_rss_before_bytes: u64,
+    snapshot_rss_after_bytes: u64,
+    snapshot_peak_rss_bytes: u64,
+    log_replay_s: f64,
+    log_replay_watermark: Option<u64>,
+    log_replay_rss_before_bytes: u64,
+    log_replay_rss_after_bytes: u64,
+    log_replay_peak_rss_bytes: u64,
+    log_replay_cpu_utilization_pct: f64,
+    index_ram_bytes: u64,
     disk_segments: u64,
     disk_bytes: u64,
+    dir_bytes: u64,
     skipmap_len: usize,
 }
 
@@ -549,6 +683,10 @@ struct PhaseResult {
     ops_per_s: f64,
     latency: Lat,
     mismatches: u64,
+    rss_before_bytes: u64,
+    rss_after_bytes: u64,
+    peak_rss_bytes: u64,
+    cpu_utilization_pct: f64,
 }
 
 #[derive(Serialize)]
@@ -564,6 +702,28 @@ struct MixedResult {
     read_latency: Lat,
     write_latency: Lat,
     errors: u64,
+    rss_before_bytes: u64,
+    rss_after_bytes: u64,
+    peak_rss_bytes: u64,
+    cpu_utilization_pct: f64,
+}
+
+#[derive(Serialize, Clone)]
+struct QueryResult {
+    name: String,
+    mode: String,
+    dataset_records: usize,
+    work_kind: String,
+    work_records: usize,
+    returned_records: usize,
+    elapsed_s: f64,
+    ops_per_s: f64,
+    work_records_per_s: f64,
+    cpu_utilization_pct: f64,
+    rss_before_bytes: u64,
+    rss_after_bytes: u64,
+    peak_rss_bytes: u64,
+    mismatches: u64,
 }
 
 #[derive(Serialize)]
@@ -571,8 +731,10 @@ struct RunResult {
     meta: Meta,
     insert: Option<InsertResult>,
     recover: Option<RecoverResult>,
+    queries: Vec<QueryResult>,
     reads: Vec<PhaseResult>,
-    mixed: Option<MixedResult>,
+    writes: Vec<PhaseResult>,
+    mixed: Vec<MixedResult>,
     notes: Vec<String>,
 }
 
@@ -587,8 +749,11 @@ fn open_engine(dir: &Path, args: &Args) -> liven::error::Result<StorageEngine> {
         args.max_index_ram_mb as u64 * 1024 * 1024,
         args.max_fds,
     )?;
-    engine.set_max_scan_results(100_000);
-    // Background compaction is a separate known-buggy area; disable it here.
+    // Benchmark datasets intentionally exceed the 100K default scan cap at
+    // 500K/1M; otherwise query-phase scans would silently return a truncated
+    // subset and report misleading throughput.
+    engine.set_max_scan_results(usize::MAX);
+    // Background compaction is disabled here; compaction has its own benchmark.
     engine.compaction_threshold_segments = usize::MAX;
     engine.compaction_threshold_bytes = u64::MAX;
     Ok(engine)
@@ -602,6 +767,8 @@ fn run_insert(
     args: &Args,
 ) -> InsertResult {
     let mut batch_ns = Vec::with_capacity(args.records.div_ceil(args.batch));
+    let rss_before = rss_bytes();
+    let cpu_start = cpu_time_ns();
     let started = Instant::now();
     let mut start = 0usize;
     while start < args.records {
@@ -615,12 +782,19 @@ fn run_insert(
                 )
             })
             .collect();
+        let expected = batch.len();
         let t = Instant::now();
-        engine.append_batch(batch).expect("append_batch failed");
+        let written = engine.append_batch(batch).expect("append_batch failed");
+        assert_eq!(
+            written.len(),
+            expected,
+            "short append_batch acknowledgement"
+        );
         batch_ns.push(t.elapsed().as_nanos() as u64);
         start = end;
     }
     let elapsed = started.elapsed();
+    let cpu_end = cpu_time_ns();
     let (disk_segments, disk_bytes) = disk_stats(data_dir);
     InsertResult {
         records: args.records,
@@ -634,10 +808,31 @@ fn run_insert(
         batch_latency: lat_from_values(&batch_ns),
         disk_segments,
         disk_bytes,
+        dir_bytes: dir_bytes(data_dir),
+        rss_before_bytes: rss_before,
         rss_bytes: rss_bytes(),
+        peak_rss_bytes: peak_rss_bytes(),
+        cpu_utilization_pct: cpu_utilization(cpu_start, cpu_end, elapsed.as_secs_f64()),
         index_ram_bytes: engine.index_ram_bytes.load(Ordering::Relaxed),
         skipmap_len: engine.live_key_count(),
     }
+}
+
+fn snapshot_dir_stats(dir: &Path) -> (u64, u64) {
+    let snaps = dir.join("snapshots");
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    if let Ok(entries) = std::fs::read_dir(&snaps) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata()
+                && meta.is_file()
+            {
+                files += 1;
+                bytes += meta.len();
+            }
+        }
+    }
+    (files, bytes)
 }
 
 fn run_recover(
@@ -645,18 +840,61 @@ fn run_recover(
     dir: &Path,
     args: &Args,
 ) -> liven::error::Result<(StorageEngine, RecoverResult)> {
-    let rss_before = rss_bytes();
+    // Clean shutdown writes a snapshot, so the first timed open is the
+    // snapshot fast path. Previously this was reported simply as "recover"
+    // and obscured that log replay/index reconstruction was never measured.
     drop(engine);
-    let started = Instant::now();
+    let (_snap_files, snapshot_bytes) = snapshot_dir_stats(dir);
+    let snapshot_rss_before = rss_bytes();
+    let snapshot_started = Instant::now();
+    let snapshot_engine = open_engine(dir, args)?;
+    let snapshot_open_s = snapshot_started.elapsed().as_secs_f64();
+    let snapshot_watermark = snapshot_engine.loaded_snapshot_watermark();
+    let snapshot_rss_after = rss_bytes();
+    let snapshot_peak = peak_rss_bytes();
+    let snapshot_keys = snapshot_engine.live_key_count();
+
+    // Drop again (writes a snapshot), then remove snapshot files so the next
+    // open must recover from the log and rebuild the primary index.
+    drop(snapshot_engine);
+    let snapshots = dir.join("snapshots");
+    if snapshots.exists() {
+        std::fs::remove_dir_all(&snapshots).map_err(|e| liven::error::LivenError::Io(e))?;
+    }
+    let replay_rss_before = rss_bytes();
+    let cpu_start = cpu_time_ns();
+    let replay_started = Instant::now();
     let engine = open_engine(dir, args)?;
-    let rebuild = started.elapsed();
+    let replay_elapsed = replay_started.elapsed();
+    let cpu_end = cpu_time_ns();
+    let replay_watermark = engine.loaded_snapshot_watermark();
+    assert_eq!(
+        engine.live_key_count(),
+        snapshot_keys,
+        "log replay and snapshot open disagree on live key count"
+    );
     let (disk_segments, disk_bytes) = disk_stats(dir);
     let result = RecoverResult {
-        rebuild_s: rebuild.as_secs_f64(),
-        rss_before_bytes: rss_before,
-        rss_after_bytes: rss_bytes(),
+        snapshot_open_s,
+        snapshot_watermark,
+        snapshot_bytes,
+        snapshot_rss_before_bytes: snapshot_rss_before,
+        snapshot_rss_after_bytes: snapshot_rss_after,
+        snapshot_peak_rss_bytes: snapshot_peak,
+        log_replay_s: replay_elapsed.as_secs_f64(),
+        log_replay_watermark: replay_watermark,
+        log_replay_rss_before_bytes: replay_rss_before,
+        log_replay_rss_after_bytes: rss_bytes(),
+        log_replay_peak_rss_bytes: peak_rss_bytes(),
+        log_replay_cpu_utilization_pct: cpu_utilization(
+            cpu_start,
+            cpu_end,
+            replay_elapsed.as_secs_f64(),
+        ),
+        index_ram_bytes: engine.index_ram_bytes.load(Ordering::Relaxed),
         disk_segments,
         disk_bytes,
+        dir_bytes: dir_bytes(dir),
         skipmap_len: engine.live_key_count(),
     };
     Ok((engine, result))
@@ -681,6 +919,8 @@ fn run_embedded_reads(
     let rem = reads % threads;
     let mut all = Vec::with_capacity(reads);
     let mut mismatches = 0u64;
+    let rss_before = rss_bytes();
+    let cpu_start = cpu_time_ns();
     let started = Instant::now();
 
     std::thread::scope(|scope| {
@@ -726,6 +966,7 @@ fn run_embedded_reads(
     });
 
     let elapsed = started.elapsed();
+    let cpu_end = cpu_time_ns();
     PhaseResult {
         phase: "read".to_string(),
         mode: "embedded".to_string(),
@@ -738,6 +979,10 @@ fn run_embedded_reads(
         ops_per_s: reads as f64 / elapsed.as_secs_f64(),
         latency: lat_from_values(&all),
         mismatches,
+        rss_before_bytes: rss_before,
+        rss_after_bytes: rss_bytes(),
+        peak_rss_bytes: peak_rss_bytes(),
+        cpu_utilization_pct: cpu_utilization(cpu_start, cpu_end, elapsed.as_secs_f64()),
     }
 }
 
@@ -835,9 +1080,17 @@ fn start_tcp_server(
         backup: Default::default(),
     };
 
+    let server_workers = if args.server_threads > 0 {
+        args.server_threads
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .max(2)
+    };
     let handle = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(server_workers)
             .enable_all()
             .build()
             .expect("server runtime");
@@ -877,9 +1130,15 @@ async fn run_tcp_reads_once(
         connected.push(client);
     }
 
-    let reads = args.reads;
+    let reads = if args.mixed_ops > 0 {
+        args.mixed_ops
+    } else {
+        args.reads
+    };
     let per = reads / clients;
     let rem = reads % clients;
+    let rss_before = rss_bytes();
+    let cpu_start = cpu_time_ns();
     let started = Instant::now();
     let mut tasks = Vec::with_capacity(clients);
     for (t, mut client) in connected.into_iter().enumerate() {
@@ -924,6 +1183,7 @@ async fn run_tcp_reads_once(
         mismatches += m;
     }
     let elapsed = started.elapsed();
+    let cpu_end = cpu_time_ns();
 
     PhaseResult {
         phase: "read".to_string(),
@@ -937,6 +1197,10 @@ async fn run_tcp_reads_once(
         ops_per_s: reads as f64 / elapsed.as_secs_f64(),
         latency: lat_from_values(&all),
         mismatches,
+        rss_before_bytes: rss_before,
+        rss_after_bytes: rss_bytes(),
+        peak_rss_bytes: peak_rss_bytes(),
+        cpu_utilization_pct: cpu_utilization(cpu_start, cpu_end, elapsed.as_secs_f64()),
     }
 }
 
@@ -993,11 +1257,17 @@ fn run_embedded_mixed(
     args: &Args,
     threads: usize,
     cdf: Option<Arc<Vec<f64>>>,
+    mix_counter: Arc<AtomicU64>,
 ) -> MixedResult {
-    let reads = args.reads;
+    let reads = if args.mixed_ops > 0 {
+        args.mixed_ops
+    } else {
+        args.reads
+    };
     let per = reads / threads;
     let rem = reads % threads;
-    let mix_counter = Arc::new(AtomicU64::new(0));
+    let rss_before = rss_bytes();
+    let cpu_start = cpu_time_ns();
     let started = Instant::now();
     let mut read_lat = Vec::new();
     let mut write_lat = Vec::new();
@@ -1076,6 +1346,7 @@ fn run_embedded_mixed(
     });
 
     let elapsed = started.elapsed();
+    let cpu_end = cpu_time_ns();
     MixedResult {
         mode: "embedded".to_string(),
         threads,
@@ -1088,6 +1359,10 @@ fn run_embedded_mixed(
         read_latency: lat_from_values(&read_lat),
         write_latency: lat_from_values(&write_lat),
         errors,
+        rss_before_bytes: rss_before,
+        rss_after_bytes: rss_bytes(),
+        peak_rss_bytes: peak_rss_bytes(),
+        cpu_utilization_pct: cpu_utilization(cpu_start, cpu_end, elapsed.as_secs_f64()),
     }
 }
 
@@ -1100,6 +1375,7 @@ async fn run_tcp_mixed(
     threads: usize,
     clients: usize,
     cdf: Option<Arc<Vec<f64>>>,
+    counter: Arc<AtomicU64>,
 ) -> MixedResult {
     use futures_util::future::join_all;
     use liven::client::LivenClient;
@@ -1120,7 +1396,8 @@ async fn run_tcp_mixed(
     let reads = args.reads;
     let per = reads / clients;
     let rem = reads % clients;
-    let counter = Arc::new(AtomicU64::new(0));
+    let rss_before = rss_bytes();
+    let cpu_start = cpu_time_ns();
     let started = Instant::now();
     let mut tasks = Vec::with_capacity(clients);
     for (t, mut client) in connected.into_iter().enumerate() {
@@ -1196,6 +1473,7 @@ async fn run_tcp_mixed(
         errors += e;
     }
     let elapsed = started.elapsed();
+    let cpu_end = cpu_time_ns();
     MixedResult {
         mode: "tcp".to_string(),
         threads,
@@ -1208,7 +1486,381 @@ async fn run_tcp_mixed(
         read_latency: lat_from_values(&read_lat),
         write_latency: lat_from_values(&write_lat),
         errors,
+        rss_before_bytes: rss_before,
+        rss_after_bytes: rss_bytes(),
+        peak_rss_bytes: peak_rss_bytes(),
+        cpu_utilization_pct: cpu_utilization(cpu_start, cpu_end, elapsed.as_secs_f64()),
     }
+}
+
+// ── Concurrent embedded writes ────────────────────────────────────────────────
+
+fn run_embedded_writes(
+    engine: &Arc<StorageEngine>,
+    args: &Args,
+    threads: usize,
+    write_counter: &Arc<AtomicU64>,
+) -> PhaseResult {
+    let total = args.concurrent_writes;
+    let per = total / threads;
+    let rem = total % threads;
+    let start_idx = write_counter.load(Ordering::SeqCst);
+    let rss_before = rss_bytes();
+    let cpu_start = cpu_time_ns();
+    let started = Instant::now();
+    let mut all = Vec::with_capacity(total);
+    let mut errors = 0u64;
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for t in 0..threads {
+            let count = per + usize::from(t < rem);
+            let engine = engine.clone();
+            let args = args.clone();
+            let write_counter = write_counter.clone();
+            handles.push(scope.spawn(move || {
+                let base = if count == 0 {
+                    write_counter.load(Ordering::SeqCst)
+                } else {
+                    write_counter.fetch_add(count as u64, Ordering::SeqCst)
+                };
+                let mut local = Vec::with_capacity(count);
+                let mut err = 0u64;
+                for j in 0..count {
+                    let idx = base as usize + j;
+                    let key = format!("{:0width$x}", idx, width = args.key_len);
+                    let value = value_for(idx, args.value_size, args.seed);
+                    let t0 = Instant::now();
+                    let res =
+                        engine.append(EMBEDDED_WRITE_STREAM, &key, DataValue::String(value), false);
+                    local.push(t0.elapsed().as_nanos() as u64);
+                    if res.is_err() {
+                        err += 1;
+                    }
+                }
+                (local, err)
+            }));
+        }
+        for h in handles {
+            let (mut v, e) = h.join().expect("write worker panicked");
+            all.append(&mut v);
+            errors += e;
+        }
+    });
+
+    // Verify a bounded sample outside the timed window.
+    let mut verify_mismatches = 0u64;
+    if total > 0 {
+        let samples = total.min(64);
+        let stride = (total / samples).max(1);
+        for i in (0..total).step_by(stride).take(samples) {
+            let idx = start_idx as usize + i;
+            let key = format!("{:0width$x}", idx, width = args.key_len);
+            let expected = value_for(idx, args.value_size, args.seed);
+            match engine.get(EMBEDDED_WRITE_STREAM, &key) {
+                Ok(Some(rec)) => {
+                    if !matches!(&rec.value, DataValue::String(s) if s.as_str() == expected.as_str())
+                    {
+                        verify_mismatches += 1;
+                    }
+                }
+                _ => verify_mismatches += 1,
+            }
+        }
+    }
+
+    let elapsed = started.elapsed();
+    let cpu_end = cpu_time_ns();
+    PhaseResult {
+        phase: "write".to_string(),
+        mode: "embedded".to_string(),
+        threads,
+        clients: 0,
+        pattern: "write".to_string(),
+        warm: "n/a".to_string(),
+        ops: total as u64,
+        elapsed_s: elapsed.as_secs_f64(),
+        ops_per_s: total as f64 / elapsed.as_secs_f64().max(1e-9),
+        latency: lat_from_values(&all),
+        mismatches: errors + verify_mismatches,
+        rss_before_bytes: rss_before,
+        rss_after_bytes: rss_bytes(),
+        peak_rss_bytes: peak_rss_bytes(),
+        cpu_utilization_pct: cpu_utilization(cpu_start, cpu_end, elapsed.as_secs_f64()),
+    }
+}
+
+// ── Concurrent TCP writes ────────────────────────────────────────────────────
+
+#[cfg(feature = "server")]
+async fn run_tcp_writes_once(
+    addr: &str,
+    args: &Args,
+    threads: usize,
+    clients: usize,
+    write_counter: &Arc<AtomicU64>,
+) -> PhaseResult {
+    use futures_util::future::join_all;
+    use liven::client::LivenClient;
+
+    let (auth_mode, auth_token) = if args.auth_key {
+        ("auth_key", BENCH_AUTH_RAW_KEY)
+    } else {
+        ("none", "bench")
+    };
+    let mut connected = Vec::with_capacity(clients);
+    for _ in 0..clients {
+        connected.push(
+            LivenClient::connect_with_auth_mode(addr, auth_token, auth_mode)
+                .await
+                .expect("connect write client"),
+        );
+    }
+
+    let total = args.tcp_writes;
+    let per = total / clients;
+    let rem = total % clients;
+    let start_idx = write_counter.load(Ordering::SeqCst);
+    let rss_before = rss_bytes();
+    let cpu_start = cpu_time_ns();
+    let started = Instant::now();
+    let mut tasks = Vec::with_capacity(clients);
+    for (t, mut client) in connected.into_iter().enumerate() {
+        let count = per + usize::from(t < rem);
+        let args = args.clone();
+        let write_counter = write_counter.clone();
+        tasks.push(tokio::spawn(async move {
+            let base = if count == 0 {
+                write_counter.load(Ordering::SeqCst)
+            } else {
+                write_counter.fetch_add(count as u64, Ordering::SeqCst)
+            };
+            let mut local = Vec::with_capacity(count);
+            let mut err = 0u64;
+            for j in 0..count {
+                let idx = base as usize + j;
+                let key = format!("{:0width$x}", idx, width = args.key_len);
+                let value = value_for(idx, args.value_size, args.seed);
+                let t0 = Instant::now();
+                let res = client
+                    .insert(TCP_WRITE_STREAM, &key, serde_json::Value::String(value))
+                    .await;
+                local.push(t0.elapsed().as_nanos() as u64);
+                if res.is_err() {
+                    err += 1;
+                }
+            }
+            (local, err)
+        }));
+    }
+    let joined = join_all(tasks).await;
+    let mut all = Vec::with_capacity(total);
+    let mut errors = 0u64;
+    for r in joined {
+        let (mut v, e) = r.expect("write client task panicked");
+        all.append(&mut v);
+        errors += e;
+    }
+    let elapsed = started.elapsed();
+    let cpu_end = cpu_time_ns();
+
+    // Verify a bounded sample outside the timed window.
+    let mut verify_mismatches = 0u64;
+    if total > 0 {
+        let mut verify = LivenClient::connect_with_auth_mode(addr, auth_token, auth_mode)
+            .await
+            .expect("connect verify client");
+        let samples = total.min(64);
+        let stride = (total / samples).max(1);
+        for i in (0..total).step_by(stride).take(samples) {
+            let idx = start_idx as usize + i;
+            let key = format!("{:0width$x}", idx, width = args.key_len);
+            let expected = value_for(idx, args.value_size, args.seed);
+            match verify.get(TCP_WRITE_STREAM, &key).await {
+                Ok(recs) => {
+                    if recs.len() != 1
+                        || !matches!(&recs[0].value, DataValue::String(s) if s.as_str() == expected.as_str())
+                    {
+                        verify_mismatches += 1;
+                    }
+                }
+                Err(_) => verify_mismatches += 1,
+            }
+        }
+    }
+
+    PhaseResult {
+        phase: "write".to_string(),
+        mode: "tcp".to_string(),
+        threads,
+        clients,
+        pattern: "write".to_string(),
+        warm: "n/a".to_string(),
+        ops: total as u64,
+        elapsed_s: elapsed.as_secs_f64(),
+        ops_per_s: total as f64 / elapsed.as_secs_f64().max(1e-9),
+        latency: lat_from_values(&all),
+        mismatches: errors + verify_mismatches,
+        rss_before_bytes: rss_before,
+        rss_after_bytes: rss_bytes(),
+        peak_rss_bytes: peak_rss_bytes(),
+        cpu_utilization_pct: cpu_utilization(cpu_start, cpu_end, elapsed.as_secs_f64()),
+    }
+}
+
+// ── Query phase ──────────────────────────────────────────────────────────────
+
+fn measure_query(
+    engine: &StorageEngine,
+    dataset_records: usize,
+    name: &str,
+    work_kind: &str,
+    work_records: usize,
+    query: Query,
+    validate: impl Fn(&[Record]) -> bool,
+) -> QueryResult {
+    // Untimed correctness/expected-shape check.
+    let expected = execute_query(engine, &query).expect("query precheck");
+    let expected_returned = expected.len();
+    let mut mismatches = u64::from(!validate(&expected));
+    let rss_before = rss_bytes();
+    let cpu_start = cpu_time_ns();
+    let started = Instant::now();
+    let result = execute_query(engine, &query);
+    let elapsed = started.elapsed();
+    let cpu_end = cpu_time_ns();
+    match result {
+        Ok(rows) => {
+            if rows.len() != expected_returned || !validate(&rows) {
+                mismatches += 1;
+            }
+        }
+        Err(_) => mismatches += 1,
+    }
+    QueryResult {
+        name: name.to_string(),
+        mode: "embedded".to_string(),
+        dataset_records,
+        work_kind: work_kind.to_string(),
+        work_records,
+        returned_records: expected_returned,
+        elapsed_s: elapsed.as_secs_f64(),
+        ops_per_s: 1.0 / elapsed.as_secs_f64().max(1e-9),
+        work_records_per_s: work_records as f64 / elapsed.as_secs_f64().max(1e-9),
+        cpu_utilization_pct: cpu_utilization(cpu_start, cpu_end, elapsed.as_secs_f64()),
+        rss_before_bytes: rss_before,
+        rss_after_bytes: rss_bytes(),
+        peak_rss_bytes: peak_rss_bytes(),
+        mismatches,
+    }
+}
+
+fn run_query_phase(engine: &Arc<StorageEngine>, args: &Args) -> Vec<QueryResult> {
+    let dataset_records = args.records;
+    let mut out = Vec::new();
+
+    let full_scan = Query::Pipeline(vec![PipelineStage::From {
+        stream_name: STREAM.to_string(),
+    }]);
+    out.push(measure_query(
+        engine,
+        dataset_records,
+        "full_scan",
+        "records_scanned",
+        dataset_records,
+        full_scan,
+        |rows| rows.len() == dataset_records,
+    ));
+
+    let filter_query = Query::Pipeline(vec![
+        PipelineStage::From {
+            stream_name: STREAM.to_string(),
+        },
+        PipelineStage::Filter {
+            expr: FilterExpr::Simple {
+                field: "key".to_string(),
+                operator: Op::EndsWith,
+                value: DataValue::String("a".to_string()),
+            },
+        },
+    ]);
+    let pre = execute_query(engine, &filter_query).expect("filter precheck");
+    let filter_expected = pre.len();
+    assert!(filter_expected > 0, "filter query matched no rows");
+    out.push(measure_query(
+        engine,
+        dataset_records,
+        "filter_key_suffix",
+        "records_scanned",
+        dataset_records,
+        filter_query,
+        |rows| rows.len() == filter_expected,
+    ));
+
+    // Timestamp range query pushed down through the timestamp index. Capture
+    // real record timestamps from the fixture (the engine assigns them).
+    let fixture = engine
+        .scan_live_stream(STREAM, usize::MAX)
+        .expect("timestamp fixture scan");
+    let mut stamps: Vec<i64> = fixture.iter().map(|r| r.timestamp).collect();
+    stamps.sort_unstable();
+    let min_ts = stamps[0];
+    let max_ts = *stamps.last().unwrap();
+    let mid_ts = stamps[stamps.len() / 2];
+    let range_query = Query::Pipeline(vec![
+        PipelineStage::From {
+            stream_name: STREAM.to_string(),
+        },
+        PipelineStage::Filter {
+            expr: FilterExpr::And {
+                left: Box::new(FilterExpr::Simple {
+                    field: "timestamp".to_string(),
+                    operator: Op::GtEq,
+                    value: DataValue::Int(mid_ts),
+                }),
+                right: Box::new(FilterExpr::Simple {
+                    field: "timestamp".to_string(),
+                    operator: Op::LtEq,
+                    value: DataValue::Int(max_ts),
+                }),
+            },
+        },
+    ]);
+    let range_pre = execute_query(engine, &range_query).expect("range precheck");
+    let range_expected = range_pre.len();
+    assert!(
+        range_expected > 0,
+        "time range matched no rows (min={min_ts}, max={max_ts})"
+    );
+    out.push(measure_query(
+        engine,
+        dataset_records,
+        "time_range",
+        "records_returned",
+        range_expected,
+        range_query,
+        |rows| rows.len() == range_expected,
+    ));
+
+    let count_query = Query::Pipeline(vec![
+        PipelineStage::From {
+            stream_name: STREAM.to_string(),
+        },
+        PipelineStage::Count,
+    ]);
+    out.push(measure_query(
+        engine,
+        dataset_records,
+        "aggregate_count",
+        "records_scanned",
+        dataset_records,
+        count_query,
+        |rows| {
+            matches!(rows, [r] if matches!(&r.value, DataValue::UInt(v) if *v as usize == dataset_records))
+        },
+    ));
+
+    out
 }
 
 // ── Output ───────────────────────────────────────────────────────────────────
@@ -1217,72 +1869,138 @@ fn markdown(result: &RunResult) -> String {
     let mut s = String::new();
     s.push_str("# Liven load benchmark\n\n");
     s.push_str(&format!(
-        "- utc: `{}`\n- commit: `{}`{}\n- rustc: `{}`\n- profile: `{}`\n- cpu: `{}` ({} cores)\n- ram_mb: {}\n- os: `{}`\n- filesystem: `{}`\n- storage: `{}`\n- args: `{}`\n\n",
+        "- utc: `{}`\n- commit: `{}`{}\n- version: `{}`\n- rustc: `{}`\n- profile: `{}`\n- arch: `{}`\n- rustflags: `{}`\n- features: `{}`\n- cpu: `{}` ({} cores)\n- ram_mb: {}\n- os: `{}`\n- filesystem: `{}`\n- storage: `{}`\n- sync_mode: `{}`\n- integrity: `{}`\n- encryption: `{}`\n- tcp_server_threads: {}\n- args: `{}`\n- command: `{}`\n\n",
         result.meta.utc,
         result.meta.commit,
         if result.meta.dirty { " (dirty)" } else { "" },
+        result.meta.version,
         result.meta.rustc,
         result.meta.profile,
+        result.meta.arch,
+        result.meta.rustflags,
+        result.meta.features,
         result.meta.cpu,
         result.meta.cores,
         result.meta.ram_mb,
         result.meta.os,
         result.meta.filesystem,
         result.meta.storage,
-        result.meta.args
+        result.meta.sync_mode,
+        result.meta.integrity,
+        result.meta.encryption,
+        result.meta.server_threads,
+        result.meta.args,
+        result.meta.command
     ));
 
     s.push_str("## Summary\n\n");
     s.push_str(
-        "| phase | mode | threads | clients | ops/s | p50 | p99 | p99.9 | max | mismatches |\n",
+        "| phase | mode | threads | clients | ops/s | p50 | p95 | p99 | p99.9 | max | CPU % | RSS after (MB) | peak RSS (MB) | mismatches |\n",
     );
-    s.push_str("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+    s.push_str("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+    let fmt_row = |phase: &str,
+                   mode: &str,
+                   threads: usize,
+                   clients: usize,
+                   ops_per_s: f64,
+                   lat: &Lat,
+                   cpu: f64,
+                   rss: u64,
+                   peak: u64,
+                   mismatches: u64|
+     -> String {
+        format!(
+            "| {phase} | {mode} | {threads} | {clients} | {ops_per_s:.0} | {} | {} | {} | {} | {} | {cpu:.1} | {:.1} | {:.1} | {mismatches} |\n",
+            fmt_ns(lat.p50_ns),
+            fmt_ns(lat.p95_ns),
+            fmt_ns(lat.p99_ns),
+            fmt_ns(lat.p999_ns),
+            fmt_ns(lat.max_ns),
+            rss as f64 / 1_048_576.0,
+            peak as f64 / 1_048_576.0
+        )
+    };
     if let Some(ins) = &result.insert {
-        s.push_str(&format!(
-            "| insert | - | - | - | {:.0} | {} | {} | {} | {} | - |\n",
+        s.push_str(&fmt_row(
+            "insert",
+            "-",
+            0,
+            0,
             ins.ops_per_s,
-            fmt_ns(ins.batch_latency.p50_ns),
-            fmt_ns(ins.batch_latency.p99_ns),
-            fmt_ns(ins.batch_latency.p999_ns),
-            fmt_ns(ins.batch_latency.max_ns)
+            &ins.batch_latency,
+            ins.cpu_utilization_pct,
+            ins.rss_bytes,
+            ins.peak_rss_bytes,
+            0,
         ));
     }
     if let Some(rec) = &result.recover {
-        s.push_str("| recover | - | - | - | - | - | - | - | - | - |\n");
-        let _ = rec;
-    }
-    for r in &result.reads {
         s.push_str(&format!(
-            "| {} | {} | {} | {} | {:.0} | {} | {} | {} | {} | {} |\n",
-            r.phase,
-            r.mode,
+            "| recover (snapshot) | - | - | - | - | - | - | - | - | - | - | {:.1} | {:.1} | 0 |\n| recover (log replay) | - | - | - | - | - | - | - | - | - | {:.1} | {:.1} | {:.1} | 0 |\n",
+            rec.snapshot_rss_after_bytes as f64 / 1_048_576.0,
+            rec.snapshot_peak_rss_bytes as f64 / 1_048_576.0,
+            rec.log_replay_cpu_utilization_pct,
+            rec.log_replay_rss_after_bytes as f64 / 1_048_576.0,
+            rec.log_replay_peak_rss_bytes as f64 / 1_048_576.0
+        ));
+    }
+    for r in result.reads.iter().chain(result.writes.iter()) {
+        s.push_str(&fmt_row(
+            &r.phase,
+            &r.mode,
             r.threads,
             r.clients,
             r.ops_per_s,
-            fmt_ns(r.latency.p50_ns),
-            fmt_ns(r.latency.p99_ns),
-            fmt_ns(r.latency.p999_ns),
-            fmt_ns(r.latency.max_ns),
-            r.mismatches
+            &r.latency,
+            r.cpu_utilization_pct,
+            r.rss_after_bytes,
+            r.peak_rss_bytes,
+            r.mismatches,
         ));
     }
-    if let Some(m) = &result.mixed {
-        s.push_str(&format!(
-            "| mixed | {} | {} | {} | {:.0} | {} | {} | - | - | {} |\n",
-            m.mode,
+    for m in &result.mixed {
+        s.push_str(&fmt_row(
+            "mixed",
+            &m.mode,
             m.threads,
             m.clients,
             m.ops_per_s,
-            fmt_ns(m.read_latency.p50_ns),
-            fmt_ns(m.read_latency.p99_ns),
-            m.errors
+            &m.read_latency,
+            m.cpu_utilization_pct,
+            m.rss_after_bytes,
+            m.peak_rss_bytes,
+            m.errors,
         ));
+    }
+
+    if !result.queries.is_empty() {
+        s.push_str("\n## Queries (embedded)\n\n");
+        s.push_str("| query | dataset | dataset records | work | returned | elapsed ms | ops/s | work/s | CPU % | RSS MB | peak RSS MB | mismatches |\n");
+        s.push_str("|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+        for q in &result.queries {
+            s.push_str(&format!(
+                "| {} | {} | {} | {} {} | {} | {:.3} | {:.2} | {:.0} | {:.1} | {:.1} | {:.1} | {}\n",
+                q.name,
+                q.mode,
+                q.dataset_records,
+                q.work_records,
+                q.work_kind,
+                q.returned_records,
+                q.elapsed_s * 1000.0,
+                q.ops_per_s,
+                q.work_records_per_s,
+                q.cpu_utilization_pct,
+                q.rss_after_bytes as f64 / 1_048_576.0,
+                q.peak_rss_bytes as f64 / 1_048_576.0,
+                q.mismatches
+            ));
+        }
     }
 
     if let Some(ins) = &result.insert {
         s.push_str("\n## Insert\n\n");
         s.push_str(&format!(
-            "- records: {}, batch: {}, elapsed: {:.3}s\n- ops/s: {:.0}, logical MB/s: {:.2}, disk MB/s: {:.2}\n- batch p50/p99/p99.9/max: {} / {} / {} / {}\n- segments: {}, bytes: {}\n- rss: {} bytes, index_ram_bytes: {}, skipmap_len: {}\n",
+            "- records: {}, batch: {}, elapsed: {:.3}s\n- ops/s: {:.0}, logical MB/s: {:.2}, disk MB/s: {:.2}\n- batch p50/p95/p99/p99.9/max: {} / {} / {} / {} / {}\n- segments: {}, segment bytes: {}, dir bytes: {}\n- rss before/after: {} / {} bytes, peak: {} bytes, CPU: {:.1}%, index_ram_bytes: {}, skipmap_len: {}\n",
             ins.records,
             ins.batch,
             ins.elapsed_s,
@@ -1290,26 +2008,42 @@ fn markdown(result: &RunResult) -> String {
             ins.logical_mb_per_s,
             ins.disk_mb_per_s,
             fmt_ns(ins.batch_latency.p50_ns),
+            fmt_ns(ins.batch_latency.p95_ns),
             fmt_ns(ins.batch_latency.p99_ns),
             fmt_ns(ins.batch_latency.p999_ns),
             fmt_ns(ins.batch_latency.max_ns),
             ins.disk_segments,
             ins.disk_bytes,
+            ins.dir_bytes,
+            ins.rss_before_bytes,
             ins.rss_bytes,
+            ins.peak_rss_bytes,
+            ins.cpu_utilization_pct,
             ins.index_ram_bytes,
             ins.skipmap_len
         ));
     }
 
     if let Some(rec) = &result.recover {
-        s.push_str("\n## Recover\n\n");
+        s.push_str("\n## Recovery\n\n");
         s.push_str(&format!(
-            "- rebuild: {:.3}s\n- rss before/after: {} / {} bytes\n- segments: {}, bytes: {}, skipmap_len: {}\n",
-            rec.rebuild_s,
-            rec.rss_before_bytes,
-            rec.rss_after_bytes,
+            "- snapshot open: {:.3}s (watermark {:?}, snapshot bytes {})\n- snapshot rss before/after/peak: {} / {} / {} bytes\n- log replay + index rebuild: {:.3}s (watermark {:?}, CPU {:.1}%)\n- replay rss before/after/peak: {} / {} / {} bytes\n- index_ram_bytes: {}, segments: {}, segment bytes: {}, dir bytes: {}, skipmap_len: {}\n",
+            rec.snapshot_open_s,
+            rec.snapshot_watermark,
+            rec.snapshot_bytes,
+            rec.snapshot_rss_before_bytes,
+            rec.snapshot_rss_after_bytes,
+            rec.snapshot_peak_rss_bytes,
+            rec.log_replay_s,
+            rec.log_replay_watermark,
+            rec.log_replay_cpu_utilization_pct,
+            rec.log_replay_rss_before_bytes,
+            rec.log_replay_rss_after_bytes,
+            rec.log_replay_peak_rss_bytes,
+            rec.index_ram_bytes,
             rec.disk_segments,
             rec.disk_bytes,
+            rec.dir_bytes,
             rec.skipmap_len
         ));
     }
@@ -1323,18 +2057,19 @@ fn markdown(result: &RunResult) -> String {
 
 fn print_summary(result: &RunResult) {
     println!(
-        "\n{:<10} {:<10} {:>8} {:>8} {:>12} {:>10} {:>10} {:>10}",
-        "phase", "mode", "threads", "clients", "ops/s", "p50", "p99", "p99.9"
+        "\n{:<10} {:<10} {:>8} {:>8} {:>12} {:>10} {:>10} {:>10} {:>10}",
+        "phase", "mode", "threads", "clients", "ops/s", "p50", "p95", "p99", "p99.9"
     );
     if let Some(ins) = &result.insert {
         println!(
-            "{:<10} {:<10} {:>8} {:>8} {:>12.0} {:>10} {:>10} {:>10}",
+            "{:<10} {:<10} {:>8} {:>8} {:>12.0} {:>10} {:>10} {:>10} {:>10}",
             "insert",
             "-",
             "-",
             "-",
             ins.ops_per_s,
             fmt_ns(ins.batch_latency.p50_ns),
+            fmt_ns(ins.batch_latency.p95_ns),
             fmt_ns(ins.batch_latency.p99_ns),
             fmt_ns(ins.batch_latency.p999_ns)
         );
@@ -1342,36 +2077,48 @@ fn print_summary(result: &RunResult) {
     if result.recover.is_some() {
         println!("{:<10} {:<10} {:>8} {:>8}", "recover", "-", "-", "-");
     }
-    for r in &result.reads {
+    for r in result.reads.iter().chain(result.writes.iter()) {
         println!(
-            "{:<10} {:<10} {:>8} {:>8} {:>12.0} {:>10} {:>10} {:>10}",
+            "{:<10} {:<10} {:>8} {:>8} {:>12.0} {:>10} {:>10} {:>10} {:>10}",
             r.phase,
             r.mode,
             r.threads,
             r.clients,
             r.ops_per_s,
             fmt_ns(r.latency.p50_ns),
+            fmt_ns(r.latency.p95_ns),
             fmt_ns(r.latency.p99_ns),
             fmt_ns(r.latency.p999_ns)
         );
     }
-    if let Some(m) = &result.mixed {
+    for m in &result.mixed {
         println!(
-            "{:<10} {:<10} {:>8} {:>8} {:>12.0} {:>10} {:>10} {:>10}",
+            "{:<10} {:<10} {:>8} {:>8} {:>12.0} {:>10} {:>10} {:>10} {:>10}",
             "mixed",
             m.mode,
             m.threads,
             m.clients,
             m.ops_per_s,
             fmt_ns(m.read_latency.p50_ns),
+            fmt_ns(m.read_latency.p95_ns),
             fmt_ns(m.read_latency.p99_ns),
-            "-"
+            fmt_ns(m.read_latency.p999_ns)
+        );
+    }
+    for q in &result.queries {
+        println!(
+            "QUERY {:<20} {:>12.0} {}/s (returned {})",
+            q.name, q.work_records_per_s, q.work_kind, q.returned_records
         );
     }
 }
 
-fn write_outputs(result: &RunResult) -> std::io::Result<(PathBuf, PathBuf)> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("bench-results");
+fn write_outputs(result: &RunResult, out_dir: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
+    let dir = if out_dir.is_absolute() {
+        out_dir.to_path_buf()
+    } else {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(out_dir)
+    };
     std::fs::create_dir_all(&dir)?;
     let stem = if result.meta.tag.is_empty() {
         format!("{}-{}", result.meta.date, result.meta.commit)
@@ -1451,6 +2198,15 @@ fn main() {
     } else {
         notes.push("hot: one untimed warmup pass over all keys before the read sweep".to_string());
     }
+    notes.push("writes use the durable default sync_mode=always, integrity enabled at corruption level, encryption off (unless noted)".to_string());
+    notes.push(format!(
+        "TCP server runtime worker_threads={} (available cores by default); client runtime threads are recorded per row",
+        if args.server_threads > 0 {
+            args.server_threads
+        } else {
+            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).max(2)
+        }
+    ));
     notes.push(syscall_note());
     notes.push("flamegraph: see bench-results/flamegraph-* (generated separately with cargo flamegraph/sample)".to_string());
 
@@ -1506,8 +2262,15 @@ fn main() {
         match run_recover(engine, &data_dir, &args) {
             Ok((e, rec)) => {
                 println!(
-                    "RECOVER: {:.3}s, skipmap_len={}, rss {} -> {}",
-                    rec.rebuild_s, rec.skipmap_len, rec.rss_before_bytes, rec.rss_after_bytes
+                    "RECOVER: snapshot open {:.3}s (watermark {:?}, {} bytes); log replay {:.3}s (watermark {:?}), skipmap_len={}, rss {} -> {}",
+                    rec.snapshot_open_s,
+                    rec.snapshot_watermark,
+                    rec.snapshot_bytes,
+                    rec.log_replay_s,
+                    rec.log_replay_watermark,
+                    rec.skipmap_len,
+                    rec.log_replay_rss_before_bytes,
+                    rec.log_replay_rss_after_bytes
                 );
                 recover_result = Some(rec);
                 engine = e;
@@ -1525,10 +2288,29 @@ fn main() {
 
     let engine = Arc::new(engine);
     let mut reads = Vec::new();
-    let mut mixed = None;
+    let mut writes = Vec::new();
+    let mut queries = Vec::new();
+    let mut mixed = Vec::new();
+    let mix_counter = Arc::new(AtomicU64::new(0));
+    let write_counter = Arc::new(AtomicU64::new(0));
+    let tcp_write_counter = Arc::new(AtomicU64::new(0));
 
     match args.mode {
         Mode::Embedded => {
+            if args.queries {
+                queries = run_query_phase(&engine, &args);
+                for q in &queries {
+                    println!(
+                        "QUERY {}: {} rows in {:.3}s, {:.0} {}/s, mismatches {}",
+                        q.name,
+                        q.returned_records,
+                        q.elapsed_s,
+                        q.work_records_per_s,
+                        q.work_kind,
+                        q.mismatches
+                    );
+                }
+            }
             for &threads in &args.threads {
                 if args.warm == Warm::Cold {
                     let note = try_drop_caches();
@@ -1538,9 +2320,10 @@ fn main() {
                 }
                 let r = run_embedded_reads(&engine, &keys, &values, &args, threads, cdf.clone());
                 println!(
-                    "READ embedded threads={threads}: {:.0} ops/s, p50 {} p99 {} p99.9 {}, mismatches {}",
+                    "READ embedded threads={threads}: {:.0} ops/s, p50 {} p95 {} p99 {} p99.9 {}, mismatches {}",
                     r.ops_per_s,
                     fmt_ns(r.latency.p50_ns),
+                    fmt_ns(r.latency.p95_ns),
                     fmt_ns(r.latency.p99_ns),
                     fmt_ns(r.latency.p999_ns),
                     r.mismatches
@@ -1549,21 +2332,42 @@ fn main() {
             }
 
             if args.mixed {
-                let best = reads
-                    .iter()
-                    .max_by(|a, b| a.ops_per_s.partial_cmp(&b.ops_per_s).unwrap())
-                    .expect("read results");
-                let threads = best.threads;
-                let m = run_embedded_mixed(&engine, &keys, &values, &args, threads, cdf.clone());
-                println!(
-                    "MIXED embedded threads={threads}: {:.0} ops/s ({} reads / {} writes), p99 read {} write {}",
-                    m.ops_per_s,
-                    m.reads,
-                    m.writes,
-                    fmt_ns(m.read_latency.p99_ns),
-                    fmt_ns(m.write_latency.p99_ns)
-                );
-                mixed = Some(m);
+                for &threads in &args.threads {
+                    let m = run_embedded_mixed(
+                        &engine,
+                        &keys,
+                        &values,
+                        &args,
+                        threads,
+                        cdf.clone(),
+                        mix_counter.clone(),
+                    );
+                    println!(
+                        "MIXED embedded threads={threads}: {:.0} ops/s ({} reads / {} writes), p99 read {} write {}",
+                        m.ops_per_s,
+                        m.reads,
+                        m.writes,
+                        fmt_ns(m.read_latency.p99_ns),
+                        fmt_ns(m.write_latency.p99_ns)
+                    );
+                    mixed.push(m);
+                }
+            }
+
+            if args.concurrent_writes > 0 {
+                for &threads in &args.threads {
+                    let r = run_embedded_writes(&engine, &args, threads, &write_counter);
+                    println!(
+                        "WRITE embedded threads={threads}: {:.0} ops/s, p50 {} p95 {} p99 {} p99.9 {}, mismatches {}",
+                        r.ops_per_s,
+                        fmt_ns(r.latency.p50_ns),
+                        fmt_ns(r.latency.p95_ns),
+                        fmt_ns(r.latency.p99_ns),
+                        fmt_ns(r.latency.p999_ns),
+                        r.mismatches
+                    );
+                    writes.push(r);
+                }
             }
         }
         Mode::Tcp => {
@@ -1595,9 +2399,10 @@ fn main() {
                     ));
                     rt.shutdown_timeout(Duration::from_secs(1));
                     println!(
-                        "READ tcp threads={threads} clients={clients}: {:.0} ops/s, p50 {} p99 {} p99.9 {}, mismatches {}",
+                        "READ tcp threads={threads} clients={clients}: {:.0} ops/s, p50 {} p95 {} p99 {} p99.9 {}, mismatches {}",
                         r.ops_per_s,
                         fmt_ns(r.latency.p50_ns),
+                        fmt_ns(r.latency.p95_ns),
                         fmt_ns(r.latency.p99_ns),
                         fmt_ns(r.latency.p999_ns),
                         r.mismatches
@@ -1606,35 +2411,61 @@ fn main() {
                 }
 
                 if args.mixed {
-                    let best = reads
-                        .iter()
-                        .max_by(|a, b| a.ops_per_s.partial_cmp(&b.ops_per_s).unwrap())
-                        .expect("read results");
-                    let (threads, clients) = (best.threads, best.clients);
-                    let rt = tokio::runtime::Builder::new_multi_thread()
-                        .worker_threads(threads.max(1))
-                        .enable_all()
-                        .build()
-                        .expect("client runtime");
-                    let m = rt.block_on(run_tcp_mixed(
-                        &addr,
-                        &keys,
-                        &values,
-                        &args,
-                        threads,
-                        clients,
-                        cdf.clone(),
-                    ));
-                    rt.shutdown_timeout(Duration::from_secs(1));
-                    println!(
-                        "MIXED tcp threads={threads} clients={clients}: {:.0} ops/s ({} reads / {} writes), p99 read {} write {}",
-                        m.ops_per_s,
-                        m.reads,
-                        m.writes,
-                        fmt_ns(m.read_latency.p99_ns),
-                        fmt_ns(m.write_latency.p99_ns)
-                    );
-                    mixed = Some(m);
+                    for (&threads, &clients) in args.threads.iter().zip(args.clients.iter()) {
+                        let rt = tokio::runtime::Builder::new_multi_thread()
+                            .worker_threads(threads.max(1))
+                            .enable_all()
+                            .build()
+                            .expect("client runtime");
+                        let m = rt.block_on(run_tcp_mixed(
+                            &addr,
+                            &keys,
+                            &values,
+                            &args,
+                            threads,
+                            clients,
+                            cdf.clone(),
+                            mix_counter.clone(),
+                        ));
+                        rt.shutdown_timeout(Duration::from_secs(1));
+                        println!(
+                            "MIXED tcp threads={threads} clients={clients}: {:.0} ops/s ({} reads / {} writes), p99 read {} write {}",
+                            m.ops_per_s,
+                            m.reads,
+                            m.writes,
+                            fmt_ns(m.read_latency.p99_ns),
+                            fmt_ns(m.write_latency.p99_ns)
+                        );
+                        mixed.push(m);
+                    }
+                }
+
+                if args.tcp_writes > 0 {
+                    for (&threads, &clients) in args.threads.iter().zip(args.clients.iter()) {
+                        let rt = tokio::runtime::Builder::new_multi_thread()
+                            .worker_threads(threads.max(1))
+                            .enable_all()
+                            .build()
+                            .expect("client runtime");
+                        let r = rt.block_on(run_tcp_writes_once(
+                            &addr,
+                            &args,
+                            threads,
+                            clients,
+                            &tcp_write_counter,
+                        ));
+                        rt.shutdown_timeout(Duration::from_secs(1));
+                        println!(
+                            "WRITE tcp threads={threads} clients={clients}: {:.0} ops/s, p50 {} p95 {} p99 {} p99.9 {}, mismatches {}",
+                            r.ops_per_s,
+                            fmt_ns(r.latency.p50_ns),
+                            fmt_ns(r.latency.p95_ns),
+                            fmt_ns(r.latency.p99_ns),
+                            fmt_ns(r.latency.p999_ns),
+                            r.mismatches
+                        );
+                        writes.push(r);
+                    }
                 }
             }
             #[cfg(not(feature = "server"))]
@@ -1668,18 +2499,52 @@ fn main() {
         storage: storage_type(),
         tag: args.tag.clone(),
         args: format!("{args:?}"),
+        command: std::env::args().collect::<Vec<_>>().join(" "),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        arch: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+        rustflags: std::env::var("RUSTFLAGS").unwrap_or_else(|_| "<unset>".to_string()),
+        features: format!(
+            "server={} tls={} crypto={} pqc={} integrity={} test_hooks={}",
+            cfg!(feature = "server"),
+            cfg!(feature = "tls"),
+            cfg!(feature = "crypto"),
+            cfg!(feature = "pqc"),
+            cfg!(feature = "integrity"),
+            cfg!(feature = "test-hooks")
+        ),
+        sync_mode: "always (durable default)".to_string(),
+        integrity: "enabled (level=corruption, verify_on_open=cheap, default)".to_string(),
+        encryption: if args.auth_key {
+            "off (auth_key mode enabled for TCP)".to_string()
+        } else {
+            "off".to_string()
+        },
+        server_threads: if args.server_threads > 0 {
+            args.server_threads
+        } else {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+                .max(2)
+        },
     };
 
     let result = RunResult {
         meta,
         insert: insert_result,
         recover: recover_result,
+        queries,
         reads,
+        writes,
         mixed,
         notes,
     };
 
-    let (json_path, md_path) = match write_outputs(&result) {
+    let out_dir = args
+        .out_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("bench-results"));
+    let (json_path, md_path) = match write_outputs(&result, &out_dir) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: writing results: {e}");
@@ -1692,7 +2557,9 @@ fn main() {
     println!("Markdown: {}", md_path.display());
 
     let failed = result.reads.iter().any(|r| r.mismatches > 0)
-        || result.mixed.as_ref().is_some_and(|m| m.errors > 0);
+        || result.writes.iter().any(|r| r.mismatches > 0)
+        || result.queries.iter().any(|q| q.mismatches > 0)
+        || result.mixed.iter().any(|m| m.errors > 0);
     if failed {
         eprintln!("FAIL: read verification mismatches detected");
         std::process::exit(1);

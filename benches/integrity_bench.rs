@@ -175,6 +175,14 @@ fn recover_bench(args: &[String]) {
         }
     }
 
+    // Clean drop writes a shutdown snapshot; remove it so this baseline truly
+    // measures durable log replay + index reconstruction. Previously the
+    // baseline reopen silently loaded the snapshot and the assertion below
+    // contradicted the actual path being measured.
+    let snapshots = dir.path().join("snapshots");
+    if snapshots.exists() {
+        fs::remove_dir_all(&snapshots).unwrap();
+    }
     let start = Instant::now();
     let engine = recover_options(dir.path()).open().unwrap();
     let no_snapshot = start.elapsed().as_secs_f64();
@@ -281,27 +289,23 @@ fn snapshot_latency_bench(args: &[String]) {
 }
 
 fn recover_options(dir: &Path) -> StorageOptions {
-    let mut options = StorageOptions::new(dir)
+    let options = StorageOptions::new(dir)
         .segment_size(1024 * 1024)
         .max_index_ram_bytes(4 * 1024 * 1024 * 1024)
         .integrity(integrity_options(VerifyOnOpen::Cheap, false));
     #[cfg(feature = "test-hooks")]
-    {
-        options = options.sync_mode("off");
-    }
+    let options = options.sync_mode("off");
     options
 }
 
 fn build_synthetic_db(dir: &Path, total_mb: u64) {
     let template_dir = tempfile::tempdir().unwrap();
     let template = {
-        let mut options = StorageOptions::new(template_dir.path())
+        let options = StorageOptions::new(template_dir.path())
             .segment_size(32 * 1024 * 1024)
             .max_index_ram_bytes(256 * 1024 * 1024);
         #[cfg(feature = "test-hooks")]
-        {
-            options = options.sync_mode("off");
-        }
+        let options = options.sync_mode("off");
         let engine = options
             .integrity(IntegrityOptions {
                 enabled: false,

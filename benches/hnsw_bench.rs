@@ -2,28 +2,30 @@
 
 use criterion::{
     BatchSize, BenchmarkGroup, BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group,
-    criterion_main, measurement::WallTime,
+    measurement::WallTime,
 };
 use liven::embed::{Liven, LivenConfig};
 use liven::memory::{
-    DEFAULT_MEMORY_STREAM, MemoryRecord, MemoryStore, NewMemory, Recalled, quantize,
+    DEFAULT_MEMORY_STREAM, HnswParams, MemoryRecord, MemoryStore, NewMemory, Recalled, quantize,
 };
 use liven::types::DataValue;
 use ordered_float::OrderedFloat;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde_json::json;
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::hint::black_box;
 use std::path::Path;
 use std::sync::{
     Barrier,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
-const QUERY_COUNT: usize = 8;
+mod common;
+
+const QUERY_COUNT: usize = 128;
 const LOAD_BATCH: usize = 256;
 const INSERT_BATCH: u64 = 64;
 
@@ -86,14 +88,13 @@ impl Workload {
     }
 
     fn open(&self, path: &Path) -> Liven {
-        let mut config = LivenConfig {
+        let config = LivenConfig {
             // Budget only, not preallocated. Leave headroom for graph construction.
             max_index_ram_mb: (self.size * (self.dim + 4096)).div_ceil(1 << 20).max(64),
             max_segment_mb: 128,
             snapshot_interval_secs: 0,
             ..LivenConfig::default()
         };
-        config.integrity.enabled = false;
         Liven::open_with_config(path, config).expect("open HNSW benchmark database")
     }
 
@@ -171,16 +172,56 @@ fn recall(store: &MemoryStore, query: &[f32], k: usize, filtered: bool) -> Vec<R
     }
 }
 
-// Return exact unfiltered and filtered top-k for each query, using the same
-// quantized cosine distance as HNSW. Keep only top-k, even for 1M rows.
-fn exact_neighbors(case: &Workload, queries: &[Vec<f32>]) -> Vec<[Vec<String>; 2]> {
-    fn norm(vector: &[i8]) -> f32 {
-        (vector
-            .iter()
-            .map(|&v| i64::from(v) * i64::from(v))
-            .sum::<i64>() as f32)
-            .sqrt()
+// Compute ground truth from the durable vectors and metadata, not from
+// graph candidates or a regenerated random stream.
+fn read_corpus(case: &Workload, db: &Liven) -> Vec<(Vec<i8>, bool)> {
+    let engine = db.engine();
+    (0..case.size)
+        .map(|row| {
+            let record = engine
+                .get(DEFAULT_MEMORY_STREAM, &id(row))
+                .expect("read stored ground-truth record")
+                .expect("ground-truth record is missing");
+            let DataValue::Object(mut fields) = record.value else {
+                panic!("unexpected ground-truth record type");
+            };
+            let Some(DataValue::Vector(vector)) = fields.remove("embedding") else {
+                panic!("ground-truth embedding is missing");
+            };
+            let Some(DataValue::String(metadata)) = fields.remove("metadata") else {
+                panic!("ground-truth metadata is missing");
+            };
+            let metadata: serde_json::Value = serde_json::from_str(&metadata).unwrap();
+            let eligible = metadata["selected"].as_bool().expect("selected flag");
+            assert_eq!(eligible, case.selected(row));
+            assert_eq!(vector.len(), case.dim);
+            (vector, eligible)
+        })
+        .collect()
+}
+
+fn norm(vector: &[i8]) -> f32 {
+    (vector.iter().map(|&v| i64::from(v).pow(2)).sum::<i64>() as f32).sqrt()
+}
+
+fn cosine_distance(a: &[i8], an: f32, b: &[i8], bn: f32) -> f32 {
+    if an == 0.0 || bn == 0.0 {
+        return 1.0;
     }
+    let dot: i64 = a
+        .iter()
+        .zip(b)
+        .map(|(&v, &q)| i64::from(v) * i64::from(q))
+        .sum();
+    1.0 - dot as f32 / (an * bn)
+}
+
+// Keep just top k per query, ordering equal distances by fixture key.
+fn exact_neighbors(
+    case: &Workload,
+    corpus: &[(Vec<i8>, bool)],
+    queries: &[Vec<f32>],
+) -> Vec<[Vec<usize>; 2]> {
     let queries: Vec<_> = queries
         .iter()
         .map(|q| {
@@ -190,26 +231,11 @@ fn exact_neighbors(case: &Workload, queries: &[Vec<f32>]) -> Vec<[Vec<String>; 2
         })
         .collect();
     let mut nearest = vec![[BinaryHeap::new(), BinaryHeap::new()]; queries.len()];
-    let mut rng = StdRng::seed_from_u64(case.seed);
-    for row in 0..case.size {
-        let vector = quantize(&case.vector(&mut rng));
-        let n = norm(&vector);
+    for (row, (vector, eligible)) in corpus.iter().enumerate() {
+        let n = norm(vector);
         for ((q, qn), heaps) in queries.iter().zip(&mut nearest) {
-            let dot: i64 = vector
-                .iter()
-                .zip(q)
-                .map(|(&v, &q)| i64::from(v) * i64::from(q))
-                .sum();
-            let distance = if n == 0.0 || *qn == 0.0 {
-                1.0
-            } else {
-                1.0 - dot as f32 / (n * qn)
-            };
-            let candidate = (OrderedFloat(distance), row);
-            for heap in heaps
-                .iter_mut()
-                .take(if case.selected(row) { 2 } else { 1 })
-            {
+            let candidate = (OrderedFloat(cosine_distance(vector, n, q, *qn)), row);
+            for heap in heaps.iter_mut().take(if *eligible { 2 } else { 1 }) {
                 if heap.len() < case.k {
                     heap.push(candidate);
                 } else if candidate < *heap.peek().unwrap() {
@@ -220,15 +246,239 @@ fn exact_neighbors(case: &Workload, queries: &[Vec<f32>]) -> Vec<[Vec<String>; 2
     }
     nearest
         .into_iter()
-        .map(|heaps| heaps.map(|heap| heap.into_iter().map(|(_, row)| id(row)).collect()))
+        .map(|heaps| {
+            heaps.map(|heap| {
+                heap.into_sorted_vec()
+                    .into_iter()
+                    .map(|(_, row)| row)
+                    .collect()
+            })
+        })
         .collect()
+}
+
+fn queries(case: &Workload) -> Vec<Vec<f32>> {
+    let mut rng = StdRng::seed_from_u64(case.seed ^ 0xd1b5_4a32_d192_ed03);
+    (0..QUERY_COUNT).map(|_| case.vector(&mut rng)).collect()
+}
+
+fn verify_hits(
+    hits: &[Recalled],
+    query: &[f32],
+    expected: &[usize],
+    corpus: &[(Vec<i8>, bool)],
+    filtered: bool,
+) -> usize {
+    assert_eq!(
+        hits.len(),
+        expected.len(),
+        "recall returned too few or too many results"
+    );
+    let q = quantize(query);
+    let qn = norm(&q);
+    let mut seen = HashSet::with_capacity(hits.len());
+    let mut previous = f32::INFINITY;
+    for hit in hits {
+        let row: usize = hit
+            .memory
+            .id
+            .strip_prefix("memory-")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(seen.insert(row), "duplicate HNSW hit");
+        let (vector, eligible) = &corpus[row];
+        assert!(
+            !filtered || (*eligible && selected(&hit.memory)),
+            "filter mismatch"
+        );
+        let score = 1.0 - cosine_distance(vector, norm(vector), &q, qn);
+        assert!((hit.score - score).abs() <= 1e-6, "cosine score mismatch");
+        assert!(hit.score <= previous, "hits not ordered by score");
+        previous = hit.score;
+    }
+    expected.iter().filter(|row| seen.contains(row)).count()
+}
+
+// RSS sampling is separate from the sequential accuracy/latency measurements.
+// The delta is a process-level proxy: stacks, allocator caches and other
+// mappings are included; short-lived search allocations may escape sampling.
+fn concurrent_search(
+    case: &Workload,
+    store: &MemoryStore,
+    queries: &[Vec<f32>],
+    filtered: bool,
+) -> serde_json::Value {
+    let before = common::rss_bytes();
+    let gate = Barrier::new(case.threads + 1);
+    let finished = AtomicUsize::new(0);
+    struct WorkerDone<'a>(&'a AtomicUsize);
+    impl Drop for WorkerDone<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Release);
+        }
+    }
+    let expected = if filtered {
+        (case.size * case.filter_pct / 100).min(case.k)
+    } else {
+        case.k
+    };
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..case.threads)
+            .map(|worker| {
+                let gate = &gate;
+                let finished = &finished;
+                scope.spawn(move || {
+                    let _done = WorkerDone(finished);
+                    gate.wait();
+                    let mut histogram = hdrhistogram::Histogram::<u64>::new(3).unwrap();
+                    let start = Instant::now();
+                    let mut next = worker;
+                    while start.elapsed() < Duration::from_secs(2) {
+                        let query = &queries[next % queries.len()];
+                        let begin = Instant::now();
+                        let hits = recall(store, query, case.k, filtered);
+                        histogram
+                            .record((begin.elapsed().as_nanos() as u64).max(1))
+                            .unwrap();
+                        assert_eq!(hits.len(), expected);
+                        assert!(!filtered || hits.iter().all(|hit| selected(&hit.memory)));
+                        next += case.threads;
+                    }
+                    (histogram, start.elapsed())
+                })
+            })
+            .collect();
+        gate.wait();
+        let mut peak = before;
+        let mut samples = 0;
+        while finished.load(Ordering::Acquire) != case.threads {
+            let rss = common::rss_bytes();
+            if rss > 0 {
+                samples += 1;
+                peak = peak.max(rss);
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let mut hist = hdrhistogram::Histogram::<u64>::new(3).unwrap();
+        let mut elapsed = Duration::ZERO;
+        for worker in workers {
+            let (worker_hist, wall) = worker.join().unwrap();
+            hist.add(worker_hist).unwrap();
+            elapsed = elapsed.max(wall);
+        }
+        json!({"filtered": filtered, "threads": case.threads, "operations": hist.len(),
+            "ops_per_s": hist.len() as f64 / elapsed.as_secs_f64(),
+            "p50_ns": hist.value_at_quantile(0.50), "p95_ns": hist.value_at_quantile(0.95),
+            "p99_ns": hist.value_at_quantile(0.99), "rss_samples": samples,
+            "rss_before_bytes": before, "rss_sampled_peak_bytes": peak,
+            "rss_sampled_delta_bytes": (before != 0 && samples > 0).then(|| peak - before)})
+    })
+}
+
+// Single-case mode for the accuracy matrix. A separate process per parameter
+// case keeps peak RSS comparable; the warm query timers exclude validation.
+fn accuracy() {
+    assert!(
+        !cfg!(feature = "test-hooks"),
+        "accuracy must use the production manifest"
+    );
+    let case = Workload::from_env();
+    let read = |name, default| match std::env::var(name) {
+        Ok(value) => value.parse::<usize>().expect("invalid HNSW parameter"),
+        Err(std::env::VarError::NotPresent) => default,
+        Err(err) => panic!("{err}"),
+    };
+    let defaults = HnswParams::default();
+    let params = HnswParams {
+        m: read("LIVEN_HNSW_M", defaults.m),
+        ef_construction: read("LIVEN_HNSW_EF_CONSTRUCTION", defaults.ef_construction),
+        ef_search: read("LIVEN_HNSW_EF_SEARCH", defaults.ef_search),
+    };
+    assert!((2..=64).contains(&params.m));
+    assert!((2 * params.m..=case.size).contains(&params.ef_construction));
+    assert!((case.k..=case.size).contains(&params.ef_search));
+
+    // Hand-check the oracle metric before comparing the production traversal.
+    for (b, expected) in [([1, 0], 0.0), ([0, 1], 1.0), ([-1, 0], 2.0), ([0, 0], 1.0)] {
+        assert_eq!(cosine_distance(&[1, 0], 1.0, &b, norm(&b)), expected);
+    }
+    let dir = case.fixture();
+    let db = case.open(dir.path());
+    let before = db.index_usage().used_bytes;
+    let rss = common::rss_bytes();
+    let cpu = common::cpu_time_ns();
+    let start = Instant::now();
+    let store = db.memory(&[]).with_index_params(params);
+    store.rebuild_index().expect("construct HNSW graph");
+    let build = common::sample_resources(cpu, start, rss);
+    let index_bytes = db.index_usage().used_bytes.checked_sub(before).unwrap();
+    assert!(index_bytes > 0);
+    let queries = queries(&case);
+    let concurrent =
+        [false, true].map(|filtered| concurrent_search(&case, &store, &queries, filtered));
+    let corpus = read_corpus(&case, &db);
+    let truth = exact_neighbors(&case, &corpus, &queries);
+    let modes: Vec<_> = [false, true]
+        .into_iter()
+        .map(|filtered| {
+            // Sample scores, misses and individual latencies for reproducible aggregation.
+            let mut ns = Vec::with_capacity(queries.len());
+            let mut overlap = Vec::with_capacity(queries.len());
+            let mut total = 0;
+            for (query, answers) in queries.iter().zip(&truth) {
+                let expected = &answers[usize::from(filtered)];
+                let start = Instant::now();
+                let hits = recall(&store, query, case.k, filtered);
+                ns.push(start.elapsed().as_nanos() as u64);
+                let matched = verify_hits(&hits, query, expected, &corpus, filtered);
+                if params.ef_search == case.size {
+                    assert_eq!(
+                        matched,
+                        expected.len(),
+                        "full-width traversal disagrees with exhaustive search"
+                    );
+                }
+                overlap.push(matched);
+                total += expected.len();
+            }
+            let matched = overlap.iter().sum::<usize>();
+            json!({"filtered": filtered, "matched": matched, "total": total,
+            "recall": (total != 0).then(|| matched as f64 / total as f64),
+            "latency": common::lat_from_values(&ns), "query_ns": ns, "query_matches": overlap,
+            "timed_ops_per_s": ns.len() as f64 * 1e9 / ns.iter().sum::<u64>() as f64})
+        })
+        .collect();
+    // Observe predicate-visible candidates without instrumenting timed queries.
+    // Repeated IDs show that a candidate was rechecked in a wider round;
+    // this is not a count of graph traversal visits or distances computed.
+    let filter_checks: Vec<_> = queries.iter().map(|query| {
+        let mut checked = 0;
+        let mut seen = HashSet::new();
+        let hits = store.recall_filtered(query, case.k, |record| {
+            checked += 1;
+            seen.insert(record.id.clone());
+            selected(record)
+        }).expect("filtered candidate observation");
+        assert!(hits.iter().all(|hit| selected(&hit.memory)));
+        json!({"predicate_calls": checked, "unique_ids": seen.len(), "rechecks": checked - seen.len()})
+    }).collect();
+    println!(
+        "{}",
+        json!({"records": case.size, "dimensions": case.dim, "k": case.k,
+        "filter_pct": case.filter_pct, "seed": case.seed, "queries_per_mode": queries.len(),
+        "m": params.m, "ef_construction": params.ef_construction, "ef_search": params.ef_search,
+        "build": build, "index_estimated_bytes": index_bytes, "disk_bytes": common::dir_bytes(dir.path()),
+        "peak_process_rss_bytes": common::peak_rss_bytes(), "test_hooks": cfg!(feature = "test-hooks"),
+        "modes": modes, "concurrent_search": concurrent, "filtered_candidate_checks": filter_checks})
+    );
 }
 
 fn report_accuracy(
     case: &Workload,
     store: &MemoryStore,
     queries: &[Vec<f32>],
-    truth: &[[Vec<String>; 2]],
+    truth: &[[Vec<usize>; 2]],
     filtered: bool,
 ) {
     let (mut matched, mut total) = (0, 0);
@@ -239,7 +489,7 @@ fn report_accuracy(
         assert!(!filtered || hits.iter().all(|hit| selected(&hit.memory)));
         matched += expected
             .iter()
-            .filter(|id| hits.iter().any(|hit| &hit.memory.id == *id))
+            .filter(|&&row| hits.iter().any(|hit| hit.memory.id == id(row)))
             .count();
         total += expected.len();
     }
@@ -302,29 +552,21 @@ fn bench_warm(
     fixture: &impl Fn() -> Liven,
     queries: &[Vec<f32>],
 ) {
-    let store = OnceCell::new();
-    let truth = OnceCell::new();
+    let state = OnceCell::new();
     for (name, filtered) in [("warm_recall", false), ("filtered_recall", true)] {
         let reported = OnceCell::new();
         let mut next = 0;
         group.bench_function(BenchmarkId::new(name, case.label()), |b| {
-            let store = store.get_or_init(|| {
+            let (store, truth) = state.get_or_init(|| {
                 let db = fixture();
                 let before = db.index_usage().used_bytes;
                 let rss_before = rss_kib();
                 let store = warm(&db);
                 report_memory(before, db.index_usage().used_bytes, rss_before, rss_kib());
-                store
+                let truth = exact_neighbors(case, &read_corpus(case, &db), queries);
+                (store, truth)
             });
-            reported.get_or_init(|| {
-                report_accuracy(
-                    case,
-                    store,
-                    queries,
-                    truth.get_or_init(|| exact_neighbors(case, queries)),
-                    filtered,
-                )
-            });
+            reported.get_or_init(|| report_accuracy(case, store, queries, truth, filtered));
             b.iter(|| {
                 let query = &queries[next % queries.len()];
                 next += 1;
@@ -426,8 +668,7 @@ fn mixed_sample(
 
 fn hnsw_bench(c: &mut Criterion) {
     let case = Workload::from_env();
-    let mut rng = StdRng::seed_from_u64(case.seed ^ 0xd1b5_4a32_d192_ed03);
-    let queries: Vec<_> = (0..QUERY_COUNT).map(|_| case.vector(&mut rng)).collect();
+    let queries = queries(&case);
     let dir = OnceCell::new();
     let fixture = || case.open(dir.get_or_init(|| case.fixture()).path());
     let mut group = c.benchmark_group("hnsw");
@@ -459,6 +700,38 @@ fn hnsw_bench(c: &mut Criterion) {
     group.bench_function(BenchmarkId::new("insert", case.label()), |b| {
         b.iter_custom(|iterations| insert_sample(&case, iterations));
     });
+
+    // Insertion into an already-warmed full-size graph. The reconstruction is
+    // in setup (excluded); the timed operation is one durable remember() into
+    // the full graph. Skip 1M to avoid 10 multi-second reconstructions.
+    if case.size <= 100_000 {
+        let next_id = AtomicU64::new(case.size as u64);
+        group.sampling_mode(SamplingMode::Flat);
+        group.sample_size(10);
+        group.throughput(Throughput::Elements(1));
+        group.bench_function(BenchmarkId::new("insert_full_graph", case.label()), |b| {
+            b.iter_batched(
+                || {
+                    let db = case.open(dir.get_or_init(|| case.fixture()).path());
+                    let store = warm(&db);
+                    (store, db)
+                },
+                |(store, _db)| {
+                    let row = next_id.fetch_add(1, Ordering::Relaxed) as usize;
+                    let memory = NewMemory::new(
+                        "benchmark memory",
+                        case.vector(&mut StdRng::seed_from_u64(case.seed ^ row as u64)),
+                    )
+                    .id(id(row))
+                    .metadata(json!({"selected": case.selected(row)}));
+                    black_box(store.remember(memory).expect("insert into full graph"));
+                },
+                BatchSize::PerIteration,
+            );
+        });
+        group.sampling_mode(SamplingMode::Auto);
+    }
+    group.sample_size(10);
     for (name, measure_writes) in [("mixed_recall", false), ("mixed_write", true)] {
         // An independent working directory per case keeps the restart fixture immutable.
         let working = OnceCell::new();
@@ -482,4 +755,11 @@ fn hnsw_bench(c: &mut Criterion) {
 }
 
 criterion_group!(benches, hnsw_bench);
-criterion_main!(benches);
+fn main() {
+    if std::env::args().any(|arg| arg == "--accuracy") {
+        accuracy();
+    } else {
+        benches();
+        Criterion::default().configure_from_args().final_summary();
+    }
+}

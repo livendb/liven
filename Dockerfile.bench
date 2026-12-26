@@ -27,28 +27,26 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY benches ./benches
-COPY tests ./tests
+COPY scripts/bench-production.sh ./scripts/bench-production.sh
 # Copy pre-built UI assets (required by #[derive(RustEmbed)] in src/server.rs)
 COPY --from=ui-builder /ui/dist ./ui/dist
 # Disable CPU-specific optimizations for reproducibility.
 # -C target-cpu=x86-64 generates code compatible with any x86-64 CPU.
 # This ensures benchmarks produce similar results across machines.
-ENV RUSTFLAGS="-C target-cpu=x86-64 -C opt-level=3"
+ENV RUSTFLAGS="-C target-cpu=x86-64-v2 -C opt-level=3"
 ENV CARGO_PROFILE_RELEASE_LTO=fat
 ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 ENV CARGO_PROFILE_RELEASE_DEBUG=false
 ENV CARGO_PROFILE_RELEASE_STRIP=symbols
-# Build everything (release profile)
-RUN cargo build --release --locked --features full 2>&1
-# Build benchmarks specifically (separate from main build)
-RUN cargo bench --no-run --locked 2>&1
-# Run benchmarks with criterion's machine-readable output
-# The --bench flag runs the engine_bench benchmark binary directly
+# Prebuild the hook-free production engine benchmark. Hook-dependent
+# diagnostics are deliberately run separately by the campaign runner.
+RUN bash scripts/bench-production.sh bench --bench engine_bench --no-run
 CMD ["sh", "-c", "echo '=== LIVEN Benchmark Results ===' && \
     echo 'Rust version:' && rustc --version && \
-    echo 'Target CPU: x86-64 (generic)' && \
+    echo 'Target CPU: x86-64-v2' && \
     echo 'Date:' && date -u '+%Y-%m-%dT%H:%M:%SZ' && \
     echo '' && \
-    cargo bench --locked 2>&1 && \
+    export CRITERION_HOME=$(mktemp -d /tmp/liven-criterion.XXXXXX) && \
+    bash scripts/bench-production.sh bench --bench engine_bench 2>&1 && \
     echo '' && \
     echo '=== Benchmark Complete ==='"]

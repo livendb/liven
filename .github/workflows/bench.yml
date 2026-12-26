@@ -75,6 +75,8 @@ jobs:
       BENCH_SEGMENT_MB: "256"
       BENCH_MAX_FDS: "64"
       BENCH_MAX_INDEX_RAM_MB: "1024"
+      BENCH_WRITE_OPS: "2000"
+      BENCH_MIXED_OPS: "5000"
 
     steps:
       - name: Checkout
@@ -107,11 +109,26 @@ jobs:
         with:
           key: load-bench
 
+      - name: Record runner hardware
+        shell: bash
+        run: |
+          mkdir -p bench-results
+          {
+            echo "### runner"
+            uname -a
+            nproc
+            lscpu
+            free -h
+            df -h .
+            rustc -Vv
+            cargo -V
+          } | tee bench-results/runner-hardware.txt
+
       - name: Create results directory
         run: mkdir -p bench-results
 
       - name: Build benchmark (release)
-        run: cargo bench --features full --bench load_bench --no-run
+        run: bash scripts/bench-production.sh bench --bench load_bench --no-run
 
       - name: Embedded, hot page cache
         if: env.BENCH_MODE == 'embedded' || env.BENCH_MODE == 'both'
@@ -125,7 +142,7 @@ jobs:
           for i in 1 2 3 4 5; do
             if [ "$i" -gt "$BENCH_RUNS" ]; then break; fi
             TAG="ci-embedded-hot-r${i}"
-            cargo bench --features full --bench load_bench -- \
+            bash scripts/bench-production.sh bench --bench load_bench -- \
               --records "$BENCH_RECORDS" \
               --reads "$BENCH_READS" \
               --value-size 128 \
@@ -139,7 +156,8 @@ jobs:
               --segment-mb "$BENCH_SEGMENT_MB" \
               --max-fds "$BENCH_MAX_FDS" \
               --max-index-ram-mb "$BENCH_MAX_INDEX_RAM_MB" \
-              --tag "$TAG" \
+              --mixed --mixed-ops "$BENCH_MIXED_OPS" --query-phase --concurrent-writes "$BENCH_WRITE_OPS" \
+              --out-dir "$PWD/bench-results" --tag "$TAG" \
               2>&1 | tee "bench-results/${TAG}.log"
           done
 
@@ -155,12 +173,12 @@ jobs:
           for i in 1 2 3 4 5; do
             if [ "$i" -gt "$BENCH_RUNS" ]; then break; fi
             TAG="ci-tcp-hot-r${i}"
-            cargo bench --features full --bench load_bench -- \
+            bash scripts/bench-production.sh bench --bench load_bench -- \
               --records "$BENCH_RECORDS" \
               --reads "$BENCH_READS" \
               --value-size 128 \
               --key-len 16 \
-              --mode tcp \
+              --mode tcp --auth-key \
               --threads "$BENCH_THREADS" \
               --batch "$BENCH_BATCH" \
               --read-pattern "$BENCH_PATTERN" \
@@ -169,7 +187,8 @@ jobs:
               --segment-mb "$BENCH_SEGMENT_MB" \
               --max-fds "$BENCH_MAX_FDS" \
               --max-index-ram-mb "$BENCH_MAX_INDEX_RAM_MB" \
-              --tag "$TAG" \
+              --mixed --mixed-ops "$BENCH_MIXED_OPS" --tcp-writes "$BENCH_WRITE_OPS" \
+              --out-dir "$PWD/bench-results" --tag "$TAG" \
               2>&1 | tee "bench-results/${TAG}.log"
           done
 
@@ -185,7 +204,7 @@ jobs:
           for i in 1 2 3 4 5; do
             if [ "$i" -gt "$BENCH_RUNS" ]; then break; fi
             TAG="ci-embedded-cold-r${i}"
-            cargo bench --features full --bench load_bench -- \
+            bash scripts/bench-production.sh bench --bench load_bench -- \
               --records "$BENCH_RECORDS" \
               --reads "$BENCH_READS" \
               --value-size 128 \
@@ -199,7 +218,7 @@ jobs:
               --segment-mb "$BENCH_SEGMENT_MB" \
               --max-fds "$BENCH_MAX_FDS" \
               --max-index-ram-mb "$BENCH_MAX_INDEX_RAM_MB" \
-              --tag "$TAG" \
+              --out-dir "$PWD/bench-results" --tag "$TAG" \
               2>&1 | tee "bench-results/${TAG}.log"
           done
 
@@ -211,12 +230,12 @@ jobs:
           for i in 1 2 3 4 5; do
             if [ "$i" -gt "$BENCH_RUNS" ]; then break; fi
             TAG="ci-tcp-cold-r${i}"
-            cargo bench --features full --bench load_bench -- \
+            bash scripts/bench-production.sh bench --bench load_bench -- \
               --records "$BENCH_RECORDS" \
               --reads "$BENCH_READS" \
               --value-size 128 \
               --key-len 16 \
-              --mode tcp \
+              --mode tcp --auth-key \
               --threads "$BENCH_THREADS" \
               --batch "$BENCH_BATCH" \
               --read-pattern "$BENCH_PATTERN" \
@@ -225,7 +244,7 @@ jobs:
               --segment-mb "$BENCH_SEGMENT_MB" \
               --max-fds "$BENCH_MAX_FDS" \
               --max-index-ram-mb "$BENCH_MAX_INDEX_RAM_MB" \
-              --tag "$TAG" \
+              --out-dir "$PWD/bench-results" --tag "$TAG" \
               2>&1 | tee "bench-results/${TAG}.log"
           done
 
@@ -233,11 +252,12 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: load-bench-${{ github.run_id }}
+          name: load-bench-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             bench-results/ci-*.log
             bench-results/*ci-*.json
             bench-results/*ci-*.md
+            bench-results/runner-hardware.txt
           if-no-files-found: warn
           retention-days: 30
 
