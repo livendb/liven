@@ -1,10 +1,15 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/logo.svg">
-    <img src="./assets/logo.svg" alt="LivenDB" width="80" height="80">
-  </picture>
-  <br/>
-  <strong>LivenDB</strong>
+    <picture>
+      <source
+        media="(prefers-color-scheme: dark)"
+        srcset="assets/livendb-logo-dark.svg"
+      />
+      <img
+        src="assets/livendb-logo.svg"
+        alt="LivenDB"
+        width="247"
+      />
+    </picture>
 </p>
 
 <p align="center">
