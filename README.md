@@ -114,23 +114,23 @@ Add the dependency with the features you need:
 
 ```toml
 [dependencies]
-liven = "0.4.2"                        # embedded + integrity; add features = ["full"] for the server bundle
+liven = "0.5.0"                        # embedded + integrity; add features = ["full"] for the server bundle
 ```
 
 For a minimal embedded build with no server, TUI, or TLS:
 
 ```toml
 [dependencies]
-liven = { version = "0.4.2", default-features = false }      # core only
+liven = { version = "0.5.0", default-features = false }      # core only
 ```
 
 Select one of these alternatives:
 
 ```toml
 [dependencies]
-liven = { version = "0.4.2", default-features = false, features = ["tls"] }   # core + TLS
-liven = { version = "0.4.2", default-features = false, features = ["server", "tls"] }  # core + server + TLS
-liven = { version = "0.4.2", features = ["tui"] }  # embedded + integrity + TUI
+liven = { version = "0.5.0", default-features = false, features = ["tls"] }   # core + TLS
+liven = { version = "0.5.0", default-features = false, features = ["server", "tls"] }  # core + server + TLS
+liven = { version = "0.5.0", features = ["tui"] }  # embedded + integrity + TUI
 ```
 
 ---
@@ -342,7 +342,8 @@ notification.
 Resume fails without sending partial results if required global log history was
 removed by retention or compaction, the cursor is ahead of the log, or matching
 replay output exceeds `limits.max_scan_results`. This is a record-count limit,
-not a byte budget or a bound on the number of frames scanned.
+not a byte budget or a bound on the number of frames scanned. The CLI uses
+`liven tail <stream> --after <sequence>` for the same durable replay.
 
 ### Custom configuration
 
@@ -554,7 +555,7 @@ Explicit admin key creation and `liven reset-key` are unaffected.
 
 ---
 
-## Read-only MCP bridge (v0.4.2)
+## Read-only MCP bridge
 
 Build the same `liven` binary with `cargo build --release --features mcp` (client only) or `cargo build --release --features full` (also includes the database server). `liven start` never starts MCP. Run one independent `liven mcp` process per target instance. It uses STDIO, not an HTTP listener, and does not open a database directory.
 

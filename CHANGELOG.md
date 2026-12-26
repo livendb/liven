@@ -3,6 +3,45 @@
 All notable changes to LivenDB are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow semver.
 
+## [0.5.0]
+
+Resumable subscriptions, filter-aware memory recall, and a reusable HNSW
+benchmark harness. No storage format change or migration is required.
+
+### Added
+
+- Resume durable events with `.listen(after(N))`, `tail("stream", after(N))`,
+  or `liven tail <stream> --after N`. Rust clients can use `listen_after`,
+  `tail_stream_after`, and the embedded `execute_query_stream_after` helper.
+- Search for up to `k` qualifying memories with `recall(vector, k, predicate)`,
+  the Rust `recall_filtered` client and query builder, or the read-only MCP
+  recall tool's optional `predicate`. `recall(vector, k) | filter(predicate)`
+  still filters only the initial top `k` results.
+- Add the [HNSW Criterion benchmark guide](https://github.com/livendb/liven/blob/main/benches/README.md)
+  and configurable warm, cold, reconstruction, insertion, filtered, and
+  concurrent workloads.
+  Accuracy is checked against exact search over stored quantized vectors;
+  index accounting and process RSS are reported separately.
+
+### Fixed
+
+- Report broadcast lag and terminate affected subscriptions with a safe resume
+  cursor instead of silently skipping events. Preserve the replay-to-live
+  handoff and release resources on disconnect or cancellation.
+- Recheck recalled records for replacement, deletion, or expiry before
+  returning them. Stop cancelled recall cooperatively and do not publish a
+  partially rebuilt HNSW index.
+- Keep the shell installers aligned with the release ZIP archives and mandatory
+  `SHA256SUMS` checks.
+
+### Limits
+
+- Delivery is not exactly-once. Resume with the same query and visibility;
+  do not checkpoint a partially delivered state scan. Durable replay requires
+  retained log history and is capped by `limits.max_scan_results` records.
+- Recall remains approximate and non-transactional. Selective predicates can
+  increase search work; `k` limits results, not work or temporary search memory.
+
 ## [0.4.2]
 
 Maintenance release. No runtime, API or storage format changes.

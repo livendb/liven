@@ -41,6 +41,15 @@ cargo build --release --features full
 - Property tests use `proptest`; integration tests go in `tests/`.
 - Benchmarks are in `benches/` and use `criterion`. See the [HNSW benchmark guide](benches/README.md) for reproducible recall workloads and measurement methodology.
 
+## Release packaging
+
+Build the dashboard before packaging a release with `full` features. The source
+package intentionally includes the built dashboard under `ui/dist/` for
+`rust-embed`; do not commit that output. From an otherwise clean tree, inspect
+it with `cargo package --locked --allow-dirty --list` after the dashboard build.
+Release binary archives contain only the executable and the runtime config; the
+release workflow publishes their checksums separately in `SHA256SUMS`.
+
 ## Code Style
 
 We follow standard Rust conventions enforced by `cargo fmt` and `cargo clippy`. Key guidelines:
