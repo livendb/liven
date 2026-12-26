@@ -5,17 +5,7 @@ on:
   schedule:
     # Weekly, Monday 04:00 UTC (after the load benchmark).
     - cron: "0 4 * * 1"
-  push:
-    branches: [main]
-    paths:
-      - "src/crypto.rs"
-      - "src/pqc.rs"
-      - "src/storage.rs"
-      - "src/executor.rs"
-      - "benches/write_path_bench.rs"
-      - "benches/crypto_bench.rs"
-      - "scripts/run-bench-linux.sh"
-      - ".github/workflows/bench-crypto.yml"
+
 
 permissions:
   contents: read

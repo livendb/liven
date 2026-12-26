@@ -1,10 +1,6 @@
 name: Build & Verify Liven
 
 on:
-  push:
-    branches: [main]
-    tags-ignore:
-      - "**"
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -16,7 +12,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # ── Fast check: runs on every PR and push ──
+  # ── Fast check: runs for PRs, manual builds, and release builds ──
   check:
     name: Lint & Core Tests
     runs-on: ubuntu-latest
