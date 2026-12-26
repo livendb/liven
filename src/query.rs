@@ -193,6 +193,16 @@ impl Pipeline {
         self
     }
 
+    /// Recall up to `k` matching memories. Must come directly after `from(...)`.
+    pub fn recall_filtered(mut self, query: Vec<f32>, k: usize, filter: Filter) -> Self {
+        self.stages.push(PipelineStage::RecallFiltered {
+            query,
+            k,
+            expr: filter.0,
+        });
+        self
+    }
+
     /// Add a get-by-key stage.
     pub fn get(mut self, key: impl Into<String>) -> Self {
         self.stages.push(PipelineStage::Get { key: key.into() });

@@ -325,13 +325,19 @@ impl Hnsw {
 
         // Greedy descent through the layers above the new node's level.
         for layer in (level + 1..=self.max_level).rev() {
-            entry = self.greedy(&query, vnorm, entry, layer);
+            entry = self.greedy(&query, vnorm, entry, layer, || false);
         }
         // Connect on every shared layer.
         let mut entries = vec![entry];
         for layer in (0..=level.min(self.max_level)).rev() {
-            let found =
-                self.search_layer(&query, vnorm, &entries, self.params.ef_construction, layer);
+            let found = self.search_layer(
+                &query,
+                vnorm,
+                &entries,
+                self.params.ef_construction,
+                layer,
+                || false,
+            );
             let neighbours: Vec<u32> = found
                 .iter()
                 .take(self.max_links(layer))
@@ -375,9 +381,19 @@ impl Hnsw {
         }
     }
 
-    fn greedy(&self, query: &[i8], qnorm: f32, mut current: u32, layer: usize) -> u32 {
+    fn greedy(
+        &self,
+        query: &[i8],
+        qnorm: f32,
+        mut current: u32,
+        layer: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> u32 {
         let mut best = self.distance(query, qnorm, current);
         loop {
+            if cancelled() {
+                return current;
+            }
             let mut improved = false;
             let links = &self.nodes[current as usize].links;
             if layer < links.len() {
@@ -405,6 +421,7 @@ impl Hnsw {
         entries: &[u32],
         ef: usize,
         layer: usize,
+        cancelled: impl Fn() -> bool,
     ) -> Vec<Candidate> {
         let mut visited: HashSet<u32> = entries.iter().copied().collect();
         // Min-heap of candidates to expand, max-heap of current results.
@@ -419,6 +436,9 @@ impl Hnsw {
             results.push(c);
         }
         while let Some(std::cmp::Reverse(current)) = frontier.pop() {
+            if cancelled() {
+                return Vec::new();
+            }
             if let Some(worst) = results.peek()
                 && current.distance > worst.distance
                 && results.len() >= ef
@@ -447,6 +467,9 @@ impl Hnsw {
                     }
                 }
             }
+        }
+        if cancelled() {
+            return Vec::new();
         }
         let mut out = results.into_vec();
         out.sort();
@@ -570,23 +593,34 @@ impl Hnsw {
 
     // One search round. The caller must check the graph layout before
     // resolving positions again after releasing its guard.
-    pub(super) fn beam(&self, query: &[i8], width: usize) -> Beam {
+    pub(super) fn beam(&self, query: &[i8], width: usize, cancelled: impl Fn() -> bool) -> Beam {
         let ef = self.params.ef_search.max(width);
         let Some(mut entry) = self.entry else {
             return Beam::default();
         };
         let qnorm = norm(query);
         for layer in (1..=self.max_level).rev() {
-            entry = self.greedy(query, qnorm, entry, layer);
+            if cancelled() {
+                return Beam::default();
+            }
+            entry = self.greedy(query, qnorm, entry, layer, &cancelled);
         }
-        let mut found = self.search_layer(query, qnorm, &[entry], ef, 0);
+        let mut found = self.search_layer(query, qnorm, &[entry], ef, 0, &cancelled);
+        if cancelled() {
+            return Beam::default();
+        }
         // Full width must also reach components disconnected by pruning.
         if ef >= self.nodes.len() && found.len() < self.nodes.len() {
             found.clear();
-            found.extend(self.by_key.values().map(|&id| Candidate {
-                distance: self.distance(query, qnorm, id),
-                id,
-            }));
+            for &id in self.by_key.values() {
+                if cancelled() {
+                    return Beam::default();
+                }
+                found.push(Candidate {
+                    distance: self.distance(query, qnorm, id),
+                    id,
+                });
+            }
             found.sort();
         }
         Beam {
@@ -607,7 +641,7 @@ impl Hnsw {
         }
         let mut width = k;
         loop {
-            let mut beam = self.beam(query, width);
+            let mut beam = self.beam(query, width, || false);
             let mut out = Vec::new();
             while let Some((id, _, score)) = beam.pop(self) {
                 if keep(&id) {

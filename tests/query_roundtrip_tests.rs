@@ -170,6 +170,11 @@ fn every_pipeline_stage_round_trips() {
             query: vec![0.5, -0.25, 1e-7],
             k: 5,
         },
+        PipelineStage::RecallFiltered {
+            query: vec![0.5, -0.25, 1e-7],
+            k: 5,
+            expr: simple_filter("metadata.user", Op::Eq, DataValue::String("u_123".into())),
+        },
         PipelineStage::Get { key: "k".into() },
         PipelineStage::Map {
             projections: vec!["a".into(), "b".into()],
@@ -239,4 +244,58 @@ fn every_pipeline_stage_round_trips() {
         let q = Query::Pipeline(vec![from("s"), stage]);
         assert_round_trip(q);
     }
+}
+
+#[test]
+fn recall_variants_round_trip_large_finite_components() {
+    let query = vec![f32::MAX, f32::MIN];
+    for stage in [
+        PipelineStage::Recall {
+            query: query.clone(),
+            k: 3,
+        },
+        PipelineStage::RecallFiltered {
+            query,
+            k: 3,
+            expr: simple_filter("archived", Op::Eq, DataValue::Bool(false)),
+        },
+    ] {
+        assert_round_trip(Query::Pipeline(vec![from("memories"), stage]));
+    }
+}
+
+#[test]
+fn filtered_recall_parses_a_bare_compound_predicate_and_round_trips() {
+    let dsl = r#"from("memories") | recall([1, -0.25, 1e-7], 3, metadata.user == "u_123" and (text contains "email" or not(metadata.archived == true))) | limit(2)"#;
+    let expected = Query::Pipeline(vec![
+        from("memories"),
+        PipelineStage::RecallFiltered {
+            query: vec![1.0, -0.25, 1e-7],
+            k: 3,
+            expr: FilterExpr::And {
+                left: Box::new(simple_filter(
+                    "metadata.user",
+                    Op::Eq,
+                    DataValue::String("u_123".into()),
+                )),
+                right: Box::new(FilterExpr::Or {
+                    left: Box::new(simple_filter(
+                        "text",
+                        Op::Contains,
+                        DataValue::String("email".into()),
+                    )),
+                    right: Box::new(FilterExpr::Not {
+                        expr: Box::new(simple_filter(
+                            "metadata.archived",
+                            Op::Eq,
+                            DataValue::Bool(true),
+                        )),
+                    }),
+                }),
+            },
+        },
+        PipelineStage::Limit { count: 2 },
+    ]);
+    assert_eq!(parse_query(dsl).unwrap(), expected);
+    assert_round_trip(expected);
 }

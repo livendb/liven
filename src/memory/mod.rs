@@ -451,7 +451,7 @@ impl<'a> MemoryCore<'a> {
             .insert(key, index);
     }
 
-    fn index(&self) -> Result<Arc<RwLock<MemoryIndex>>> {
+    fn index(&self, cancelled: impl Fn() -> bool) -> Result<Arc<RwLock<MemoryIndex>>> {
         let key = self.registry_key()?;
         if let Some(index) = self.cached(&key) {
             return Ok(index);
@@ -460,7 +460,10 @@ impl<'a> MemoryCore<'a> {
         if let Some(index) = self.cached(&key) {
             return Ok(index);
         }
-        let built = self.build(&key)?;
+        let built = self.build(&key, &cancelled)?;
+        if cancelled() {
+            return Err(LivenError::Query("recall cancelled".into()));
+        }
         self.publish(key, built.clone());
         Ok(built)
     }
@@ -472,7 +475,14 @@ impl<'a> MemoryCore<'a> {
         }
     }
 
-    fn build(&self, key: &IndexKey) -> Result<Arc<RwLock<MemoryIndex>>> {
+    fn build(
+        &self,
+        key: &IndexKey,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Arc<RwLock<MemoryIndex>>> {
+        if cancelled() {
+            return Err(LivenError::Query("recall cancelled".into()));
+        }
         // Include Arc/RwLock, registry key, bucket slack and allocation headers.
         let metadata = key
             .as_bytes()
@@ -490,6 +500,9 @@ impl<'a> MemoryCore<'a> {
         let now = now_ms();
         self.engine
             .for_each_live_ns(self.namespace, self.stream, |record| {
+                if cancelled() {
+                    return Err(LivenError::Query("recall cancelled".into()));
+                }
                 if let Some((memory, vector)) = decode(&record)
                     && !is_expired(&memory, now)
                 {
@@ -604,7 +617,7 @@ impl<'a> MemoryCore<'a> {
         let publish = cached.is_none();
         let index = match cached {
             Some(index) => index,
-            None => self.build(&key)?,
+            None => self.build(&key, || false)?,
         };
         let plan = index
             .read()
@@ -670,14 +683,15 @@ impl<'a> MemoryCore<'a> {
         &self,
         query: &[f32],
         k: usize,
-        mut keep: impl FnMut(&MemoryRecord) -> bool,
+        cancelled: impl Fn() -> bool,
+        mut keep: impl FnMut(&MemoryRecord, &Record, f32) -> bool,
     ) -> Result<Vec<Recalled>> {
-        if k == 0 || query.is_empty() {
+        if k == 0 || query.is_empty() || cancelled() {
             return Ok(Vec::new());
         }
         let q = quantize(query);
         let key = self.registry_key()?;
-        let mut index = self.index()?;
+        let mut index = self.index(&cancelled)?;
         let mut width = k;
         let mut retried = false;
         let mut hits = Vec::new();
@@ -699,7 +713,10 @@ impl<'a> MemoryCore<'a> {
                         q.len()
                     )));
                 }
-                let mut beam = guard.graph.beam(&q, width);
+                let mut beam = guard.graph.beam(&q, width, &cancelled);
+                if cancelled() {
+                    return Ok(Vec::new());
+                }
                 keys.extend(std::iter::from_fn(|| beam.pop(&guard.graph)).take(BATCH));
                 (beam, guard.layout)
             };
@@ -707,10 +724,15 @@ impl<'a> MemoryCore<'a> {
             loop {
                 let exhausted = keys.len() < BATCH;
                 for (id, sequence, score) in keys.drain(..) {
+                    if cancelled() {
+                        return Ok(Vec::new());
+                    }
                     let record = match self.engine.get_ns(self.namespace, self.stream, &id) {
                         Ok(Some(record)) => record,
                         Ok(None) => {
-                            stale.push((id, sequence, None));
+                            if stale.len() < BATCH {
+                                stale.push((id, sequence, None));
+                            }
                             continue;
                         }
                         Err(_) => continue, // A read error is not proof of deletion.
@@ -731,7 +753,10 @@ impl<'a> MemoryCore<'a> {
                             changed = true;
                             continue;
                         }
-                        if keep(&memory) {
+                        if cancelled() {
+                            return Ok(Vec::new());
+                        }
+                        if keep(&memory, &record, score) {
                             hits.push(Recalled { memory, score });
                             if hits.len() == k {
                                 // Keep consuming this beam if a callback changed
@@ -742,7 +767,9 @@ impl<'a> MemoryCore<'a> {
                                 changed = true;
                             }
                         }
-                    } else {
+                    } else if stale.len() < BATCH {
+                        // Cleanup is opportunistic. Do not retain every rejected
+                        // ID if a selective recall widens to the whole graph.
                         stale.push((id, sequence, Some(record.sequence_id)));
                     }
                 }
@@ -783,7 +810,13 @@ impl<'a> MemoryCore<'a> {
             break;
         }
         for (id, sequence, observed) in stale {
+            if cancelled() {
+                return Ok(Vec::new());
+            }
             let writer = self.writer(&key, false)?;
+            if cancelled() {
+                return Ok(Vec::new());
+            }
             if !self
                 .cached(&key)
                 .is_some_and(|current| Arc::ptr_eq(&index, &current))
@@ -803,16 +836,29 @@ impl<'a> MemoryCore<'a> {
                 }
             }
         }
+        if cancelled() {
+            return Ok(Vec::new());
+        }
+        self.discard_changed(&mut hits);
         Ok(hits)
     }
 
     fn forget(&self, id: &str) -> Result<bool> {
+        self.forget_version(id, None)
+    }
+
+    fn forget_version(&self, id: &str, expected: Option<u64>) -> Result<bool> {
         let key = self.registry_key()?;
         let writer = self.writer(&key, false)?;
-        let existed = self
-            .engine
-            .get_ns(self.namespace, self.stream, id)?
-            .is_some();
+        let existed = match expected {
+            // The sweep observed expiry on this version, not on a later replacement.
+            Some(sequence) if self.current_sequence(id) == Some(sequence) => true,
+            Some(_) => return Ok(false),
+            None => self
+                .engine
+                .get_ns(self.namespace, self.stream, id)?
+                .is_some(),
+        };
         if existed {
             self.engine
                 .append_ns(self.namespace, self.stream, id, DataValue::Null, true)?;
@@ -837,14 +883,15 @@ impl<'a> MemoryCore<'a> {
                 if let Some((memory, _)) = decode(&record)
                     && is_expired(&memory, now)
                 {
-                    expired.push(memory.id);
+                    expired.push((memory.id, memory.sequence_id));
                 }
                 Ok(())
             })?;
-        for id in &expired {
-            self.forget(id)?;
+        let mut forgotten = 0;
+        for (id, sequence) in expired {
+            forgotten += usize::from(self.forget_version(&id, Some(sequence))?);
         }
-        Ok(expired.len())
+        Ok(forgotten)
     }
 }
 
@@ -858,17 +905,36 @@ pub(crate) fn remember(
     MemoryCore::new(engine, namespace, stream, HnswParams::default()).remember(memory)
 }
 
-/// Recall memories in `(namespace, stream)`, keeping those matching `keep`.
+/// Recall memories in `(namespace, stream)`, evaluating the predicate against
+/// the same durable record version and score as the validated candidate.
 pub(crate) fn recall_filtered(
     engine: &StorageEngine,
     namespace: &[String],
     stream: &str,
     query: &[f32],
     k: usize,
-    keep: impl FnMut(&MemoryRecord) -> bool,
+    cancelled: impl Fn() -> bool,
+    mut keep: impl FnMut(&Record, f32) -> bool,
 ) -> Result<Vec<Recalled>> {
-    MemoryCore::new(engine, namespace, stream, HnswParams::default())
-        .recall_filtered(query, k, keep)
+    MemoryCore::new(engine, namespace, stream, HnswParams::default()).recall_filtered(
+        query,
+        k,
+        cancelled,
+        |_, record, score| keep(record, score),
+    )
+}
+
+/// Revalidate the selected version after the query executor rereads the payload.
+pub(crate) fn recall_hit_is_current(
+    engine: &StorageEngine,
+    namespace: &[String],
+    stream: &str,
+    memory: &MemoryRecord,
+) -> bool {
+    !is_expired(memory, now_ms())
+        && engine
+            .pointer_ns(namespace, stream, &memory.id)
+            .is_some_and(|pointer| pointer.seq_id == memory.sequence_id)
 }
 
 /// Forget one memory in `(namespace, stream)`, returning whether it existed.
@@ -933,7 +999,7 @@ impl MemoryStore {
 
     /// The index for this store, built from the records on first use.
     fn index(&self) -> Result<Arc<RwLock<MemoryIndex>>> {
-        self.core().index()
+        self.core().index(|| false)
     }
 
     /// Rebuild the vector index from the records (after writing the memory
@@ -945,7 +1011,7 @@ impl MemoryStore {
         let key = self.registry_key()?;
         let core = self.core();
         let _writer = core.writer(&key, true)?;
-        let built = core.build(&key)?;
+        let built = core.build(&key, || false)?;
         core.publish(key, built);
         Ok(())
     }
@@ -979,9 +1045,10 @@ impl MemoryStore {
         &self,
         query: &[f32],
         k: usize,
-        keep: impl FnMut(&MemoryRecord) -> bool,
+        mut keep: impl FnMut(&MemoryRecord) -> bool,
     ) -> Result<Vec<Recalled>> {
-        self.core().recall_filtered(query, k, keep)
+        self.core()
+            .recall_filtered(query, k, || false, |memory, _, _| keep(memory))
     }
 
     /// Forget one memory (a tombstone; its earlier versions stay in history

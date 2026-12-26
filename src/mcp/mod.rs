@@ -37,9 +37,17 @@ struct Recall {
     stream: String,
     vector: Vec<f32>,
     limit: usize,
+    /// Optional bare Liven filter expression, e.g. `metadata.user == "alice"`.
+    predicate: Option<String>,
 }
 
 type Reply = Result<String, String>;
+
+fn contains_key(text: &str, key: &str) -> bool {
+    let quoted = serde_json::to_string(key).expect("serializing a string cannot fail");
+    let escaped = &quoted[1..quoted.len() - 1];
+    text.contains(key) || (escaped != key && text.contains(escaped))
+}
 
 impl Bridge {
     async fn execute(&self, query: &str, cancel: CancellationToken) -> Reply {
@@ -53,7 +61,7 @@ impl Bridge {
             result = timeout(Duration::from_secs(10), request) => result.map_err(|_| "database timeout")??,
         };
         let text = rows.to_string();
-        if text.len() > 1024 * 1024 || text.contains(&self.key) {
+        if text.len() > 1024 * 1024 || contains_key(&text, &self.key) {
             return Err("result withheld".into());
         }
         Ok(text)
@@ -88,10 +96,12 @@ impl Bridge {
         self.execute(&validate::history(&p.stream, p.limit)?, cancel)
             .await
     }
-    #[tool(description = "Find similar records using a supplied embedding, limit 1-100.")]
+    #[tool(
+        description = "Find similar records using a supplied embedding, limit 1-100, optionally restricted by a predicate."
+    )]
     async fn recall(&self, Parameters(p): Parameters<Recall>, cancel: CancellationToken) -> Reply {
-        self.execute(&validate::recall(&p.stream, &p.vector, p.limit)?, cancel)
-            .await
+        let query = validate::recall(&p.stream, &p.vector, p.limit, p.predicate.as_deref())?;
+        self.execute(&query, cancel).await
     }
     #[tool(description = "Check authenticated database availability.")]
     async fn health(&self, cancel: CancellationToken) -> Reply {
@@ -131,4 +141,19 @@ pub async fn run() -> Result<(), &'static str> {
         .await
         .map_err(|_| "MCP service failed")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contains_key;
+
+    #[test]
+    fn detects_raw_and_json_escaped_keys() {
+        let key = r#"token"with\escapes"#;
+        let text = serde_json::json!([format!("prefix {key} suffix")]).to_string();
+        assert!(!text.contains(key));
+        assert!(contains_key(&text, key));
+        assert!(contains_key(r#"["before","after"]"#, r#"before","after"#));
+        assert!(!contains_key(r#"["unrelated"]"#, key));
+    }
 }

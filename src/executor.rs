@@ -379,6 +379,7 @@ pub(crate) fn query_is_cheap(query: &Query) -> bool {
                     matches!(
                         stage,
                         PipelineStage::Recall { .. }
+                            | PipelineStage::RecallFiltered { .. }
                             | PipelineStage::Correlate { .. }
                             | PipelineStage::Enrich { .. }
                             | PipelineStage::Chain { .. }
@@ -629,25 +630,32 @@ pub fn evaluate_record_field(record: &Record, field: &str) -> Option<DataValue> 
 
 /// Evaluates recursive FilterExpr boolean trees.
 pub fn evaluate_filter_expr(record: &Record, expr: &FilterExpr) -> bool {
+    evaluate_filter_with(expr, &|field| evaluate_record_field(record, field))
+}
+
+fn evaluate_filter_with(
+    expr: &FilterExpr,
+    field_value: &impl Fn(&str) -> Option<DataValue>,
+) -> bool {
     match expr {
         FilterExpr::Simple {
             field,
             operator,
             value,
         } => {
-            if let Some(actual_val) = evaluate_record_field(record, field) {
+            if let Some(actual_val) = field_value(field) {
                 compare_values(&actual_val, *operator, value)
             } else {
                 false
             }
         }
         FilterExpr::And { left, right } => {
-            evaluate_filter_expr(record, left) && evaluate_filter_expr(record, right)
+            evaluate_filter_with(left, field_value) && evaluate_filter_with(right, field_value)
         }
         FilterExpr::Or { left, right } => {
-            evaluate_filter_expr(record, left) || evaluate_filter_expr(record, right)
+            evaluate_filter_with(left, field_value) || evaluate_filter_with(right, field_value)
         }
-        FilterExpr::Not { expr } => !evaluate_filter_expr(record, expr),
+        FilterExpr::Not { expr } => !evaluate_filter_with(expr, field_value),
     }
 }
 
@@ -917,6 +925,38 @@ fn attach_score(mut record: Record, score: f64) -> Record {
     obj.insert("_score".to_string(), score_json);
     record.value = crate::types::json_to_datavalue(serde_json::Value::Object(obj));
     record
+}
+
+fn evaluate_recall_filter(record: &Record, score: f32, expr: &FilterExpr) -> bool {
+    evaluate_filter_with(expr, &|field| {
+        match field {
+            "key" | "timestamp" | "sequence_id" | "stream" => {
+                return evaluate_record_field(record, field);
+            }
+            "value" => return Some(attach_score(record.clone(), f64::from(score)).value),
+            _ => {}
+        }
+        let (root, rest) = field
+            .split_once('.')
+            .map_or((field, None), |(root, rest)| (root, Some(rest)));
+        if root == "_score" {
+            return rest.is_none().then(|| {
+                serde_json::Number::from_f64(f64::from(score)).map_or(DataValue::Null, |n| {
+                    crate::types::json_to_datavalue(serde_json::Value::Number(n))
+                })
+            });
+        }
+        let DataValue::Object(obj) = &record.value else {
+            return None;
+        };
+        // Match the scored result's field representation without materializing
+        // unrelated fields (in particular the embedding) for rejected candidates.
+        let field = crate::types::json_to_datavalue(datavalue_to_json(obj.get(root)?));
+        match rest {
+            Some(path) => extract_field(&field, path),
+            None => Some(field),
+        }
+    })
 }
 
 /// Convert a JSON array of numbers (integers or floats) into an `f32` vector.
@@ -1594,6 +1634,12 @@ No ANN index — full scan comparison. Adds a `_score` field to each result.",
                 query_vector.len()
             ),
         ),
+        PipelineStage::RecallFiltered { .. } => (
+            "recall (filtered)".to_string(),
+            "depends on filter selectivity".to_string(),
+            "Approximate HNSW search that widens to find matching memories. Adds `_score`."
+                .to_string(),
+        ),
         PipelineStage::Recall { .. } => (
             "recall".to_string(),
             "O(log n)".to_string(),
@@ -1880,7 +1926,13 @@ fn execute_query_visible(
             let recall_positions: Vec<usize> = stages
                 .iter()
                 .enumerate()
-                .filter_map(|(i, s)| matches!(s, PipelineStage::Recall { .. }).then_some(i))
+                .filter_map(|(i, s)| {
+                    matches!(
+                        s,
+                        PipelineStage::Recall { .. } | PipelineStage::RecallFiltered { .. }
+                    )
+                    .then_some(i)
+                })
                 .collect();
             if let Some(&pos) = recall_positions.first() {
                 if pos != 1
@@ -1891,10 +1943,14 @@ fn execute_query_visible(
                         "recall must come directly after from(...)".to_string(),
                     ));
                 }
-                let (stream_name, query, k) = match (&stages[0], &stages[1]) {
+                let (stream_name, query, k, predicate) = match (&stages[0], &stages[1]) {
                     (PipelineStage::From { stream_name }, PipelineStage::Recall { query, k }) => {
-                        (stream_name.as_str(), query.as_slice(), *k)
+                        (stream_name.as_str(), query.as_slice(), *k, None)
                     }
+                    (
+                        PipelineStage::From { stream_name },
+                        PipelineStage::RecallFiltered { query, k, expr },
+                    ) => (stream_name.as_str(), query.as_slice(), *k, Some(expr)),
                     _ => {
                         return Err(LivenError::Query(
                             "recall must come directly after from(...)".to_string(),
@@ -1904,16 +1960,43 @@ fn execute_query_visible(
                 if k == 0 {
                     return Err(LivenError::Query("recall: k must be >= 1".to_string()));
                 }
-                let hits =
-                    crate::memory::recall_filtered(engine, &[], stream_name, query, k, |_| true)?;
+                let hits = crate::memory::recall_filtered(
+                    engine,
+                    &[],
+                    stream_name,
+                    query,
+                    k,
+                    || cancel_requested(cancel),
+                    |record, score| {
+                        predicate.is_none_or(|expr| evaluate_recall_filter(record, score, expr))
+                    },
+                );
+                if cancel_requested(cancel) {
+                    return Ok(Vec::new());
+                }
+                let hits = hits?;
                 let mut records = Vec::with_capacity(hits.len());
                 for hit in &hits {
-                    if let Some(record) = engine.get_ns(&[], stream_name, &hit.memory.id)? {
-                        records.push(attach_score(record, hit.score as f64));
+                    if cancel_requested(cancel) {
+                        return Ok(Vec::new());
+                    }
+                    if let Some(record) = engine.get_ns(&[], stream_name, &hit.memory.id)?
+                        && record.sequence_id == hit.memory.sequence_id
+                    {
+                        let scored = attach_score(record, f64::from(hit.score));
+                        // The reread may have captured a pointer before a concurrent
+                        // delete, replacement or expiry. Never score a newer payload.
+                        if crate::memory::recall_hit_is_current(
+                            engine,
+                            &[],
+                            stream_name,
+                            &hit.memory,
+                        ) {
+                            records.push(scored);
+                        }
                     }
                 }
-                let remaining: Vec<PipelineStage> = stages[2..].to_vec();
-                try_apply_pipeline_stages_to_vec_inner(&mut records, engine, &remaining, cancel)?;
+                try_apply_pipeline_stages_to_vec_inner(&mut records, engine, &stages[2..], cancel)?;
                 return if cancel_requested(cancel) {
                     Ok(Vec::new())
                 } else {
@@ -3300,7 +3383,7 @@ where
                     .map(|c| attach_score(c.record, c.score))
                     .collect();
             }
-            PipelineStage::Recall { .. } => {
+            PipelineStage::Recall { .. } | PipelineStage::RecallFiltered { .. } => {
                 return Err(LivenError::Query(
                     "recall must come directly after from(...)".to_string(),
                 ));
@@ -3788,7 +3871,7 @@ fn live_stage_name(stage: &PipelineStage) -> &'static str {
         PipelineStage::Filter { .. } => "filter",
         PipelineStage::VectorFilter { .. } => "vector_filter",
         PipelineStage::VectorSearch { .. } => "vector_search",
-        PipelineStage::Recall { .. } => "recall",
+        PipelineStage::Recall { .. } | PipelineStage::RecallFiltered { .. } => "recall",
         PipelineStage::Get { .. } => "get",
         PipelineStage::Map { .. } => "map",
         PipelineStage::Window { .. } => "window",
@@ -4094,6 +4177,9 @@ mod cancel_tests {
             },
         ]);
         assert!(!query_is_cheap(&recall));
+        assert!(!query_is_cheap(&parse(
+            r#"from("memories") | recall([1, 0], 1, metadata.active == true) | get("k")"#
+        )));
 
         assert!(query_is_mutation(&Query::Insert {
             stream_name: "s".to_string(),
@@ -4177,6 +4263,65 @@ mod cancel_tests {
         let rows = execute_query(&engine, &matched).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].key.as_str(), "b");
+    }
+
+    #[test]
+    fn cancelled_filtered_recall_stops_candidate_reads_and_discards_a_partial_build() {
+        use crate::storage::set_read_test_hook;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            StorageOptions::new(dir.path())
+                .snapshot_interval_secs(0)
+                .open()
+                .unwrap()
+        };
+        let engine = open();
+        for i in 0..6 {
+            let query = parse_query(&format!(
+                r#"from("memories").remember({{"id":"m{i}","text":"skip","embedding":[1,0]}})"#
+            ))
+            .unwrap();
+            execute_query(&engine, &query).unwrap();
+        }
+        drop(engine);
+        let engine = Arc::new(open());
+        let cold_charge = engine.index_usage().used_bytes;
+        let query =
+            parse_query(r#"from("memories") | recall([1, 0], 3, text == "missing")"#).unwrap();
+        for cold in [true, false] {
+            if !cold {
+                execute_query(&engine, &query).unwrap();
+                assert!(engine.index_usage().used_bytes > cold_charge);
+            }
+            let engine = Arc::clone(&engine);
+            let query = query.clone();
+            std::thread::spawn(move || {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let reads = Arc::new(AtomicUsize::new(0));
+                let (flag, count) = (Arc::clone(&cancel), Arc::clone(&reads));
+                set_read_test_hook(move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    flag.store(true, Ordering::Relaxed);
+                    set_read_test_hook(move || {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    });
+                });
+                assert!(
+                    execute_query_visible(&engine, &query, None, Some(&cancel))
+                        .unwrap()
+                        .is_empty()
+                );
+                assert!(cancel.load(Ordering::Relaxed));
+                assert_eq!(reads.load(Ordering::Relaxed), 1);
+                if cold {
+                    assert_eq!(engine.index_usage().used_bytes, cold_charge);
+                }
+            })
+            .join()
+            .unwrap();
+        }
     }
 
     #[test]

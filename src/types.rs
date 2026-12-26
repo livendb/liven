@@ -147,6 +147,12 @@ pub enum PipelineStage {
     /// versions are identifiable by a repeated `key`. Cost is proportional to the
     /// whole database, so use sparingly.
     History,
+    /// HNSW recall that collects up to `k` candidates matching `expr`.
+    RecallFiltered {
+        query: Vec<f32>,
+        k: usize,
+        expr: FilterExpr,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -475,13 +481,19 @@ impl PipelineStage {
                     .join(", ");
                 format!("vector_search({}, [{}], {})", field, vec_str, top_k)
             }
-            PipelineStage::Recall { query, k } => {
+            PipelineStage::Recall { query, k } | PipelineStage::RecallFiltered { query, k, .. } => {
+                // Emit float literals rather than integers that can overflow the parser.
                 let vec_str = query
                     .iter()
-                    .map(|v| v.to_string())
+                    .map(|v| format!("{v:?}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!("recall([{}], {})", vec_str, k)
+                match self {
+                    PipelineStage::RecallFiltered { expr, .. } => {
+                        format!("recall([{vec_str}], {k}, {})", expr.to_dsl_string())
+                    }
+                    _ => format!("recall([{vec_str}], {k})"),
+                }
             }
             PipelineStage::History => "history()".to_string(),
             PipelineStage::Get { key } => format!("get({})", quote_dsl(key)),

@@ -13,13 +13,16 @@ const MAX_DIMENSIONS: usize = 4096;
 const DENIED: &str = "expected a bounded, single-stream read-only query";
 
 pub(super) fn validate(query: &str) -> Result<(), &'static str> {
+    check_query(&parse_checked(query)?, 0)
+}
+
+fn parse_checked(query: &str) -> Result<Query, &'static str> {
     if query.len() > MAX_QUERY_BYTES || query.contains('\0') {
         return Err("invalid or oversized query");
     }
     // Parse the exact text sent to the server. Do not forward parser errors:
     // they can contain arbitrary fragments of the submitted query.
-    let parsed = parse_query(query).map_err(|_| "invalid query")?;
-    check_query(&parsed, 0)
+    parse_query(query).map_err(|_| "invalid query")
 }
 
 fn check_query(query: &Query, depth: usize) -> Result<(), &'static str> {
@@ -48,7 +51,7 @@ fn check_pipeline(stages: &[Stage]) -> Result<(), &'static str> {
                 check_key(key)?;
                 bounded |= index == 0;
             }
-            Stage::Recall { query, k } if index == 0 => {
+            Stage::Recall { query, k } | Stage::RecallFiltered { query, k, .. } if index == 0 => {
                 check_vector(query)?;
                 check_limit(*k)?;
                 bounded = true;
@@ -136,11 +139,32 @@ pub(super) fn history(stream: &str, limit: usize) -> Result<String, &'static str
     Ok(format!("{} | history() | limit({limit})", source(stream)?))
 }
 
-pub(super) fn recall(stream: &str, vector: &[f32], limit: usize) -> Result<String, &'static str> {
+pub(super) fn recall(
+    stream: &str,
+    vector: &[f32],
+    limit: usize,
+    predicate: Option<&str>,
+) -> Result<String, &'static str> {
     check_limit(limit)?;
     check_vector(vector)?;
     let values = serde_json::to_string(vector).map_err(|_| "invalid vector")?;
-    Ok(format!("{} | recall({values}, {limit})", source(stream)?))
+    let source = source(stream)?;
+    let Some(predicate) = predicate else {
+        return Ok(format!("{source} | recall({values}, {limit})"));
+    };
+    let query = format!("{source} | recall({values}, {limit}, {predicate})");
+    // A predicate can contain quoted pipeline syntax, but it cannot add a stage.
+    match parse_checked(&query)? {
+        Query::Pipeline(stages)
+            if matches!(
+                stages.as_slice(),
+                [Stage::From { .. }, Stage::RecallFiltered { .. }]
+            ) =>
+        {
+            Ok(query)
+        }
+        _ => Err("invalid recall predicate"),
+    }
 }
 
 #[cfg(test)]
@@ -205,6 +229,60 @@ mod tests {
     }
 
     #[test]
+    fn filtered_recall_as_first_stage_is_a_bound() {
+        let stage = r#"recall([1], 100, metadata.user == "alice")"#;
+        assert_eq!(validate(&format!("from(events) | {stage}")), Ok(()));
+        assert_eq!(
+            validate(&format!("from(events) | {stage} | count()")),
+            Ok(())
+        );
+        for query in [
+            format!("from(events) | history() | {stage}"),
+            format!("from(events) | limit(1) | {stage}"),
+            format!("from({AUTH_SYSTEM_STREAM}) | {stage}"),
+            format!("from(events) | {stage} | from(other) | count()"),
+        ] {
+            assert!(validate(&query).is_err(), "{query}");
+        }
+        for (vector, limit) in [("[]", 1), ("[1e99]", 1), ("[1]", 0), ("[1]", 101)] {
+            let query = format!(r#"from(events) | recall({vector}, {limit}, key == "id")"#);
+            assert!(validate(&query).is_err(), "{query}");
+        }
+        let values = "1,".repeat(MAX_DIMENSIONS);
+        assert!(
+            validate(&format!(
+                r#"from(events) | recall([{values}1], 1, key == "id")"#
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn generated_recall_predicate_cannot_add_stages() {
+        let quoted = r#"text == ") | limit(1""#;
+        let query = recall("events", &[1.0], 1, Some(quoted)).unwrap();
+        assert_eq!(validate(&query), Ok(()));
+
+        let injected = r#"text == "value") | limit(1"#;
+        assert_eq!(
+            validate(&format!("from(events) | recall([1], 1, {injected})")),
+            Ok(())
+        );
+        assert_eq!(
+            recall("events", &[1.0], 1, Some(injected)),
+            Err("invalid recall predicate")
+        );
+        for predicate in ["", "text ==", "text == \"a\0b\""] {
+            assert!(recall("events", &[1.0], 1, Some(predicate)).is_err());
+        }
+        let oversized = format!("{quoted}{}", " ".repeat(MAX_QUERY_BYTES));
+        assert_eq!(
+            recall("events", &[1.0], 1, Some(&oversized)),
+            Err("invalid or oversized query")
+        );
+    }
+
+    #[test]
     fn generated_arguments_round_trip_as_data() {
         let stream = r#"é\").delete() | from("x"#;
         let key = r#"a") | delete() | get("b\"#;
@@ -217,18 +295,18 @@ mod tests {
             if stream_name == stream && got == key)
         );
         validate(&history(stream, MAX_ROWS).unwrap()).unwrap();
-        validate(&recall(stream, &[0.5, -1.0, 1e-20], 1).unwrap()).unwrap();
+        validate(&recall(stream, &[0.5, -1.0, 1e-20], 1, None).unwrap()).unwrap();
         assert!(get_record(AUTH_SYSTEM_STREAM, key).is_err());
         assert!(get_record(stream, "bad\0key").is_err());
         assert!(history(stream, 0).is_err());
-        assert!(recall(stream, &[1.0], MAX_ROWS + 1).is_err());
+        assert!(recall(stream, &[1.0], MAX_ROWS + 1, None).is_err());
         for vector in [
             vec![],
             vec![f32::NAN],
             vec![f32::INFINITY],
             vec![0.0; MAX_DIMENSIONS + 1],
         ] {
-            assert!(recall(stream, &vector, 1).is_err());
+            assert!(recall(stream, &vector, 1, None).is_err());
         }
     }
 }

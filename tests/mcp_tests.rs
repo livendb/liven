@@ -105,8 +105,12 @@ async fn server(port: u16, marker: &str) -> Server {
             .insert(stream, "one", DataValue::String("hidden_value".into()))
             .unwrap();
     }
-    let seed = r#"from("memories").remember({"id":"m1","text":"window seat","embedding":[1,0,0]})"#;
-    execute_query(&engine, &parse_query(seed).unwrap()).unwrap();
+    for seed in [
+        r#"from("memories").remember({"id":"m1","text":"window seat","embedding":[1,0,0],"metadata":{"user":"alice"}})"#,
+        r#"from("memories").remember({"id":"m2","text":"aisle seat","embedding":[0,1,0],"metadata":{"user":"bob"}})"#,
+    ] {
+        execute_query(&engine, &parse_query(seed).unwrap()).unwrap();
+    }
     let task = tokio::spawn(async move {
         run_server(engine, cfg, true).await.unwrap();
     });
@@ -238,7 +242,18 @@ async fn discovery_offline_and_retry_on_same_process() {
             .iter()
             .find(|t| t["name"] == name)
             .unwrap_or_else(|| panic!("missing {name}"));
-        assert_eq!(tool["inputSchema"]["type"], "object");
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["type"], "object");
+        if name == "recall" {
+            assert!(schema["properties"]["predicate"].is_object());
+            assert!(
+                !schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|field| field == "predicate")
+            );
+        }
     }
     mcp.failure("health", json!({})).await;
     let _server = server(p, "online").await;
@@ -279,6 +294,49 @@ async fn authenticated_reads_stay_in_default_namespace() {
             "{name}: {output}"
         );
     }
+}
+
+#[tokio::test]
+async fn filtered_recall_respects_predicate_pipeline_boundary_and_stream_acl() {
+    let p = port();
+    let _server = server(p, "allowed").await;
+    let mut admin = Mcp::start(p, KEY).await;
+    let mut reader = Mcp::start(p, READER).await;
+    for (name, args) in [
+        (
+            "recall",
+            json!({"stream":"memories","vector":[1,0,0],"limit":1,
+                   "predicate":r#"metadata.user == "bob""#}),
+        ),
+        (
+            "query",
+            json!({"query":r#"from("memories") | recall([1,0,0], 1, metadata.user == "bob")"#}),
+        ),
+    ] {
+        let output = admin.success(name, args.clone()).await;
+        assert!(
+            output.contains("aisle seat") && !output.contains("window seat"),
+            "{output}"
+        );
+        reader.failure(name, args).await;
+    }
+
+    // The generic tool may intentionally use another read-only stage;
+    // the dedicated recall tool must reject it when smuggled into the predicate.
+    let output = admin
+        .success(
+            "query",
+            json!({"query":r#"from("memories") | recall([1,0,0], 1, metadata.user == "bob") | limit(1)"#}),
+        )
+        .await;
+    assert!(output.contains("aisle seat"), "{output}");
+    admin
+        .failure(
+            "recall",
+            json!({"stream":"memories","vector":[1,0,0],"limit":1,
+                   "predicate":r#"metadata.user == "bob") | limit(1"#}),
+        )
+        .await;
 }
 
 #[tokio::test]

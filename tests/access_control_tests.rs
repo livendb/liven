@@ -398,6 +398,62 @@ fn memory_commands_and_history_respect_rules() {
 }
 
 #[test]
+fn filtered_recall_requires_stream_read_access_and_keeps_auth_keys_protected() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = liven::storage::StorageOptions::new(dir.path())
+        .max_index_ram_bytes(64 * 1024 * 1024)
+        .open()
+        .unwrap();
+    let admin = AccessPolicy::from_role("admin", &[]);
+    for stream in ["memories-allowed", "memories-denied"] {
+        let remember = Query::Remember {
+            stream_name: stream.into(),
+            value: serde_json::json!({
+                "id": "m1", "text": "email", "embedding": [1.0, 0.0],
+                "metadata": {"user": "u_123"}
+            }),
+        };
+        execute_query_for_access(&engine, &remember, &admin).unwrap();
+    }
+
+    let recall = |stream: &str| {
+        liven::parser::parse_query(&format!(
+            r#"from("{stream}") | recall([1, 0], 1, metadata.user == "u_123")"#,
+        ))
+        .unwrap()
+    };
+    let reader = AccessPolicy::from_role(
+        "read-only",
+        &normalized(&[rule("memories-allowed", &["read"])]),
+    );
+    let hits = execute_query_for_access(&engine, &recall("memories-allowed"), &reader).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].key.as_str(), "m1");
+
+    let denied = recall("memories-denied");
+    assert_eq!(
+        execute_query_for_access(&engine, &denied, &admin)
+            .unwrap()
+            .len(),
+        1,
+    );
+    let err = execute_query_for_access(&engine, &denied, &reader).unwrap_err();
+    assert_eq!(denial(&err), "permission_denied");
+    assert_eq!(
+        err.to_string(),
+        "permission denied for stream `memories-denied`"
+    );
+
+    let protected = recall("auth_keys");
+    let wildcard_reader =
+        AccessPolicy::from_role("read-only", &normalized(&[rule("*", &["read"])]));
+    let err = execute_query_for_access(&engine, &protected, &wildcard_reader).unwrap_err();
+    assert_eq!(denial(&err), "permission_denied");
+    assert_eq!(err.to_string(), "permission denied for stream `auth_keys`");
+    assert!(authorize_query(&protected, &admin).is_ok());
+}
+
+#[test]
 fn admin_key_is_unaffected_by_rules() {
     let admin = AccessPolicy::from_role("admin", &[rule("memories-*", &["read"])]);
     assert!(admin.is_admin());

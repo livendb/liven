@@ -315,6 +315,22 @@ impl LivenClient {
         .await
     }
 
+    /// Recall up to `k` matching memories, applying the filter during HNSW search.
+    pub async fn recall_filtered(
+        &mut self,
+        stream_name: &str,
+        query: &[f32],
+        k: usize,
+        filter: crate::query::Filter,
+    ) -> io::Result<Vec<Record>> {
+        self.run(
+            &crate::query::Pipeline::from(stream_name)
+                .recall_filtered(query.to_vec(), k, filter)
+                .build(),
+        )
+        .await
+    }
+
     /// Forget a memory by id, returning `{"id": ..., "forgotten": bool}`.
     pub async fn forget(&mut self, stream_name: &str, id: &str) -> io::Result<Vec<Record>> {
         self.run(&crate::types::Query::Forget {

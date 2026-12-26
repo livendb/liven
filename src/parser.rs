@@ -271,7 +271,13 @@ pub fn parse_pipeline(input: &str) -> Result<Vec<PipelineStage>, String> {
     let recall_positions: Vec<usize> = stages
         .iter()
         .enumerate()
-        .filter_map(|(i, s)| matches!(s, PipelineStage::Recall { .. }).then_some(i))
+        .filter_map(|(i, s)| {
+            matches!(
+                s,
+                PipelineStage::Recall { .. } | PipelineStage::RecallFiltered { .. }
+            )
+            .then_some(i)
+        })
         .collect();
     if let Some(&pos) = recall_positions.first()
         && (pos != 1
@@ -522,17 +528,15 @@ fn parse_filter_stage(input: &str) -> IResult<&str, PipelineStage> {
     Ok((input, PipelineStage::Filter { expr }))
 }
 
-/// Parses `vector_search(field, [<int8>...], k)`. `k` must be a positive integer
-/// (a value of 0 is rejected at execution time with a clear error).
-/// Parses `recall([<number>...], k)`. Integers and floats are accepted and
-/// converted to `f32`; `k` must be a positive integer (0 is rejected at
-/// execution time).
+/// Parses `recall([<number>...], k[, predicate])`. The optional predicate uses
+/// the same expression grammar as `filter(...)`. Zero k is rejected at execution time.
 fn parse_recall_stage(input: &str) -> IResult<&str, PipelineStage> {
     let (input, _) = tag("recall")(input)?;
     let (input, _) = char('(')(input)?;
     let (input, query_val) = ws(parse_data_value)(input)?;
     let (input, _) = char(',')(input)?;
     let (input, k_str) = ws(parse_digits)(input)?;
+    let (input, predicate) = opt(preceded(char(','), ws(parse_filter_expr)))(input)?;
     let (input, _) = char(')')(input)?;
 
     let query = match &query_val {
@@ -570,9 +574,14 @@ fn parse_recall_stage(input: &str) -> IResult<&str, PipelineStage> {
             )));
         }
     };
-    Ok((input, PipelineStage::Recall { query, k }))
+    let stage = match predicate {
+        Some(expr) => PipelineStage::RecallFiltered { query, k, expr },
+        None => PipelineStage::Recall { query, k },
+    };
+    Ok((input, stage))
 }
 
+/// Parses `vector_search(field, [<int8>...], k)` (zero k is rejected at execution).
 fn parse_vector_search_stage(input: &str) -> IResult<&str, PipelineStage> {
     let (input, _) = tag("vector_search")(input)?;
     let (input, _) = char('(')(input)?;

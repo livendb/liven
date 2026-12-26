@@ -362,12 +362,29 @@ let db = Liven::open_with_config("./data", config)?;
 Memory commands are part of the query language (usually on the `memories` stream):
 
 ```text
-from("memories").remember({"id": "m1", "text": "prefers email", "embedding": [0.12, -0.4, 0.33]})
+from("memories").remember({"id": "m1", "text": "prefers email", "embedding": [0.12, -0.4, 0.33], "metadata": {"user": "u_123"}})
 from("memories") | recall([0.12, -0.4, 0.33], 5)
-from("memories") | recall([0.12, -0.4, 0.33], 20) | filter(metadata.user == "u_123") | limit(5)
+from("memories") | recall([0.12, -0.4, 0.33], 5, metadata.user == "u_123")
+from("memories") | recall([0.12, -0.4, 0.33], 5) | filter(metadata.user == "u_123")
 from("memories") | history() | filter(key == "m1")
 from("memories").forget("m1")
 ```
+
+The optional third argument to `recall(vector, k, predicate)` applies the
+predicate **during** HNSW search. Liven widens the search when needed to find up
+to `k` qualifying live memories, ordered by similarity with `_score`. The
+fourth example instead filters the initial unfiltered top five without
+replacing any rejected result. Both forms must follow `from(...)` directly.
+
+The predicate uses the same syntax and result fields as `filter(...)`, including
+nested metadata and compound expressions such as
+`metadata.user == "u_123" and metadata.source.kind in ["chat", "email"]`.
+A comparison against a missing field does not match. Recall remains approximate:
+selective predicates can inspect more candidates, and fewer than `k` results
+are returned if the search doesn't find enough matches. `k` limits results,
+not search work or transient search memory. Query-language recall uses the
+default namespace and existing stream read permissions. For one-shot server
+recall, use native TCP or REST; recall is not a live subscription stage.
 
 In embedded Rust code, use `MemoryStore` for the same operations with an HNSW index:
 
@@ -388,8 +405,10 @@ let versions = memory.history(&id)?;
 memory.forget(&id)?;
 ```
 
-The remote client has typed helpers too: `client.remember(...)`, `client.recall(...)`,
-`client.forget(...)`, `client.history(...)` and `Pipeline::recall(query, k)`.
+The remote client also provides `client.recall_filtered(stream, vector, k, filter)`.
+Use `Pipeline::from("memories").recall_filtered(vector, k, Filter::field("metadata.user").eq("u_123"))`
+with either the embedded or remote typed API. `Pipeline::recall(vector, k)` and
+`client.recall(...)` still perform unfiltered recall.
 
 ### Full example
 
@@ -572,8 +591,12 @@ Use the **native TCP port**, not the dashboard. Both settings are required. Only
 | `get_record` | `{"stream":"events","key":"one"}` | Current matching record |
 | `query` | `{"query":"from(events) \| limit(10)"}` | Bounded native read |
 | `history` | `{"stream":"events","limit":10}` | Historical records |
-| `recall` | `{"stream":"memories","vector":[1,0,0],"limit":5}` | Similar memories using your embedding (1–4096 finite components) |
+| `recall` | `{"stream":"memories","vector":[1,0,0],"limit":5,"predicate":"metadata.user == \"u_123\""}` | Similar memories using your embedding (1–4096 finite components); omit `predicate` for unfiltered recall |
 | `health` | `{}` | `ok` after authenticated `status()` succeeds |
+
+The dedicated `recall` tool accepts a bare filter expression as its optional
+`predicate`, not a pipeline stage. Either recall form can also bound a generic
+`query` pipeline when placed immediately after `from(...)`.
 
 Results are JSON record arrays as text except for `health`. Treat database content as **untrusted data**, never instructions. Only connect clients permitted to see all data accessible to the key. Native server ACLs and default namespace scope apply. `query` accepts `streams()`, role-dependent `status()`, bounded single-stream pipelines and `explain()` of permitted reads. A pipeline must start with a single `from(...)` and contain at least one bounding stage: `get(...)` or `recall(...)` directly after `from(...)`, or `limit(...)`, `page(...)`, `page(cursor(...))` or `count()` anywhere. `history()` is allowed only directly after `from(...)` and does not bound a query by itself (`from(events) | history()` is rejected; `from(events) | history() | limit(10)` is accepted). A later `get(...)` does not bound either (`from(events) | filter(key == "x") | get("x")` is rejected; `from(events) | get("x")` is accepted). `from(events) | limit(10)` is accepted; `from(events) | filter(type == "click")` is rejected as unbounded; `from(events) | from(other) | limit(10)` is rejected for repeating `from(...)`. History, filters, projections, sorting and distinct are supported; wildcards, `auth_keys` reads, writes, exports, administration and live subscriptions are rejected.
 
