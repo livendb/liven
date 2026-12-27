@@ -9,7 +9,7 @@
 #   curl --proto '=https' --tlsv1.2 -sSfL https://livendb.com/install | sh
 #   curl ... | sh -s -- --dir ~/.local/bin          # custom install dir
 #   curl ... | sh -s -- --no-service                 # skip systemd/launchd
-#   curl ... | sh -s -- --version v0.5.0            # specific release tag
+#   curl ... | sh -s -- --version v0.6.0            # specific release tag
 #
 # Environment variables:
 #   LIVEN_VERSION    — release tag (default: latest)

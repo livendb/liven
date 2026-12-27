@@ -3,6 +3,44 @@
 All notable changes to LivenDB are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow semver.
 
+## [0.6.0]
+
+Hardened administrator-key bootstrap output, a native Rust client TLS and
+subscription lifecycle, and an expanded benchmark campaign harness. No storage
+format change or migration is required.
+
+### Added
+
+- Native TLS/mTLS for the Rust client with `LivenClient::connect_tls` when the
+  `tls` feature is enabled. Certificate and server-identity verification are
+  mandatory and there is no plaintext fallback.
+- `LivenClient::subscribe` streams a filtered pipeline with
+  `build_listen_after`, while `listen`, `listen_after`, and `tail_stream_after`
+  consume the connection; drop the stream to cancel.
+- Explicit client connection helpers `connect_with_id` and
+  `connect_with_auth_mode`, keeping the native Rust client independent of
+  server configuration files.
+- Maintenance, subscription, security, load, and HNSW benchmark harnesses with
+  an isolated campaign runner and workflow, plus published macOS ARM64
+  results in the README.
+
+### Changed
+
+- The initial administrator key is shown once, only in an interactive terminal
+  and only when this startup generated and persisted `liven.key`. Supplied,
+  existing, and non-interactive startup credentials are never printed.
+- `liven.key` creation uses atomic exclusive creation with `0600` permissions
+  on Unix and reports the generated path through `AppConfig::load_with_metadata`.
+- Subscription documentation now distinguishes snapshot scans from resumable
+  replay, lag cursors from consumer acknowledgements, and embedded one-shot
+  waits from continuous feeds.
+
+### Fixed
+
+- Fix Rust client request lifecycle handling so `query` and `run` bound each
+  connection to one request at a time and reject streaming queries unless a
+  streaming method is used.
+
 ## [0.5.0]
 
 Resumable subscriptions, filter-aware memory recall, and a reusable HNSW
