@@ -45,12 +45,8 @@ Liven is a database built for data that moves. It ingests streaming data, transf
     <img
       src="https://img.youtube.com/vi/BTOzZTyV-Lw/maxresdefault.jpg"
       alt="Watch the LivenDB walkthrough on YouTube"
-      width="560"
+      width="100%"
     />
-  </a>
-  <br />
-  <a href="https://www.youtube.com/watch?v=BTOzZTyV-Lw" target="_blank" rel="noreferrer">
-    ▶ Watch on YouTube
   </a>
 </p>
 
