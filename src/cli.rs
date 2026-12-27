@@ -36,6 +36,7 @@ fn load_config(args: &[String]) -> Result<liven::config::AppConfig, String> {
     Ok(config)
 }
 
+#[cfg(feature = "server")]
 fn load_config_with_metadata(
     args: &[String],
 ) -> Result<(liven::config::AppConfig, Option<PathBuf>), String> {
