@@ -624,11 +624,10 @@ impl Liven {
         self.engine.subscribe()
     }
 
-    /// Synchronous blocking subscription. Blocks the calling thread
-    /// for the given timeout if no record is immediately available.
-    ///
-    /// Use this when embedding LIVEN in a non-async application.
-    /// Use `subscribe()` when embedding in a Tokio application.
+    /// One-shot blocking wait for a record on a fresh receiver. Each call
+    /// discards any remaining queued records when it returns. Repeated calls
+    /// are not a continuous subscription. For continuous delivery, keep a
+    /// receiver from [`Self::subscribe`] and poll it for the whole session.
     pub fn subscribe_sync(&self, timeout: Duration) -> Result<Option<Record>, String> {
         let mut rx = self.engine.subscribe();
         match rx.try_recv() {

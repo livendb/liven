@@ -442,12 +442,13 @@ fn parse_tag_and(input: &str) -> IResult<&str, &str> {
     tag("and")(input)
 }
 
-fn parse_string_literal(input: &str) -> IResult<&str, String> {
-    let (input, _) = char('"')(input)?;
+fn parse_string_literal(original: &str) -> IResult<&str, String> {
+    let (input, _) = char('"')(original)?;
     let mut result = String::new();
     let mut chars = input.char_indices().peekable();
     let mut end_byte = 0;
     let mut closed = false;
+    let mut json_escape = false;
 
     while let Some((i, c)) = chars.next() {
         match c {
@@ -460,6 +461,7 @@ fn parse_string_literal(input: &str) -> IResult<&str, String> {
                         't' => result.push('\t'),
                         'r' => result.push('\r'),
                         other => {
+                            json_escape |= matches!(other, 'b' | 'f' | 'u' | '/');
                             result.push('\\');
                             result.push(other);
                         }
@@ -482,6 +484,11 @@ fn parse_string_literal(input: &str) -> IResult<&str, String> {
         )));
     }
 
+    if json_escape {
+        // Round-trip JSON escapes emitted by typed queries, while keeping
+        // legacy DSL literals with non-JSON escapes accepted as before.
+        result = serde_json::from_str::<String>(&original[..end_byte + 2]).unwrap_or(result);
+    }
     Ok((&input[end_byte + 1..], result))
 }
 

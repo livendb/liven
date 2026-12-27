@@ -498,7 +498,14 @@ impl PipelineStage {
             PipelineStage::History => "history()".to_string(),
             PipelineStage::Get { key } => format!("get({})", quote_dsl(key)),
             PipelineStage::Map { projections } => {
-                format!("map({})", projections.join(", "))
+                format!(
+                    "map({})",
+                    projections
+                        .iter()
+                        .map(|field| quote_dsl(field))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
             }
             PipelineStage::Window {
                 duration_ms,

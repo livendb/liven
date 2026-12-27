@@ -385,12 +385,9 @@ async fn test_ztna_production_mode_cleartext_rejected() {
 #[cfg(feature = "server")]
 #[tokio::test]
 async fn test_ztna_production_mode_mtls_success_with_filtering() {
-    use futures_util::{SinkExt, StreamExt};
-    use liven::codec::{LivenCodec, LivenFrame};
+    use liven::client::LivenClient;
     use liven::server::AuthKeyRecord;
     use liven::types::DataValue;
-    use tokio::net::TcpStream;
-    use tokio_util::codec::Framed;
 
     let test_dir = std::env::temp_dir().join(format!(
         "liven_ztna_mtls_{}",
@@ -529,52 +526,43 @@ async fn test_ztna_production_mode_mtls_success_with_filtering() {
         roots.add(ca).unwrap();
     }
 
-    let client_config = tokio_rustls::rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_client_auth_cert(certs, key)
-        .unwrap();
-
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
-    let tcp_stream = TcpStream::connect(format!("127.0.0.1:{}", port))
-        .await
-        .unwrap();
-    tcp_stream.set_nodelay(true).unwrap();
-
-    let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from("127.0.0.1")
-        .unwrap()
-        .to_owned();
-    let tls_stream = connector.connect(server_name, tcp_stream).await.unwrap();
-
-    let mut framed = Framed::new(tls_stream, LivenCodec::new(true));
-
-    // Send query to fetch sensor data
-    framed
-        .send(LivenFrame::Query("from(\"sensor_stream\")".to_string()))
-        .await
-        .unwrap();
-
-    // Expect Records frame
-    match framed.next().await {
-        Some(Ok(LivenFrame::Records(records))) => {
-            // Check that only sensor_1 (String) is returned, and sensor_2 (Int) is filtered out
-            assert_eq!(
-                records.len(),
-                1,
-                "Only one record should be returned due to tag filtering"
-            );
-            assert_eq!(records[0].key.as_str(), "sensor_1");
-            assert_eq!(records[0].type_tag, 5); // String type tag
-        }
-        Some(Ok(other)) => {
-            panic!("Expected Records frame, got: {:?}", other);
-        }
-        Some(Err(e)) => {
-            panic!("Error receiving response: {:?}", e);
-        }
-        None => {
-            panic!("Connection closed unexpectedly");
-        }
+    let addr = format!("127.0.0.1:{port}");
+    let name = tokio_rustls::rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+    let wrong_name =
+        tokio_rustls::rustls::pki_types::ServerName::try_from("wrong.invalid").unwrap();
+    for (trust, identity_name) in [
+        (roots.clone(), wrong_name),
+        (tokio_rustls::rustls::RootCertStore::empty(), name.clone()),
+    ] {
+        assert!(
+            LivenClient::connect_tls(
+                &addr,
+                identity_name,
+                trust,
+                Some((certs.clone(), key.clone_key()))
+            )
+            .await
+            .is_err()
+        );
     }
+    // In TLS 1.3 the client can finish its local handshake before observing
+    // the server's rejection of a missing certificate. No query may succeed.
+    if let Ok(mut no_certificate) =
+        LivenClient::connect_tls(&addr, name.clone(), roots.clone(), None).await
+    {
+        assert!(no_certificate.query("status()").await.is_err());
+    }
+    let mut client = LivenClient::connect_tls(&addr, name, roots, Some((certs, key)))
+        .await
+        .unwrap();
+    let records = client.query("from(\"sensor_stream\")").await.unwrap();
+    assert_eq!(
+        records.len(),
+        1,
+        "the certificate identity restricts visible tags"
+    );
+    assert_eq!(records[0].key.as_str(), "sensor_1");
+    assert_eq!(records[0].type_tag, 5);
 
     let _ = fs::remove_dir_all(&test_dir);
 }

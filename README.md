@@ -184,15 +184,21 @@ let results = client.run(
 
 ### Connection URL
 
-The wire client supports connection URLs with optional auth key:
+The native Rust client does not load server configuration. `connect` opens
+plaintext TCP, with optional `?auth_key=…`. `connect_with_id` sends its second
+argument as the auth key; `connect_with_auth_mode` accepts `"none"` or
+`"auth_key"` explicitly. Keep credentials out of logs and use plaintext only
+on a trusted local transport.
 
 ```rust
-// Plain TCP
-LivenClient::connect("127.0.0.1:43121").await?;
-
-// With auth key in URL
-LivenClient::connect("127.0.0.1:43121?auth_key=my_secret").await?;
+let client = LivenClient::connect("127.0.0.1:43121").await?;
+let authenticated = LivenClient::connect_with_id("127.0.0.1:43121", &auth_key).await?;
 ```
+
+With the `tls` feature, use `LivenClient::connect_tls` for native TLS/mTLS:
+provide the server identity, trusted roots, and a client certificate/key for
+ZTNA. Certificate and server identity checks are mandatory; there is no
+plaintext fallback. See the [Rust crate API](src/rust-crate-api.md#native-tls).
 
 ### CRUD operations
 
@@ -293,56 +299,52 @@ let plan = db.explain(Q::insert("events", "e1", json!({"x": 1})))?;
 ### Real-time subscriptions
 
 ```rust
-use liven::query::{Pipeline, Filter};
+use futures_util::StreamExt;
+use liven::query::{Filter, Pipeline};
 
-// Blocking subscription (embedded, non-async)
-loop {
-    let next = db
-        .subscribe_sync(std::time::Duration::from_millis(100))
-        .expect("subscription failed");
-    if let Some(record) = next {
-        println!("New: {}", record.key);
-    }
-}
-
-// Async subscription (embedded)
+// Embedded: keep a single receiver for continuous delivery.
 let mut rx = db.subscribe();
 tokio::spawn(async move {
-    while let Ok(record) = rx.recv().await {
-        println!("Live: {:?}", record);
+    loop {
+        match rx.recv().await {
+            Ok(record) => println!("Embedded: {}", record.key),
+            Err(error) => { eprintln!("Subscription ended: {error}"); break; }
+        }
     }
 });
 
-// Wire streaming (client.listen uses live-only tail, without replay)
-use futures_util::StreamExt;
-let mut stream = client.listen("events").await?;
-while let Some(Ok(record)) = stream.next().await {
-    println!("Got: {}", record.key);
-}
-
-// Resume after a sequence id when a subscription was interrupted or lagged.
-// Replays durable frames with sequence_id > last_seq, then streams live.
-let mut resumed = client.listen_after("events", last_seq).await?;
-while let Some(Ok(record)) = resumed.next().await {
-    println!("Resumed: {} seq={}", record.key, record.sequence_id);
+// Native: a dedicated connection per subscription.
+let mut live = client.listen("events").await?; // new events only
+// Use a different connection for filtered replay from a processed checkpoint.
+let query = Pipeline::from("events")
+    .filter(Filter::field("kind").equals("click"))
+    .build_listen_after(last_processed_sequence);
+let mut resumed = resume_client.subscribe(&query).await?;
+while let Some(item) = resumed.next().await {
+    let record = item?;
+    println!("{} seq={}", record.key, record.sequence_id);
 }
 ```
 
-A fresh `.listen()` sends a current-state scan, then matching events after its
-initial cutoff in sequence order. The scan is not an atomic snapshot or a
-history of changes. If disconnected before finishing initialization, start a
-fresh snapshot rather than using a snapshot row as a resume checkpoint.
+`subscribe_sync` is an embedded **one-shot wait** on a new receiver. Do not
+loop over it to consume a continuous feed. Native `listen`, `listen_after`,
+and `subscribe` consume the client; drop the stream to cancel. Success from
+`.await` means the request was transmitted, not accepted: the native protocol
+has no distinct subscription acknowledgement. A terminal error is yielded
+once and closes the connection. Ordinary `query` and `run` reject subscriptions.
 
-`from("events").listen(after(N))`, `tail("events", after(N))`, and embedded
-`execute_query_stream_after` replay durable events strictly after `N` before
-switching to live delivery. After a disconnect, use the last event your
-application processed. On broadcast overflow the server terminates the
-subscription and reports a safe cursor, which can include filtered-out records;
-use it only with the same query and visibility rules and after processing the
-preceding output. Delivery is not exactly-once; deduplicate by `sequence_id`
-when reconnecting. A stream name can be followed across drop and recreation:
-key tombstones are ordinary events subject to filtering, not a stream lifecycle
-notification.
+A pipeline built with `build_listen()` sends current matching state, then live
+events after the setup cutoff. The scan is not atomic or a history of changes.
+Restart an incomplete initial scan instead of checkpointing one of its rows.
+`listen_after`, `build_listen_after`, and embedded `execute_query_stream_after`
+replay events strictly after the cursor and then follow live delivery. Only
+`from`, `filter`, `get`, and `map` are supported in live pipelines. Preserve the
+full `u64` sequence ID; filtered sequences need not be contiguous. Resume from
+the last event your application processed with the same query and visibility.
+On overflow, the server's lag cursor reports server progress, not a consumer
+acknowledgement. Delivery is not exactly-once; deduplicate replayed events by
+`sequence_id`. A stream name can be followed across drop and recreation; key
+tombstones are ordinary events subject to filtering.
 
 Resume fails without sending partial results if required global log history was
 removed by retention or compaction, the cursor is ahead of the log, or matching

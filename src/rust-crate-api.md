@@ -16,12 +16,12 @@ post-quantum signing (`pqc`), and the read-only MCP bridge (`mcp`).
   (`Liven::memory`, `Liven::memory_in`).
 - `liven::client::LivenClient` — async TCP client with the same CRUD and
   pipeline helpers, `query`/`run`, `listen`/`tail_stream` plus sequence-resumable
-  `listen_after`/`tail_stream_after`, and memory helpers (`remember`, `recall`,
+  `listen_after`/`tail_stream_after`, filtered pipeline `subscribe`, and memory helpers (`remember`, `recall`,
   `recall_filtered`, `forget`, `history`).
 - `liven::executor::execute_query_stream` / `execute_query_stream_after` —
   embedded live pipeline streams; `after_sequence` resumes strictly after a
   durable `sequence_id` instead of scanning current state. Resume with the same
-  query and visibility from the last processed event or a reported lag cursor.
+  query and visibility from the last processed event, not from server lag progress.
   Snapshot rows are not safe checkpoints for a partial snapshot. Resume fails
   before delivery if log history has a gap or matching records exceed
   `limits.max_scan_results` (a row count, not a byte limit).
@@ -65,6 +65,47 @@ async fn example() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+## Native connection lifecycle
+
+`connect` opens plaintext TCP (optional `?auth_key=…`); `connect_with_id`
+explicitly supplies the auth key and `connect_with_auth_mode` selects `none` or
+`auth_key`. None loads server configuration. Ordinarily `query` and `run` issue
+one request at a time, returning records or the server error code and message.
+`insert`, `upsert`, and their batch variants await the storage acknowledgement;
+its durability follows server settings. A timeout or disconnect can leave a
+write's outcome unknown. Cancellation of an in-flight request closes the
+connection. The client does not reconnect or retry automatically.
+
+### Native TLS
+
+With `tls`, load trusted CA certificates into a `tokio_rustls::rustls::RootCertStore`
+and use `LivenClient::connect_tls(addr, server_name, roots, identity)`. The
+`server_name` is a Rustls `ServerName<'static>` matching the certificate identity,
+not necessarily the dial address. For mTLS, `identity` is `Some((chain, private_key))`
+using Rustls DER types; `rustls_pemfile` can load them from PEM. The server's ZTNA
+policy determines which certificate identities are authorized. The TLS client
+uses the same query/subscription methods, sends no auth-key frame, and cannot
+fall back to plaintext.
+
+### Native subscriptions
+
+`listen` tails new records; `listen_after` replays retained records strictly
+above a sequence then follows live. Use `subscribe(&pipeline.build_listen())`
+for a matching-state scan plus live updates or
+`subscribe(&pipeline.build_listen_after(sequence))` for filtered durable replay.
+A subscription owns its connection: use another for queries/writes and drop the
+stream to cancel. No separate acknowledgement or replay-complete frame is sent;
+success means only that the request was transmitted. The first item may be a
+setup error. Terminal errors close the socket and are followed by end of stream.
+
+Initial state is not an atomic snapshot or replay. Do not checkpoint a partial
+scan. Filtered sequences need not be contiguous. Resume from the last fully
+processed `u64` sequence with the same query and visibility and deduplicate;
+there is no exactly-once guarantee. Lag terminates delivery. Replay can fail if
+the cursor is ahead of the log, retention or compaction removed needed frames,
+or the result exceeds `limits.max_scan_results`. `subscribe_sync` on embedded
+`Liven` is a one-shot wait, not a continuous subscription.
 
 ## Documentation
 

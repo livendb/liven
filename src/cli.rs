@@ -515,10 +515,13 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                             Some(key) => format!("{db_addr}?auth_key={key}"),
                             None => db_addr,
                         };
-                        let mut client =
-                            liven::client::LivenClient::connect_with_id(&addr, "liven-cli-rotate")
-                                .await
-                                .map_err(|e| format!("connect to the running server: {e}"))?;
+                        let mut client = liven::client::LivenClient::connect_with_auth_mode(
+                            &addr,
+                            "liven-cli-rotate",
+                            &config.security.mode,
+                        )
+                        .await
+                        .map_err(|e| format!("connect to the running server: {e}"))?;
                         let query = liven::types::Query::RotateTenantKey {
                             tenant: tenant.clone(),
                         }
@@ -1056,10 +1059,13 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                             Some(key) => format!("{db_addr}?auth_key={key}"),
                             None => db_addr,
                         };
-                        let mut client =
-                            liven::client::LivenClient::connect_with_id(&addr, "liven-cli-backup")
-                                .await
-                                .map_err(|e| format!("connect to the running server: {e}"))?;
+                        let mut client = liven::client::LivenClient::connect_with_auth_mode(
+                            &addr,
+                            "liven-cli-backup",
+                            &config.security.mode,
+                        )
+                        .await
+                        .map_err(|e| format!("connect to the running server: {e}"))?;
                         let query = liven::types::Query::Backup { name }.to_dsl_string();
                         let records = client
                             .query(&query)
@@ -1144,10 +1150,13 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     Some(key) => format!("{db_addr}?auth_key={key}"),
                     None => db_addr,
                 };
-                let mut client =
-                    liven::client::LivenClient::connect_with_id(&addr, "liven-cli-shred")
-                        .await
-                        .map_err(|e| format!("connect to the running server: {e}"))?;
+                let mut client = liven::client::LivenClient::connect_with_auth_mode(
+                    &addr,
+                    "liven-cli-shred",
+                    &config.security.mode,
+                )
+                .await
+                .map_err(|e| format!("connect to the running server: {e}"))?;
                 let query = liven::types::Query::ShredTenant {
                     tenant: tenant.clone(),
                 }
@@ -1618,8 +1627,12 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             let streams = if is_server_running() {
                 let mut client = if let Some(ref key) = auth_key {
                     let full_addr = format!("{}?auth_key={}", db_addr, key);
-                    match liven::client::LivenClient::connect_with_id(&full_addr, "default_client")
-                        .await
+                    match liven::client::LivenClient::connect_with_auth_mode(
+                        &full_addr,
+                        "default_client",
+                        &config.security.mode,
+                    )
+                    .await
                     {
                         Ok(c) => c,
                         Err(e) => {
@@ -1628,7 +1641,13 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 } else {
-                    match liven::client::LivenClient::connect(&db_addr).await {
+                    match liven::client::LivenClient::connect_with_auth_mode(
+                        &db_addr,
+                        "default_client",
+                        &config.security.mode,
+                    )
+                    .await
+                    {
                         Ok(c) => c,
                         Err(e) => {
                             println!("\x1b[31m❌ Connection failed: {}\x1b[0m", e);
@@ -1755,8 +1774,12 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             );
             let client = if let Some(ref key) = auth_key {
                 let full_addr = format!("{}?auth_key={}", db_addr, key);
-                match liven::client::LivenClient::connect_with_id(&full_addr, "default_client")
-                    .await
+                match liven::client::LivenClient::connect_with_auth_mode(
+                    &full_addr,
+                    "default_client",
+                    &config.security.mode,
+                )
+                .await
                 {
                     Ok(c) => c,
                     Err(e) => {
@@ -1765,7 +1788,13 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             } else {
-                match liven::client::LivenClient::connect(&db_addr).await {
+                match liven::client::LivenClient::connect_with_auth_mode(
+                    &db_addr,
+                    "default_client",
+                    &config.security.mode,
+                )
+                .await
+                {
                     Ok(c) => c,
                     Err(e) => {
                         println!("\x1b[31m❌ Connection failed: {}\x1b[0m", e);
@@ -1893,8 +1922,12 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             let db_addr = format!("{}:{}", config.server.host, config.server.db_port);
             let mut client = if let Some(key) = auth_key {
                 let full_addr = format!("{}?auth_key={}", db_addr, key);
-                match liven::client::LivenClient::connect_with_id(&full_addr, "default_client")
-                    .await
+                match liven::client::LivenClient::connect_with_auth_mode(
+                    &full_addr,
+                    "default_client",
+                    &config.security.mode,
+                )
+                .await
                 {
                     Ok(c) => c,
                     Err(e) => {
@@ -1903,7 +1936,13 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             } else {
-                match liven::client::LivenClient::connect(&db_addr).await {
+                match liven::client::LivenClient::connect_with_auth_mode(
+                    &db_addr,
+                    "default_client",
+                    &config.security.mode,
+                )
+                .await
+                {
                     Ok(c) => c,
                     Err(e) => {
                         println!("\x1b[31m❌ Connection failed: {}\x1b[0m", e);
@@ -2139,8 +2178,12 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             let db_addr = format!("{}:{}", config.server.host, config.server.db_port);
             let mut client = if let Some(ref key) = auth_key {
                 let full_addr = format!("{}?auth_key={}", db_addr, key);
-                match liven::client::LivenClient::connect_with_id(&full_addr, "default_client")
-                    .await
+                match liven::client::LivenClient::connect_with_auth_mode(
+                    &full_addr,
+                    "default_client",
+                    &config.security.mode,
+                )
+                .await
                 {
                     Ok(c) => c,
                     Err(e) => {
@@ -2149,7 +2192,13 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             } else {
-                match liven::client::LivenClient::connect(&db_addr).await {
+                match liven::client::LivenClient::connect_with_auth_mode(
+                    &db_addr,
+                    "default_client",
+                    &config.security.mode,
+                )
+                .await
+                {
                     Ok(c) => c,
                     Err(e) => {
                         println!("\x1b[31m❌ Connection failed: {}\x1b[0m", e);

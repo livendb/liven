@@ -1351,7 +1351,7 @@ async fn embedded_dropped_subscription_receiver_releases_slot() {
     assert_eq!(db.engine().broadcast_subscriber_count(), 1);
     drop(rx);
     assert_eq!(db.engine().broadcast_subscriber_count(), 0);
-    let _ = db.subscribe_sync(Duration::from_millis(0));
+    assert!(db.subscribe_sync(Duration::ZERO).unwrap().is_none());
     assert_eq!(db.engine().broadcast_subscriber_count(), 0);
 }
 
@@ -1417,4 +1417,151 @@ fn server_shutdown_with_active_subscription_releases_subscribers() {
         "subscription task survived server runtime shutdown"
     );
     let _ = dir;
+}
+
+#[tokio::test]
+async fn rust_client_filtered_replay_hands_off_to_concurrent_writes() {
+    use liven::query::{Filter, Pipeline};
+    let server = start_server().await;
+    let baseline = server.engine.broadcast_subscriber_count();
+    let addr = format!("127.0.0.1:{}", server.db_port);
+    let mut writer = LivenClient::connect_with_id(&addr, ADMIN_KEY)
+        .await
+        .unwrap();
+    let first = writer
+        .insert("events", "checkpoint", serde_json::json!({"kind":"take"}))
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 1);
+    let batch = writer
+        .insert_many(
+            "events",
+            vec![
+                ("replayed".into(), serde_json::json!({"kind":"take"})),
+                ("filtered".into(), serde_json::json!({"kind":"skip"})),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch.len(), 2);
+    assert!(batch[0].sequence_id < batch[1].sequence_id);
+    let pipeline = || Pipeline::from("events").filter(Filter::field("kind").equals("take"));
+    let client = LivenClient::connect_with_id(&addr, ADMIN_KEY)
+        .await
+        .unwrap();
+    let mut snapshot = client.subscribe(&pipeline().build_listen()).await.unwrap();
+    let mut keys = Vec::new();
+    for _ in 0..2 {
+        let row = tokio::time::timeout(Duration::from_secs(3), snapshot.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        keys.push(row.key.to_string());
+    }
+    keys.sort();
+    assert_eq!(keys, ["checkpoint", "replayed"]);
+    drop(snapshot);
+
+    let client = LivenClient::connect_with_id(&addr, ADMIN_KEY)
+        .await
+        .unwrap();
+    let mut feed = client
+        .subscribe(&pipeline().build_listen_after(first[0].sequence_id))
+        .await
+        .unwrap();
+    let writes = tokio::spawn(async move {
+        writer
+            .insert_many(
+                "events",
+                vec![
+                    ("concurrent".into(), serde_json::json!({"kind":"take"})),
+                    (
+                        "concurrent-filtered".into(),
+                        serde_json::json!({"kind":"skip"}),
+                    ),
+                ],
+            )
+            .await
+            .unwrap()
+    });
+    let second = tokio::time::timeout(Duration::from_secs(3), feed.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.sequence_id, batch[0].sequence_id);
+    let third = tokio::time::timeout(Duration::from_secs(3), feed.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(third.sequence_id, writes.await.unwrap()[0].sequence_id);
+    assert_eq!(third.key.as_str(), "concurrent");
+    drop(feed);
+    assert!(
+        wait_for(Duration::from_secs(3), || server
+            .engine
+            .broadcast_subscriber_count()
+            == baseline)
+        .await
+    );
+
+    let client = LivenClient::connect_with_id(&addr, ADMIN_KEY)
+        .await
+        .unwrap();
+    let mut rejected = client.listen_after("events", u64::MAX).await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(3), rejected.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("ahead of current sequence"));
+    assert!(rejected.next().await.is_none());
+}
+
+#[tokio::test]
+async fn rust_client_strings_and_quoted_projections_round_trip() {
+    let server = start_server().await;
+    let addr = format!("127.0.0.1:{}", server.db_port);
+    let mut client = LivenClient::connect_with_id(&addr, ADMIN_KEY)
+        .await
+        .unwrap();
+    let field = "field with spaces";
+    let text = "quoted \" text \\ \u{0008}\u{000c}\u{0001}\n😀";
+    let value = serde_json::json!({ (field): text, "filter_value": text });
+    let single = client.insert("events", "1", value.clone()).await.unwrap();
+    let batch = client
+        .insert_many("events", vec![("2".into(), value.clone())])
+        .await
+        .unwrap();
+    assert_eq!(single.len(), 1);
+    assert_eq!(batch.len(), 1);
+    assert!(
+        client
+            .insert_many(
+                "events",
+                vec![("3".into(), value.clone()), ("2".into(), value)]
+            )
+            .await
+            .is_err()
+    );
+    assert!(client.get("events", "3").await.unwrap().is_empty());
+    let filtered = client
+        .filter(
+            "events",
+            liven::query::Filter::field("filter_value").equals(text),
+        )
+        .await
+        .unwrap();
+    assert_eq!(filtered.len(), 2);
+    let projected = client.map("events", vec![field.into()]).await.unwrap();
+    assert_eq!(projected.len(), 2);
+    for row in projected {
+        let DataValue::String(value) = row.value else {
+            panic!("expected JSON projection")
+        };
+        let value: serde_json::Value = serde_json::from_str(&value).unwrap();
+        assert_eq!(value[field], text);
+    }
 }

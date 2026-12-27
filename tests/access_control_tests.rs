@@ -1660,7 +1660,6 @@ mod server_tests {
             r#"from("auth_keys")"#,
             r#"from("auth_keys").insert("evil4", {"role":"admin"})"#,
             r#"from("auth_keys").delete("admin")"#,
-            r#"tail("auth_keys")"#,
         ] {
             let err = native
                 .query(q)
@@ -1680,6 +1679,15 @@ mod server_tests {
             .collect();
         assert!(!streams.contains(&"auth_keys".to_string()), "{streams:?}");
         assert!(streams.contains(&"visible".to_string()), "{streams:?}");
+
+        let mut denied = native.listen("auth_keys").await.unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(3), denied.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("permission_denied"), "{err}");
+        assert!(denied.next().await.is_none());
 
         // WebSocket: denial and filtered stream listing.
         let mut ws = ws_connect(ui_port, &operator_session).await;

@@ -2,6 +2,7 @@
 //! F11 regressions: blocking engine work is isolated from async network
 //! handling, bounded, and cooperative with client cancellation.
 
+use futures_util::StreamExt;
 use liven::client::LivenClient;
 use liven::config::{
     AppConfig, AuthKeyConfig, LimitsConfig, SecurityConfig, ServerConfig, StorageConfig,
@@ -1290,13 +1291,21 @@ async fn native_listen_replays_history_and_reports_replay_panic() {
     let (db_port, _ui_port) = launch_server(engine.clone(), dir.path(), "none").await;
     let baseline = engine.broadcast_subscriber_count();
 
-    let mut client = native_connect(db_port, "none", None).await;
-    let records = client
-        .query(r#"from("f11_native_listen").listen()"#)
-        .await
-        .expect("native listen replay should return historical records");
-    assert_eq!(records.len(), 5);
-    drop(client);
+    let query = liven::query::Pipeline::from("f11_native_listen").build_listen();
+    let client = native_connect(db_port, "none", None).await;
+    let mut stream = client.subscribe(&query).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        for _ in 0..5 {
+            stream
+                .next()
+                .await
+                .unwrap()
+                .expect("native listen replay should return historical records");
+        }
+    })
+    .await
+    .unwrap();
+    drop(stream);
     assert!(
         wait_until(Duration::from_secs(2), || {
             engine.broadcast_subscriber_count() == baseline
@@ -1312,14 +1321,14 @@ async fn native_listen_replays_history_and_reports_replay_panic() {
         }
     });
     let _hook = HookGuard::new();
-    let mut client = native_connect(db_port, "none", None).await;
-    let result = tokio::time::timeout(
-        Duration::from_secs(3),
-        client.query(r#"from("f11_native_listen").listen()"#),
-    )
-    .await
-    .expect("native listen panic must produce an error response");
-    let err = result.expect_err("panic must not look like a successful replay");
+    let client = native_connect(db_port, "none", None).await;
+    let mut stream = client.subscribe(&query).await.unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .expect("native listen panic must produce an error response")
+        .expect("expected terminal error before EOF")
+        .expect_err("panic must not look like a successful replay");
+    assert!(stream.next().await.is_none());
     assert!(
         err.to_string().contains("Historical replay task failed"),
         "unexpected error: {err}"

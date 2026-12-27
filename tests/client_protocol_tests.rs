@@ -111,6 +111,21 @@ async fn test_client_protocol_prefixes() {
         );
     }
 
+    // TLS must not reconnect in plaintext when pointed at this plaintext server.
+    let address = format!("127.0.0.1:{port}");
+    let tls = LivenClient::connect_tls(
+        &address,
+        tokio_rustls::rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap(),
+        tokio_rustls::rustls::RootCertStore::empty(),
+        None,
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), tls)
+            .await
+            .unwrap()
+            .is_err()
+    );
+
     // Clean up
     let _ = fs::remove_dir_all(&test_dir);
 }
