@@ -41,15 +41,17 @@
 Liven is a database built for data that moves. It ingests streaming data, transforms it on the fly, and stores it durably — all with a single pipeline query language. One binary.
 
 <p align="center">
-  <iframe
-    width="560"
-    height="315"
-    src="https://www.youtube.com/embed/BTOzZTyV-Lw"
-    title="LivenDB walkthrough"
-    frameborder="0"
-    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-    allowfullscreen
-  ></iframe>
+  <a href="https://www.youtube.com/watch?v=BTOzZTyV-Lw" target="_blank" rel="noreferrer">
+    <img
+      src="https://img.youtube.com/vi/BTOzZTyV-Lw/maxresdefault.jpg"
+      alt="Watch the LivenDB walkthrough on YouTube"
+      width="560"
+    />
+  </a>
+  <br />
+  <a href="https://www.youtube.com/watch?v=BTOzZTyV-Lw" target="_blank" rel="noreferrer">
+    ▶ Watch on YouTube
+  </a>
 </p>
 
 ```sh
