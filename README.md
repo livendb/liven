@@ -454,64 +454,95 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Benchmarks
 
-Microbenchmarks run in a pinned Docker image (`rust:1.88-bookworm`), built with
-`-C target-cpu=x86-64`, `lto = "fat"` and `codegen-units = 1`, on a GitHub-hosted
-`ubuntu-latest` runner. Values are Criterion medians from run
-[39969013537](https://github.com/livendb/liven/actions/runs/39969013537)
-(commit `3a6fea2`, 2026-10-23). The exact runner CPU model is not recorded in the
-artifact — treat these as relative, not absolute, numbers.
-
-| Operation                          | Performance          | Notes                                         |
-| ---------------------------------- | -------------------- | --------------------------------------------- |
-| **Point lookup** (existing key)    | **~1.7 µs**          | 1.71 µs at 1K keys, 1.69 µs at 10K keys       |
-| **Point lookup** (missing key)     | **~80–120 ns**       | 79.8 ns at 1K keys, 117 ns at 10K keys        |
-| **Range index** (timestamp)        | **~84 ns**           | 11.8 Gelem/s at 1K entries                    |
-| **Full scan**                      | **~310–340K** elem/s | Linear in dataset size (1K → 10K)             |
-| **Scan with limit** (100)          | **~3–32M** elem/s    | Dataset elems/s; cost grows sub-linearly      |
-| **Append** (single)                | **~720 µs**          | Fsync-bound per operation                     |
-| **Append** (batch 500)             | **~690K** ops/s      | 724 µs per batch; wide run-to-run variance    |
-| **Upsert** (new key)               | **~700 µs**          | Same path as append                           |
-| **Upsert** (existing key)          | **~700 µs**          | One replacement frame; no tombstone           |
-| **Compaction**                     | **~690–740 µs**      | 500 and 1,000 records                         |
-| **Parse** (simple)                 | **~470 ns**          | Not a bottleneck                              |
-| **Parse** (complex)                | **~1.2 µs**          | Still sub-microsecond                         |
-| **Vector lookup** (quantized 512d) | **179 MiB/s**        | 2.7 µs; 9.5× faster than msgpack (18.8 MiB/s) |
-| **Wire encode** (16 KB query)      | **12.5 GiB/s**       | Far beyond network limits                     |
+LivenDB **0.5.0** on an **Apple M4** (10 CPU cores, 24 GiB RAM), running natively
+on macOS ARM64. Production-path measurements used an optimized release build
+without `test-hooks`, durable writes (`sync_mode=always`), and integrity enabled.
+TCP traffic was authenticated and stayed on loopback. These are synthetic
+workloads, not production capacity estimates. Non-fsync diagnostics are excluded.
 
 ### End-to-end load benchmark
 
-100,000 records, 128-byte values, 16-byte keys, `append_batch(500)`, embedded mode,
-same runner. Every read is verified against the expected value (0 mismatches).
+Hot point reads with 16-byte keys and 128-byte values. Throughputs and p99
+latencies are medians across three runs. Single-record writes use one writer
+(one client for TCP) and wait for durable acknowledgement.
 
-| Phase                | Result                                                            |
-| -------------------- | ----------------------------------------------------------------- |
-| **Insert**           | 75,965 ops/s; batch p50 6.29 ms / p99 6.65 ms; 18.9 MB, 1 segment |
-| **Recover**          | 0.43 s for 100,000 keys; RSS 47.5 MB → 63.2 MB                    |
-| **Read**, 1 thread   | 310,772 ops/s; p50 2.77 µs / p99 4.16 µs                          |
-| **Read**, 4 threads  | 1,045,410 ops/s; p50 3.27 µs / p99 4.45 µs                        |
-| **Read**, 8 threads  | 989,926 ops/s; p50 3.31 µs / p99 4.58 µs                          |
-| **Read**, 16 threads | 1,002,985 ops/s; p50 3.37 µs / p99 4.65 µs (p99.9 3.02 ms)        |
+| Records | Embedded reads/s · p99 (4 threads) | Authenticated TCP reads/s · p99 (16 clients) | Embedded writes/s · p99 | Authenticated TCP writes/s · p99 |
+| ---: | ---: | ---: | ---: | ---: |
+| 100K | 2.26M · 2.21 µs | 174K · 156 µs | 275 · 4.22 ms | 313 · 4.08 ms |
+| 500K | 1.85M · 2.67 µs | 170K · 161 µs | 309 · 4.02 ms | 266 · 5.10 ms |
+| 1M | 1.67M · 2.96 µs | 172K · 157 µs | 326 · 3.99 ms | 374 · 4.48 ms |
 
-Reads saturate at ~1M ops/s from 4 threads upward; additional threads do not
-increase throughput. The CI job runs the embedded mode only — TCP numbers are
-produced by the `Load Benchmark` workflow.
+Across those sizes, embedded full scans processed **1.23–1.28M records/s**, key-suffix
+filters **1.17–1.21M records/s**, and count queries **1.20–1.24M records/s**.
+Time-range queries returned **0.64–0.75M records/s** (result rate, not scan rate).
+
+### Benchmark Storage Usage
+
+Durable ingestion uses embedded batches of 500 records. Storage is the fixture's
+on-disk size after ingestion; the estimated index charge is not process RSS.
+Recovery columns compare opening with a snapshot against replaying the log.
+
+| Records | Batch ingest (records/s) | Database on disk | Estimated index | Snapshot open | Log replay |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 100K | 92.3K | 18.1 MiB | 14.8 MiB | 55 ms | 66 ms |
+| 500K | 93.8K | 90.6 MiB | 74.0 MiB | 236 ms | 374 ms |
+| 1M | 95.8K | 181.2 MiB | 148.2 MiB | 477 ms | 776 ms |
+
+On separate maintenance fixtures at 500K and 1M initial records, compaction
+completed in **2.33 s** and **5.12 s**, reducing fixture sizes from **120.5 to
+86.6 MiB** and **241.0 to 169.3 MiB**, respectively. Retention took **0.59 s**
+and **1.26 s**, freeing **90.7 MiB** and **185.4 MiB**.
+
+### Live subscriptions
+
+Measured with 5,000 published records per run. Rates are aggregate deliveries/s
+across subscribers, not publisher throughput; values are medians of three runs.
+
+| Subscribers | Embedded deliveries/s · p99 | Authenticated TCP deliveries/s · p99 |
+| ---: | ---: | ---: |
+| 1 | 258 · 4.20 ms | 282 · 4.16 ms |
+| 10 | 2,873 · 4.18 ms | 2,833 · 4.44 ms |
+| 100 | 28,061 · 4.20 ms | 21,891 · 5.48 ms |
+
+No gaps, duplicates, or mismatches were observed in these delivery and replay
+checks; this does not imply exactly-once delivery.
+
+### HNSW vector recall
+
+Synthetic 384-dimensional vectors, a 10% metadata filter, and 384 queries per
+mode across three seeds. Recall@10 is measured against exact search; latency is
+warm embedded recall p50/p99. Configurations are `M / ef_construction / ef_search`.
+
+| Vectors | Configuration | Recall@10 unfiltered / filtered | Unfiltered p50/p99 | Filtered p50/p99 |
+| ---: | --- | ---: | ---: | ---: |
+| 10K | Default `16 / 128 / 64` | 47.40% / 63.65% | 174 / 386 µs | 990 / 4,973 µs |
+| 10K | Balanced `16 / 128 / 512` | 97.84% / 96.22% | 665 / 1,291 µs | 1,107 / 1,534 µs |
+| 10K | High accuracy `32 / 256 / 512` | 99.97% / 99.87% | 827 / 1,326 µs | 1,228 / 1,611 µs |
+| 100K | Default `16 / 128 / 64` | 9.64% / 15.68% | 921 / 1,464 µs | 3,168 / 7,710 µs |
+| 100K | Balanced `16 / 128 / 512` | 46.17% / 40.26% | 4,147 / 8,336 µs | 5,105 / 9,001 µs |
+| 100K | High accuracy `32 / 256 / 512` | 75.99% / 69.43% | 3,945 / 9,997 µs | 4,497 / 12,107 µs |
+
+Both tuned configurations met the **95% unfiltered / 90% filtered** targets at
+10K; **neither met them at 100K**. Production defaults are unchanged, and
+validation on representative real-world embeddings is pending.
 
 ### Run benchmarks
 
 ```sh
-# Local (release profile; numbers depend on the host CPU)
-cargo bench
+# Local macOS campaign (sequential; keeps the machine awake)
+caffeinate -i ./scripts/run-bench-campaign.sh macos-local
 
-# Reproducible Docker (recommended)
+# Hook-free end-to-end load harness
+bash scripts/bench-production.sh bench --bench load_bench -- \
+  --records 100000 --reads 100000 --threads 1,4,8,16
+
+# Docker engine microbenchmarks (a separate environment)
 ./run-bench.sh
-
-# End-to-end load harness (insert / recover / point reads)
-cargo bench --bench load_bench -- --records 100000 --reads 100000 --threads 1,4,8,16
 ```
 
-Benchmark source: [`benches/engine_bench.rs`](./benches/engine_bench.rs), [`benches/load_bench.rs`](./benches/load_bench.rs)
-Docker runner: [`Dockerfile.bench`](./Dockerfile.bench), [`run-bench.sh`](./run-bench.sh)
-Raw output of the latest run: [`bench-results/2026-10-23-3a6fea2-docker-bench.txt`](./bench-results/2026-10-23-3a6fea2-docker-bench.txt)
+The campaign saves raw logs, per-run JSON, Criterion reports, and configuration
+under `bench-results/campaign-*/`. The figures above come from the completed
+macOS ARM64 run at benchmark commit `1d7c938` (with local working-tree changes).
 
 ---
 

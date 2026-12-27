@@ -13,6 +13,7 @@ use tracing::info;
 use tracing::warn;
 
 static CONFIG_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+static DATA_DIR: OnceLock<String> = OnceLock::new();
 
 fn config_path_from_args(args: &[String]) -> Option<PathBuf> {
     let mut iter = args.iter();
@@ -29,8 +30,24 @@ fn config_path_from_args(args: &[String]) -> Option<PathBuf> {
 
 #[allow(dead_code)]
 fn load_config(args: &[String]) -> Result<liven::config::AppConfig, String> {
-    liven::config::AppConfig::load_from(config_path_from_args(args).as_deref())
-        .map_err(|e| format!("Failed to load config: {}", e))
+    let config = liven::config::AppConfig::load_from(config_path_from_args(args).as_deref())
+        .map_err(|e| format!("Failed to load config: {}", e))?;
+    remember_data_dir(&config);
+    Ok(config)
+}
+
+fn load_config_with_metadata(
+    args: &[String],
+) -> Result<(liven::config::AppConfig, Option<PathBuf>), String> {
+    let loaded =
+        liven::config::AppConfig::load_with_metadata_from(config_path_from_args(args).as_deref())
+            .map_err(|e| format!("Failed to load config: {}", e))?;
+    remember_data_dir(&loaded.config);
+    Ok((loaded.config, loaded.generated_auth_key_path))
+}
+
+fn remember_data_dir(config: &liven::config::AppConfig) {
+    let _ = DATA_DIR.set(config.storage.data_directory.clone());
 }
 
 fn configured_path() -> Option<&'static Path> {
@@ -194,7 +211,11 @@ fn build_storage_options(
 }
 
 fn get_data_dir() -> String {
+    if let Some(dir) = DATA_DIR.get() {
+        return dir.clone();
+    }
     if let Ok(config) = liven::config::AppConfig::load_from(configured_path()) {
+        remember_data_dir(&config);
         config.storage.data_directory
     } else {
         "./data".to_string()
@@ -1397,7 +1418,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
                 exit(0);
             }
 
-            let config = load_config(&args)?;
+            let (config, generated_auth_key_path) = load_config_with_metadata(&args)?;
             // A fresh database cannot already contain an administrator. Existing
             // databases are checked after recovery, not by the presence of a key file.
             if config.security.mode == "auth_key"
@@ -1490,7 +1511,13 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             let engine = Arc::new(engine);
 
             // Start embedded Axum web servers
-            server::run_server(engine, config, run_ui).await?;
+            server::run_server_with_generated_auth_key(
+                engine,
+                config,
+                run_ui,
+                generated_auth_key_path,
+            )
+            .await?;
         }
         #[cfg(not(feature = "server"))]
         "start" => {

@@ -568,6 +568,13 @@ pub struct BackupConfig {
     pub root: String,
 }
 
+/// Result of loading an [`AppConfig`].
+pub struct LoadedConfig {
+    pub config: AppConfig,
+    /// Set only when this load generated a new `<data_directory>/liven.key`.
+    pub generated_auth_key_path: Option<PathBuf>,
+}
+
 impl AppConfig {
     /// Build the runtime integrity options, including Vault Transit signing
     /// settings inherited from the encryption Vault block.
@@ -596,11 +603,36 @@ impl AppConfig {
         Self::load_from(None)
     }
 
+    /// Loads configuration and reports whether this load created a new
+    /// `<data_directory>/liven.key` authentication bootstrap file.
+    /// Only that generated file may be shown once during first-time startup;
+    /// existing, environment-provided and config-provided credentials are
+    /// never reported as generated.
+    pub fn load_with_metadata() -> Result<LoadedConfig, ConfigError> {
+        Self::load_with_metadata_from(None)
+    }
+
+    /// Like [`AppConfig::load_with_metadata`], with an optional explicit config
+    /// file path.
+    pub fn load_with_metadata_from(
+        path: Option<&std::path::Path>,
+    ) -> Result<LoadedConfig, ConfigError> {
+        let (config, generated_auth_key_path) = Self::load_inner(path)?;
+        Ok(LoadedConfig {
+            config,
+            generated_auth_key_path,
+        })
+    }
+
     /// Loads configuration from an explicit file (highest file priority),
     /// falling back to `./liven.toml` and `./liven.conf`, then environment
     /// variables. `LIVEN_CONFIG` supplies the explicit path when `path` is
     /// `None`. Used by `liven start --config <path>`.
     pub fn load_from(path: Option<&std::path::Path>) -> Result<Self, ConfigError> {
+        Self::load_inner(path).map(|(config, _)| config)
+    }
+
+    fn load_inner(path: Option<&std::path::Path>) -> Result<(Self, Option<PathBuf>), ConfigError> {
         let env_path = std::env::var("LIVEN_CONFIG")
             .ok()
             .filter(|p| !p.trim().is_empty())
@@ -867,20 +899,25 @@ impl AppConfig {
             }
             existing_master_key(&data_dir, &legacy, env_key, configured_key)
         };
+        let auth_key_path = data_dir.join("liven.key");
+        let mut generated_auth_key_path = None;
         let (key, source) = if let Some(existing) = resolved {
             existing
         } else if config.security.allow_auth_generation() {
-            // Configured servers never print the credential. Don't bootstrap an
-            // inaccessible administrator if the key file could not be persisted.
+            // Don't bootstrap an inaccessible administrator if the key file
+            // could not be persisted. The server displays the generated
+            // credential once, interactively, only when it is actually used to
+            // create the first administrator.
             let key = generate_master_key();
-            write_master_key_to_keyfile(&data_dir.join("liven.key"), &key)
+            write_master_key_to_keyfile(&auth_key_path, &key)
                 .map_err(|e| ConfigError::Message(format!("could not persist liven.key: {e}")))?;
+            generated_auth_key_path = Some(auth_key_path.clone());
             (key, MasterKeySource::Generated)
         } else {
             // An existing admin needs no bootstrap secret. Only the server can
             // decide that after recovery; never substitute unauthenticated mode.
             config.security.master_key = None;
-            return Ok(config);
+            return Ok((config, None));
         };
         match source {
             MasterKeySource::Legacy(ref path) => tracing::warn!(
@@ -896,7 +933,7 @@ impl AppConfig {
         }
         config.security.master_key = Some(key);
 
-        Ok(config)
+        Ok((config, generated_auth_key_path))
     }
 
     /// Validates configuration that the server cannot safely guess at.
@@ -1313,14 +1350,14 @@ fn write_master_key_to_keyfile(path: &Path, mkey: &str) -> std::io::Result<()> {
     {
         std::fs::create_dir_all(parent)?;
     }
-    let mut file = std::fs::File::create(path)?;
-
-    // Set permissions to 0600 on Unix — only the owner can read the key file.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    let mut file = options.open(path)?;
 
     file.write_all(mkey.as_bytes())?;
     file.write_all(b"\n")?;

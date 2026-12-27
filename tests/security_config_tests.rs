@@ -578,6 +578,101 @@ fn supplied_bootstrap_key_is_not_printed() {
     }
 }
 
+#[cfg(all(feature = "server", feature = "crypto"))]
+#[test]
+fn startup_keeps_bootstrap_and_encryption_credentials_out_of_redirected_output() {
+    use base64::Engine;
+    use std::{fs, net::TcpListener, process::Command};
+
+    // Binding happens after bootstrap. Hold an isolated loopback port so the
+    // child exits deterministically without leaving a running server.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let start = |dir: &std::path::Path, generate: bool, environment_key: Option<&str>| {
+        fs::write(
+            dir.join("custom.toml"),
+            format!(
+                "[server]\nenvironment = 'development'\nhost = '127.0.0.1'\ndb_port = {port}\n\
+                 [storage]\ndata_directory = './data'\n\
+                 [security]\nmode = 'auth_key'\n\
+                 [security.encryption]\nmode = 'on'\n\
+                 [security.auth_key]\nallow_local_auto_generation = {generate}\n\
+                 [integrity]\nenabled = false\n"
+            ),
+        )
+        .unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_liven"));
+        command
+            .current_dir(dir)
+            .env_clear()
+            .args(["start", "--config", "custom.toml", "--no-ui"]);
+        if let Some(key) = environment_key {
+            command.env("LIVEN_SECURITY_MASTER_KEY", key);
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        let combined = [output.stdout, output.stderr].concat();
+        String::from_utf8_lossy(&combined).into_owned()
+    };
+
+    let dir = tempdir().unwrap();
+    let first = start(dir.path(), true, None);
+    assert!(first.contains("PORT COLLISION"));
+    let auth_path = dir.path().join("data/liven.key");
+    let auth_key = fs::read_to_string(&auth_path).unwrap();
+    let encryption_key = fs::read(dir.path().join("master.key")).unwrap();
+    assert_eq!(encryption_key.len(), 32);
+    let encryption_base64 = base64::engine::general_purpose::STANDARD.encode(&encryption_key);
+    let encryption_hex: String = encryption_key
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert!(!auth_key.trim().is_empty());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&auth_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let second = start(dir.path(), true, None);
+    assert!(second.contains("PORT COLLISION"));
+    for output in [&first, &second] {
+        assert!(!output.contains("Initial administrator key generated"));
+        assert!(!output.contains(auth_key.trim()));
+        assert!(!output.contains(&encryption_base64));
+        assert!(!output.contains(&encryption_hex));
+        assert_eq!(
+            output
+                .matches("Security mode explicitly configured")
+                .count(),
+            1
+        );
+        assert_eq!(
+            output.matches("Index RAM budget").count()
+                + output.matches("System RAM detection failed").count(),
+            1
+        );
+    }
+    assert_eq!(second.matches("master key loaded from").count(), 1);
+    assert!(fs::read_to_string(&auth_path).unwrap() == auth_key);
+
+    let dir = tempdir().unwrap();
+    let supplied = "disposable-environment-credential";
+    let output = start(dir.path(), true, Some(supplied));
+    assert!(output.contains("PORT COLLISION"));
+    assert!(!output.contains(supplied));
+    assert!(!output.contains("Initial administrator key generated"));
+    assert!(!dir.path().join("data/liven.key").exists());
+
+    let dir = tempdir().unwrap();
+    let output = start(dir.path(), false, None);
+    assert!(output.contains("allow_local_auto_generation = false"));
+    assert!(!output.contains("PORT COLLISION"));
+    assert!(!dir.path().join("data/liven.key").exists());
+}
+
 #[cfg(feature = "server")]
 #[test]
 fn failed_local_key_persistence_rejects_config_load() {

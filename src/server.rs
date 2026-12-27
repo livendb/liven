@@ -24,8 +24,9 @@ use axum::{
 use futures_util::{sink::SinkExt, stream::StreamExt};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, IsTerminal};
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(feature = "test-hooks")]
 use std::sync::atomic::AtomicUsize;
@@ -658,6 +659,15 @@ fn bootstrap_admin(
     config_master_key: Option<&str>,
     allow_generation: bool,
 ) -> crate::error::Result<()> {
+    bootstrap_admin_inner(engine, config_master_key, allow_generation, None)
+}
+
+fn bootstrap_admin_inner(
+    engine: &StorageEngine,
+    config_master_key: Option<&str>,
+    allow_generation: bool,
+    generated_auth_key_path: Option<&Path>,
+) -> crate::error::Result<()> {
     let keys = engine.list_keys(AUTH_SYSTEM_STREAM);
     let mut root_admin_exists = false;
 
@@ -715,12 +725,51 @@ fn bootstrap_admin(
         false,
     )?;
 
-    // Provisioned credentials (including liven.key) must not reach service logs.
-    if config_master_key.is_none() {
-        println!("Generated administrator key (save securely): {raw_key}");
+    // Only a key generated and persisted by this first-time startup may be
+    // shown, and only in an interactive terminal. Never log the credential,
+    // and never print supplied/existing credentials.
+    if let Some(path) = generated_auth_key_path {
+        let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        let mut out = std::io::stdout().lock();
+        let _ = write_initial_admin_key_notice(&mut out, &raw_key, path, interactive);
     }
 
     Ok(())
+}
+
+fn initial_admin_key_notice(key: &str, path: &Path) -> String {
+    let border = "─".repeat(key.len() + 2);
+    format!(
+        "Initial administrator key generated:\n  ┌{border}┐\n  │ {key} │\n  └{border}┘\n\nSaved to: {}\nKeep this key private. It will not be displayed again.\n",
+        display_key_path(path)
+    )
+}
+
+fn display_key_path(path: &Path) -> String {
+    if let Ok(cwd) = std::env::current_dir()
+        && let Ok(relative) = path.strip_prefix(&cwd)
+    {
+        let relative = relative.to_string_lossy();
+        if relative.starts_with('.') {
+            return relative.into_owned();
+        }
+        return format!("./{relative}");
+    }
+    path.display().to_string()
+}
+
+fn write_initial_admin_key_notice<W: std::io::Write>(
+    out: &mut W,
+    key: &str,
+    path: &Path,
+    interactive: bool,
+) -> std::io::Result<bool> {
+    if !interactive {
+        return Ok(false);
+    }
+    out.write_all(initial_admin_key_notice(key, path).as_bytes())?;
+    out.flush()?;
+    Ok(true)
 }
 
 fn load_certs(
@@ -797,6 +846,18 @@ pub async fn run_server(
     config: crate::config::AppConfig,
     run_ui: bool,
 ) -> crate::error::Result<()> {
+    run_server_with_generated_auth_key(engine, config, run_ui, None).await
+}
+
+/// Starts the server and, when `generated_auth_key_path` is set, displays a
+/// newly generated first-time administrator key once after bootstrap creation
+/// succeeds (interactive terminals only).
+pub async fn run_server_with_generated_auth_key(
+    engine: Arc<StorageEngine>,
+    config: crate::config::AppConfig,
+    run_ui: bool,
+    generated_auth_key_path: Option<PathBuf>,
+) -> crate::error::Result<()> {
     config
         .validate()
         .map_err(crate::error::LivenError::Config)?;
@@ -835,10 +896,11 @@ pub async fn run_server(
         println!("\x1b[0m");
     } else {
         // Bootstrap default-admin key if necessary
-        bootstrap_admin(
+        bootstrap_admin_inner(
             &engine,
             config.security.master_key.as_deref(),
             config.security.allow_auth_generation(),
+            generated_auth_key_path.as_deref(),
         )?;
     }
 
@@ -3995,6 +4057,27 @@ async fn system_config_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_admin_notice_requires_an_interactive_terminal() {
+        let mut output = Vec::new();
+        let key = "disposable-generated-key";
+        let path = Path::new("./data/liven.key");
+        assert!(!write_initial_admin_key_notice(&mut output, key, path, false).unwrap());
+        assert!(output.is_empty());
+        assert!(write_initial_admin_key_notice(&mut output, key, path, true).unwrap());
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            concat!(
+                "Initial administrator key generated:\n",
+                "  ┌──────────────────────────┐\n",
+                "  │ disposable-generated-key │\n",
+                "  └──────────────────────────┘\n\n",
+                "Saved to: ./data/liven.key\n",
+                "Keep this key private. It will not be displayed again.\n",
+            )
+        );
+    }
 
     #[tokio::test]
     async fn dashboard_demand_is_shared_serial_and_scoped() {
