@@ -802,7 +802,7 @@ impl Integrity {
             Err(e) => return Err(e),
         };
         if !anchors_existed {
-            match fs::create_dir_all(&anchors_dir) {
+            match crate::security::create_private_dir_all(&anchors_dir) {
                 Ok(()) => {
                     pl_create(&anchors_dir);
                     let dir = File::open(data_dir).map_err(LivenError::Io)?;
@@ -1169,7 +1169,7 @@ impl Integrity {
             .map_err(|e| LivenError::Integrity(format!("anchor encoding: {e}")))?;
 
         let anchors = self.data_dir.join(ANCHORS_DIR);
-        fs::create_dir_all(&anchors).map_err(LivenError::Io)?;
+        crate::security::create_private_dir_all(&anchors).map_err(LivenError::Io)?;
         let path = anchors.join(format!("{seq:020}.anchor"));
         write_atomic(&path, &bytes)?;
         if write_external {
@@ -1274,7 +1274,7 @@ impl Integrity {
             // A brand-new directory may create its first external anchor. An
             // existing manifest without its external anchor is a deletion or a
             // rollback and must fail closed when the anchor is mandatory.
-            if self.options.require_external_anchor && seq > 0 {
+            if self.options.require_external_anchor && (seq > 0 || self.manifest_existed) {
                 return Err(LivenError::Integrity(format!(
                     "external integrity anchor {} does not exist",
                     path.display()
@@ -1724,7 +1724,7 @@ fn read_anchor(path: &Path) -> crate::error::Result<Anchor> {
 fn write_atomic(path: &Path, bytes: &[u8]) -> crate::error::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.exists() {
-            fs::create_dir_all(parent).map_err(LivenError::Io)?;
+            crate::security::create_private_dir_all(parent).map_err(LivenError::Io)?;
             pl_create(parent);
         }
     }
@@ -2115,7 +2115,7 @@ pub fn init_signing_key_with(
 #[cfg(feature = "integrity")]
 fn write_private_file(path: &Path, bytes: &[u8]) -> crate::error::Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(LivenError::Io)?;
+        crate::security::create_private_dir_all(parent).map_err(LivenError::Io)?;
     }
     // Write a sibling temp file with 0600 and fsync it, then publish it at the
     // final path with a hard link and fsync the directory. A crash never exposes

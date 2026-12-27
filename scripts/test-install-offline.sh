@@ -62,7 +62,8 @@ reject 'checksum mismatch'
 echo "$hash  $(cat name)" > manifest
 run --env development || { cat output; exit 1; }
 [ -x "$root/bin/liven" ] && cmp liven "$root/bin/liven" || exit 1
-grep -Fq "Then: liven start --config \"$root/liven.toml\"" output
+grep -Fq "Then: liven start" output
+grep -Fq "liven automatically loads $root/liven.toml" output
 grep -q 'mode = "none"' "$root/liven.toml"
 [ ! -d "$root/certs" ]
 mv "$root" dev

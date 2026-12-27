@@ -3,31 +3,46 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Auto-detect system RAM and calculate appropriate budget
+/// Auto-detect system RAM and calculate the appropriate index RAM budget.
 fn auto_detect_index_ram_budget() -> u64 {
-    // Try to detect system RAM
     if let Some(system_ram) = crate::sysinfo::detect_system_ram_mb() {
+        let raw = system_ram / 4;
         let budget = crate::sysinfo::calculate_auto_budget(system_ram);
         let capacity = crate::sysinfo::estimate_key_capacity(budget);
 
-        tracing::info!(
-            "Index RAM budget (charged estimate): {}MB (auto, 25% of {}MB) — ~{}M keys at ~{} B/key (compound key + 128)",
-            budget,
-            system_ram,
-            capacity / 1_000_000,
-            crate::sysinfo::ESTIMATE_BYTES_PER_KEY
+        if budget != raw {
+            tracing::info!(
+                "Index RAM budget: {} MiB (automatic, capped from {} MiB)",
+                budget,
+                raw
+            );
+        } else {
+            tracing::info!(
+                "Index RAM budget: {} MiB (automatic, 25% of {} MiB system RAM)",
+                budget,
+                system_ram
+            );
+        }
+        tracing::debug!(
+            budget_mb = budget,
+            estimated_keys = capacity,
+            bytes_per_key = crate::sysinfo::ESTIMATE_BYTES_PER_KEY,
+            "index RAM budget capacity estimate"
         );
         return budget;
     }
 
-    // Fallback if detection fails
-    let fallback = 512; // 512MB fallback
+    let fallback = 512;
     let capacity = crate::sysinfo::estimate_key_capacity(fallback);
     tracing::warn!(
-        "System RAM detection failed, using fallback: {}MB — charged-budget estimate ~{}M keys at ~{} B/key",
-        fallback,
-        capacity / 1_000_000,
-        crate::sysinfo::ESTIMATE_BYTES_PER_KEY
+        "Index RAM budget: {} MiB (automatic; system RAM detection failed, using fallback)",
+        fallback
+    );
+    tracing::debug!(
+        budget_mb = fallback,
+        estimated_keys = capacity,
+        bytes_per_key = crate::sysinfo::ESTIMATE_BYTES_PER_KEY,
+        "fallback index RAM budget capacity estimate"
     );
     fallback
 }
@@ -279,7 +294,7 @@ impl SecurityConfig {
         Ok(())
     }
 
-    pub(crate) fn allow_auth_generation(&self) -> bool {
+    pub fn allow_auth_generation(&self) -> bool {
         self.auth_key
             .as_ref()
             .is_none_or(|auth| auth.allow_local_auto_generation)
@@ -568,11 +583,74 @@ pub struct BackupConfig {
     pub root: String,
 }
 
+/// Which configuration file (if any) supplied values for this load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigSourceKind {
+    /// `--config <path>` or `LIVEN_CONFIG`.
+    Explicit,
+    /// `./liven.toml` and/or `./liven.conf` in the process working directory.
+    ProjectLocal,
+    /// `~/.liven/liven.toml`.
+    User,
+    /// No configuration file; built-in defaults only.
+    Builtin,
+}
+
+impl ConfigSourceKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::ProjectLocal => "project-local",
+            Self::User => "user",
+            Self::Builtin => "built-in defaults",
+        }
+    }
+
+    /// True for the stable user-specific zero-configuration layout.
+    pub fn is_zero_config_layout(self) -> bool {
+        matches!(self, Self::User | Self::Builtin)
+    }
+}
+
+/// Deterministic result of configuration discovery.
+#[derive(Debug, Clone)]
+pub struct ConfigDiscovery {
+    pub kind: ConfigSourceKind,
+    /// Files to load in increasing priority order.
+    pub files: Vec<PathBuf>,
+    /// Directory relative paths resolve against.
+    pub base_dir: PathBuf,
+    pub selected_path: Option<PathBuf>,
+}
+
+struct LoadMetadata {
+    discovery: ConfigDiscovery,
+    auto_anchor: Option<PathBuf>,
+    auth_key_source: Option<MasterKeySource>,
+}
+
+impl ConfigDiscovery {
+    /// Smallest set of files that contributed to this load.
+    pub fn source_label(&self) -> &'static str {
+        self.kind.label()
+    }
+}
+
 /// Result of loading an [`AppConfig`].
+///
+/// Loading is side-effect free: it never creates directories, encryption keys,
+/// authentication bootstrap keys or integrity anchors. Bootstrap files are
+/// provisioned by the server only after configuration and security validation.
 pub struct LoadedConfig {
     pub config: AppConfig,
-    /// Set only when this load generated a new `<data_directory>/liven.key`.
+    /// Always `None` on modern loads; retained for API compatibility. Generated
+    /// authentication credentials are reported by [`AppConfig::ensure_auth_bootstrap_key`].
     pub generated_auth_key_path: Option<PathBuf>,
+    pub source: ConfigSourceKind,
+    pub config_path: Option<PathBuf>,
+    pub config_dir: PathBuf,
+    pub auto_provisioned_anchor: Option<PathBuf>,
+    pub auth_key_source: Option<MasterKeySource>,
 }
 
 impl AppConfig {
@@ -596,18 +674,13 @@ impl AppConfig {
         Ok(options)
     }
 
-    /// Loads config from the default liven.toml file path.
-    /// Used by the server binary — reads liven.toml, liven.conf,
-    /// and environment variables.
+    /// Loads config using deterministic discovery (explicit path, project-local
+    /// files, user config, then built-in defaults) plus environment overrides.
     pub fn load() -> Result<Self, ConfigError> {
         Self::load_from(None)
     }
 
-    /// Loads configuration and reports whether this load created a new
-    /// `<data_directory>/liven.key` authentication bootstrap file.
-    /// Only that generated file may be shown once during first-time startup;
-    /// existing, environment-provided and config-provided credentials are
-    /// never reported as generated.
+    /// Loads configuration with metadata. Loading is side-effect free.
     pub fn load_with_metadata() -> Result<LoadedConfig, ConfigError> {
         Self::load_with_metadata_from(None)
     }
@@ -617,28 +690,33 @@ impl AppConfig {
     pub fn load_with_metadata_from(
         path: Option<&std::path::Path>,
     ) -> Result<LoadedConfig, ConfigError> {
-        let (config, generated_auth_key_path) = Self::load_inner(path)?;
+        let (config, meta) = Self::load_inner(path)?;
         Ok(LoadedConfig {
             config,
-            generated_auth_key_path,
+            generated_auth_key_path: None,
+            source: meta.discovery.kind,
+            config_path: meta.discovery.selected_path,
+            config_dir: meta.discovery.base_dir,
+            auto_provisioned_anchor: meta.auto_anchor,
+            auth_key_source: meta.auth_key_source,
         })
     }
 
-    /// Loads configuration from an explicit file (highest file priority),
-    /// falling back to `./liven.toml` and `./liven.conf`, then environment
-    /// variables. `LIVEN_CONFIG` supplies the explicit path when `path` is
-    /// `None`. Used by `liven start --config <path>`.
+    /// Loads configuration from an explicit file, project-local config, user
+    /// config (`~/.liven/liven.toml`), or built-in defaults, with environment
+    /// overrides applied last. `LIVEN_CONFIG` supplies the explicit path when
+    /// `path` is `None`.
     pub fn load_from(path: Option<&std::path::Path>) -> Result<Self, ConfigError> {
         Self::load_inner(path).map(|(config, _)| config)
     }
 
-    fn load_inner(path: Option<&std::path::Path>) -> Result<(Self, Option<PathBuf>), ConfigError> {
-        let env_path = std::env::var("LIVEN_CONFIG")
+    fn load_inner(path: Option<&std::path::Path>) -> Result<(Self, LoadMetadata), ConfigError> {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let user_dir = user_liven_dir();
+        let env_config = std::env::var("LIVEN_CONFIG")
             .ok()
-            .filter(|p| !p.trim().is_empty())
-            .map(std::path::PathBuf::from);
-        let explicit_path = path.map(|p| p.to_path_buf()).or(env_path);
-        let path = explicit_path.as_deref();
+            .filter(|p| !p.trim().is_empty());
+        let discovery = discover_config(path, env_config.as_deref(), &cwd, &user_dir)?;
 
         let mut builder = Config::builder()
             // Layer 1: Hardcoded internal defaults
@@ -682,68 +760,61 @@ impl AppConfig {
             .set_default("integrity.bootstrap", true)?
             .set_default("integrity.verify_on_open", "cheap")?
             .set_default("integrity.scrub", true)?
-            .set_default("integrity.warn_only_read_only", true)?
-            // Layer 2: Read and parse local configurations
-            .add_source(
-                File::from(std::path::Path::new("liven.toml"))
-                    .required(false)
-                    .format(config::FileFormat::Toml),
-            )
-            .add_source(
-                File::from(std::path::Path::new("liven.conf"))
-                    .required(false)
-                    .format(config::FileFormat::Toml),
-            );
+            .set_default("integrity.warn_only_read_only", true)?;
 
-        if let Some(explicit) = path {
-            if !explicit.exists() {
-                return Err(ConfigError::Message(format!(
-                    "configuration file does not exist: {}",
-                    explicit.display()
-                )));
-            }
+        // Layer 2: exactly one discovered configuration source. An explicit
+        // file never inherits settings from unrelated project-local files.
+        for file in &discovery.files {
             builder = builder.add_source(
-                File::from(explicit)
+                File::from(file.clone())
                     .required(true)
                     .format(config::FileFormat::Toml),
             );
         }
 
-        // Layer 3: Environment variable overrides
-        builder = builder
-            .add_source(Environment::with_prefix("LIVEN").separator("__"))
-            .add_source(Environment::with_prefix("LIVENDB").separator("__"));
+        // Layer 3: environment variable overrides. Documented `LIVEN_...` and
+        // `LIVENDB_...` names work, legacy double-underscore prefixes remain
+        // accepted, and the documented names win when aliases conflict.
+        builder = add_env_sources(builder);
+
+        // Structured presence detection: build the same file+env sources
+        // without built-in defaults and ask which keys were actually provided.
+        let mut presence_builder = Config::builder();
+        for file in &discovery.files {
+            presence_builder = presence_builder.add_source(
+                File::from(file.clone())
+                    .required(true)
+                    .format(config::FileFormat::Toml),
+            );
+        }
+        let presence = add_env_sources(presence_builder).build()?;
+        let security_mode_explicit = presence.get::<config::Value>("security.mode").is_ok();
+        let ram_budget_explicit = presence
+            .get::<config::Value>("limits.max_index_ram_mb")
+            .is_ok();
+        let data_directory_explicit = presence
+            .get::<config::Value>("storage.data_directory")
+            .is_ok();
 
         let mut config: Self = builder.build()?.try_deserialize()?;
-        // Key resolution below may create liven.key, even for offline CLI commands.
         config
             .security
             .validate_auth_stream()
             .map_err(ConfigError::Message)?;
         config.version = env!("CARGO_PKG_VERSION").to_string();
 
-        // P12: Auto-switch security mode based on environment
-        // If user explicitly set security.mode, respect it
-        let was_explicitly_set = std::env::var("LIVEN_SECURITY__MODE").is_ok()
-            || std::env::var("LIVENDB_SECURITY__MODE").is_ok()
-            || path.is_some_and(|p| file_mentions(p, "security") && file_mentions(p, "mode"))
-            || file_mentions(std::path::Path::new("liven.toml"), "security")
-                && file_mentions(std::path::Path::new("liven.toml"), "mode")
-            || file_mentions(std::path::Path::new("liven.conf"), "security")
-                && file_mentions(std::path::Path::new("liven.conf"), "mode");
-
-        if !was_explicitly_set {
-            // Auto-switch based on environment
+        // Auto-switch security mode based on environment unless explicitly set.
+        if !security_mode_explicit {
             let mode = auto_security_mode(&config.server.environment);
             config.security.mode = mode.to_string();
             if mode == "none" {
                 tracing::info!(
-                    "🔓 Security auto-configured for {} environment: authentication disabled",
+                    "Authentication mode: none (automatic for {} environment, loopback only)",
                     config.server.environment
                 );
             } else if config.server.environment == "production" {
                 tracing::info!(
-                    "🔒 Security auto-configured for production environment: auth_key mode enabled"
+                    "Authentication mode: auth_key (automatic for production environment)"
                 );
             } else {
                 tracing::warn!(
@@ -758,47 +829,28 @@ impl AppConfig {
             );
         }
 
-        // Auto-detect index RAM budget if not explicitly configured
-        // Check if max_index_ram_mb was explicitly set by user
-        let was_explicitly_set = std::env::var("LIVEN_LIMITS__MAX_INDEX_RAM_MB").is_ok()
-            || std::env::var("LIVENDB_LIMITS__MAX_INDEX_RAM_MB").is_ok()
-            || path.is_some_and(|p| file_mentions(p, "max_index_ram_mb"))
-            || file_mentions(std::path::Path::new("liven.toml"), "max_index_ram_mb")
-            || file_mentions(std::path::Path::new("liven.conf"), "max_index_ram_mb");
-
-        if !was_explicitly_set || config.limits.max_index_ram_mb == 16 {
-            // User didn't explicitly set it, or it's the old default - use auto-detection
+        // Auto-detect index RAM budget only when not explicitly configured.
+        if !ram_budget_explicit {
             let auto_budget = auto_detect_index_ram_budget();
             config.limits.max_index_ram_mb = auto_budget as usize;
         } else {
-            // User explicitly set a value - use it and log it
             let capacity =
                 crate::sysinfo::estimate_key_capacity(config.limits.max_index_ram_mb as u64);
             tracing::info!(
-                "Index RAM budget (charged estimate): {}MB (config override) — ~{}M keys at ~{} B/key (compound key + 128)",
-                config.limits.max_index_ram_mb,
-                capacity / 1_000_000,
-                crate::sysinfo::ESTIMATE_BYTES_PER_KEY
+                "Index RAM budget: {} MiB (configured)",
+                config.limits.max_index_ram_mb
+            );
+            tracing::debug!(
+                budget_mb = config.limits.max_index_ram_mb,
+                estimated_keys = capacity,
+                bytes_per_key = crate::sysinfo::ESTIMATE_BYTES_PER_KEY,
+                "configured index RAM budget capacity estimate"
             );
         }
 
-        // Resolve relative paths against the directory containing the loaded
-        // config file, never the process CWD. Under systemd the CWD is often `/`.
-        let base_dir = match path {
-            Some(p) => {
-                let abs = if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    std::env::current_dir()
-                        .map_err(|e| ConfigError::Message(e.to_string()))?
-                        .join(p)
-                };
-                abs.parent()
-                    .map(|d| d.to_path_buf())
-                    .unwrap_or_else(|| PathBuf::from("."))
-            }
-            None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-        };
+        // Relative paths resolve against the selected configuration directory;
+        // for the new zero-configuration user layout that is `~/.liven`.
+        let base_dir = discovery.base_dir.clone();
         config.storage.data_directory = resolve_path(&base_dir, &config.storage.data_directory);
         if let Some(ztna) = config.security.ztna.as_mut() {
             for slot in [
@@ -815,10 +867,9 @@ impl AppConfig {
             *value = resolve_path(&base_dir, value);
         }
         // Encryption on (explicitly or by `auto` for a new folder) with a local
-        // key and no key source: keep the master key next to the config file,
-        // outside the data folder. It is created on first start only for a
-        // brand-new data folder; an existing key registry with a missing key
-        // fails closed.
+        // key and no key source: the user layout keeps the key under
+        // `~/.liven/keys/master.key`; project/explicit configs keep `master.key`
+        // next to the config file for backward compatibility.
         let env_master_key = std::env::var("LIVEN_MASTER_KEY")
             .ok()
             .filter(|v| !v.trim().is_empty());
@@ -827,10 +878,9 @@ impl AppConfig {
             && config.security.encryption.master_key_path.is_none()
             && env_master_key.is_none()
         {
-            let key_path = base_dir.join("master.key");
+            let key_path = default_encryption_master_key_path(&discovery, &base_dir);
             tracing::info!(
-                "at-rest encryption is on; master key: {} (back this file up: without it the \
-                 data cannot be read)",
+                "At-rest encryption master key: {} (provider: local; back this file up: without it the data cannot be read)",
                 key_path.display()
             );
             config.security.encryption.master_key_path =
@@ -865,15 +915,67 @@ impl AppConfig {
             }
         }
 
-        // Key resolution order:
-        // 1. LIVEN_SECURITY_MASTER_KEY
-        // 2. security.master_key in the config file
-        // 3. <data_directory>/liven.key
-        // 4. legacy <CWD>/liven.key (migration warning)
-        // 5. generate a new key at <data_directory>/liven.key if permitted
+        // Older no-config releases used `<cwd>/data`. Never silently start on a
+        // fresh database in `~/.liven/data` while an existing database sits in
+        // the current directory: explain how to keep it.
+        if matches!(
+            discovery.kind,
+            ConfigSourceKind::Builtin | ConfigSourceKind::User
+        ) && !data_directory_explicit
+        {
+            let new_data = lexical_clean(Path::new(&config.storage.data_directory));
+            let legacy = lexical_clean(&cwd.join("data"));
+            if legacy != new_data && database_has_state(&legacy) {
+                return Err(ConfigError::Message(format!(
+                    "found an existing LivenDB database at {}; the zero-configuration default is now {}. \
+                     To keep using it, add storage.data_directory = {:?} to {} (and move any legacy master.key to {} if encrypted), \
+                     or move the database to the new location.",
+                    legacy.display(),
+                    new_data.display(),
+                    legacy.display(),
+                    user_dir.join("liven.toml").display(),
+                    user_dir.join("keys/master.key").display()
+                )));
+            }
+        }
+
+        // A genuinely new local development database gets an external integrity
+        // anchor automatically. An existing development database reuses the
+        // default anchor only when that file still exists; a deleted anchor fails
+        // closed instead of being regenerated. Production never uses this path.
+        let mut auto_anchor = None;
+        if config.integrity.enabled && config.integrity.external_anchor_path.is_none() {
+            let env_lower = config.server.environment.trim().to_ascii_lowercase();
+            if env_lower == "development" || env_lower == "test" {
+                let anchor =
+                    default_development_anchor_path(&base_dir, &config.storage.data_directory);
+                let is_new = database_is_new(Path::new(&config.storage.data_directory));
+                if is_new {
+                    tracing::info!(
+                        "No external integrity anchor configured; using {} for this new development database",
+                        anchor.display()
+                    );
+                    config.integrity.external_anchor_path =
+                        Some(anchor.to_string_lossy().into_owned());
+                    auto_anchor = Some(anchor);
+                } else if anchor.is_file() {
+                    tracing::debug!(
+                        "Using existing external integrity anchor {}",
+                        anchor.display()
+                    );
+                    config.integrity.external_anchor_path =
+                        Some(anchor.to_string_lossy().into_owned());
+                    auto_anchor = Some(anchor);
+                }
+            }
+        }
+
+        // Existing auth bootstrap key resolution only. Generation is deferred
+        // until startup has validated configuration and bound its listeners.
         let data_dir = PathBuf::from(&config.storage.data_directory);
-        let cwd = std::env::current_dir().ok();
-        let env_key = std::env::var("LIVEN_SECURITY_MASTER_KEY").ok();
+        let env_key = std::env::var("LIVEN_SECURITY_MASTER_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
         let configured_key = config
             .security
             .master_key
@@ -885,55 +987,139 @@ impl AppConfig {
         let resolved = {
             let key_path = data_dir.join("liven.key");
             let mut legacy = Vec::new();
-            if let Some(cwd) = cwd.as_deref() {
+            if matches!(
+                discovery.kind,
+                ConfigSourceKind::Explicit | ConfigSourceKind::ProjectLocal
+            ) {
                 let candidate = cwd.join("liven.key");
                 if candidate != key_path {
                     legacy.push(candidate);
                 }
-            }
-            // 0.1.0-0.1.3 ran under systemd with CWD = /, which put the key at
-            // /liven.key even when the data directory was elsewhere.
-            let root = PathBuf::from("/liven.key");
-            if root != key_path && !legacy.contains(&root) {
-                legacy.push(root);
+                // 0.1.0-0.1.3 ran under systemd with CWD = /, which put the key
+                // at /liven.key even when the data directory was elsewhere.
+                let root = PathBuf::from("/liven.key");
+                if root != key_path && !legacy.contains(&root) {
+                    legacy.push(root);
+                }
             }
             existing_master_key(&data_dir, &legacy, env_key, configured_key)
         };
-        let auth_key_path = data_dir.join("liven.key");
-        let mut generated_auth_key_path = None;
-        let (key, source) = if let Some(existing) = resolved {
-            existing
-        } else if config.security.allow_auth_generation() {
-            // Don't bootstrap an inaccessible administrator if the key file
-            // could not be persisted. The server displays the generated
-            // credential once, interactively, only when it is actually used to
-            // create the first administrator.
-            let key = generate_master_key();
-            write_master_key_to_keyfile(&auth_key_path, &key)
-                .map_err(|e| ConfigError::Message(format!("could not persist liven.key: {e}")))?;
-            generated_auth_key_path = Some(auth_key_path.clone());
-            (key, MasterKeySource::Generated)
-        } else {
-            // An existing admin needs no bootstrap secret. Only the server can
-            // decide that after recovery; never substitute unauthenticated mode.
-            config.security.master_key = None;
-            return Ok((config, None));
+        let auth_key_source = match resolved {
+            Some((key, source)) => {
+                let production = config.server.environment.eq_ignore_ascii_case("production");
+                match &source {
+                    MasterKeySource::Legacy(path) => tracing::warn!(
+                        "Legacy authentication bootstrap key in use at {}; move it to {} (and remove the old file)",
+                        path.display(),
+                        data_dir.join("liven.key").display()
+                    ),
+                    MasterKeySource::DataDir if production => tracing::warn!(
+                        "Authentication bootstrap key loaded from {} — set LIVEN_SECURITY_MASTER_KEY for production deployments (this is not the at-rest encryption key)",
+                        data_dir.join("liven.key").display()
+                    ),
+                    MasterKeySource::DataDir => tracing::info!(
+                        "Authentication bootstrap key loaded from {} (separate from the at-rest encryption key)",
+                        data_dir.join("liven.key").display()
+                    ),
+                    MasterKeySource::Env => tracing::debug!(
+                        "Authentication bootstrap key supplied by LIVEN_SECURITY_MASTER_KEY"
+                    ),
+                    MasterKeySource::Config => tracing::debug!(
+                        "Authentication bootstrap key supplied by security.master_key"
+                    ),
+                    MasterKeySource::Generated => {}
+                }
+                config.security.master_key = Some(key);
+                Some(source)
+            }
+            None => {
+                config.security.master_key = None;
+                None
+            }
         };
-        match source {
-            MasterKeySource::Legacy(ref path) => tracing::warn!(
-                "using legacy master key at {}; move it to {} (and remove the old file)",
-                path.display(),
-                data_dir.join("liven.key").display()
-            ),
-            MasterKeySource::DataDir => tracing::warn!(
-                "master key loaded from {} — set LIVEN_SECURITY_MASTER_KEY env var for production deployments",
-                data_dir.join("liven.key").display()
-            ),
-            MasterKeySource::Env | MasterKeySource::Config | MasterKeySource::Generated => {}
-        }
-        config.security.master_key = Some(key);
 
-        Ok((config, generated_auth_key_path))
+        Ok((
+            config,
+            LoadMetadata {
+                discovery,
+                auto_anchor,
+                auth_key_source,
+            },
+        ))
+    }
+
+    /// Validate everything `liven start` needs before persisting any bootstrap
+    /// files: normal configuration, security policy, and server integrity
+    /// anchor requirements.
+    pub fn validate_server(&self) -> Result<(), String> {
+        self.validate()?;
+        if self.integrity.enabled {
+            let Some(anchor) = self.integrity.external_anchor_path.as_deref() else {
+                return Err(
+                    "server mode requires an external integrity anchor. Configure \
+                    [integrity] external_anchor_path in liven.toml (the path must be outside \
+                    the data directory). A new local development database gets one \
+                    automatically; an existing database must keep its configured anchor."
+                        .to_string(),
+                );
+            };
+            if path_is_within(Path::new(anchor), Path::new(&self.storage.data_directory)) {
+                return Err(
+                    "integrity.external_anchor_path must be outside the data directory".to_string(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve or generate the authentication bootstrap key for a first-time
+    /// authenticated database. This is called only after configuration and
+    /// security validation and after listeners have bound, so a startup failure
+    /// cannot leave a generated credential that was never displayed. It never
+    /// runs when authentication is disabled (`security.mode = none`) or when an
+    /// administrator already exists, and never overwrites an existing key file.
+    pub fn ensure_auth_bootstrap_key(
+        &mut self,
+        admin_exists: bool,
+    ) -> Result<Option<GeneratedAuthKey>, String> {
+        if self.security.mode == "none" || admin_exists {
+            return Ok(None);
+        }
+        if self.security.master_key.is_some() {
+            return Ok(None);
+        }
+        if !self.security.allow_auth_generation() {
+            return Err(
+                "security.auth_key.allow_local_auto_generation = false and no admin or \
+                 bootstrap key exists; provision LIVEN_SECURITY_MASTER_KEY or a local liven.key"
+                    .to_string(),
+            );
+        }
+        let key_path = Path::new(&self.storage.data_directory).join("liven.key");
+        let key = generate_master_key();
+        match write_master_key_to_keyfile(&key_path, &key) {
+            Ok(()) => {
+                self.security.master_key = Some(key.clone());
+                Ok(Some(GeneratedAuthKey {
+                    key,
+                    path: key_path,
+                }))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let existing = read_key_file(&key_path).ok_or_else(|| {
+                    format!(
+                        "could not read existing liven.key at {}: {e}",
+                        key_path.display()
+                    )
+                })?;
+                self.security.master_key = Some(existing);
+                Ok(None)
+            }
+            Err(e) => Err(format!(
+                "could not persist liven.key at {}: {e}",
+                key_path.display()
+            )),
+        }
     }
 
     /// Validates configuration that the server cannot safely guess at.
@@ -1191,10 +1377,173 @@ fn has_segments(dir: &Path) -> bool {
     })
 }
 
-fn file_mentions(path: &std::path::Path, needle: &str) -> bool {
-    std::fs::read_to_string(path)
-        .map(|content| content.contains(needle))
-        .unwrap_or(false)
+/// The stable per-user configuration/data directory (`~/.liven`).
+/// Falls back to a current-directory-relative `.liven` only when no home
+/// directory can be determined.
+pub fn user_liven_dir() -> PathBuf {
+    if let Some(home) = home_dir() {
+        home.join(".liven")
+    } else {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        cwd.join(".liven")
+    }
+}
+
+fn home_dir() -> Option<PathBuf> {
+    let value = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))?;
+    Some(PathBuf::from(value))
+}
+
+fn absolute_from(cwd: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        lexical_clean(path)
+    } else {
+        lexical_clean(&cwd.join(path))
+    }
+}
+
+fn discover_config(
+    explicit: Option<&Path>,
+    env_config: Option<&str>,
+    cwd: &Path,
+    user_dir: &Path,
+) -> Result<ConfigDiscovery, ConfigError> {
+    let chosen = explicit
+        .map(Path::to_path_buf)
+        .or_else(|| env_config.map(PathBuf::from));
+    if let Some(chosen) = chosen {
+        if !chosen.exists() {
+            return Err(ConfigError::Message(format!(
+                "configuration file does not exist: {}",
+                chosen.display()
+            )));
+        }
+        let abs = absolute_from(cwd, &chosen);
+        let base_dir = abs
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| cwd.to_path_buf());
+        return Ok(ConfigDiscovery {
+            kind: ConfigSourceKind::Explicit,
+            files: vec![abs.clone()],
+            base_dir,
+            selected_path: Some(abs),
+        });
+    }
+
+    let mut project_files = Vec::new();
+    for name in ["liven.toml", "liven.conf"] {
+        let candidate = cwd.join(name);
+        if candidate.is_file() {
+            project_files.push(lexical_clean(&candidate));
+        }
+    }
+    if !project_files.is_empty() {
+        return Ok(ConfigDiscovery {
+            kind: ConfigSourceKind::ProjectLocal,
+            selected_path: project_files.last().cloned(),
+            files: project_files,
+            base_dir: lexical_clean(cwd),
+        });
+    }
+
+    let user_config = user_dir.join("liven.toml");
+    if user_config.is_file() {
+        let abs = lexical_clean(&user_config);
+        return Ok(ConfigDiscovery {
+            kind: ConfigSourceKind::User,
+            files: vec![abs.clone()],
+            base_dir: lexical_clean(user_dir),
+            selected_path: Some(abs),
+        });
+    }
+
+    Ok(ConfigDiscovery {
+        kind: ConfigSourceKind::Builtin,
+        files: Vec::new(),
+        base_dir: lexical_clean(user_dir),
+        selected_path: None,
+    })
+}
+
+fn add_env_sources(
+    builder: config::ConfigBuilder<config::builder::DefaultState>,
+) -> config::ConfigBuilder<config::builder::DefaultState> {
+    // Lowest precedence first; the documented single-underscore names win when
+    // aliases conflict. Legacy `LIVEN__` / `LIVENDB__` prefixes stay supported.
+    builder
+        .add_source(
+            Environment::with_prefix("LIVENDB")
+                .prefix_separator("__")
+                .separator("__"),
+        )
+        .add_source(
+            Environment::with_prefix("LIVEN")
+                .prefix_separator("__")
+                .separator("__"),
+        )
+        .add_source(
+            Environment::with_prefix("LIVENDB")
+                .prefix_separator("_")
+                .separator("__"),
+        )
+        .add_source(
+            Environment::with_prefix("LIVEN")
+                .prefix_separator("_")
+                .separator("__"),
+        )
+}
+
+fn lexical_clean(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn default_encryption_master_key_path(discovery: &ConfigDiscovery, base_dir: &Path) -> PathBuf {
+    if discovery.kind.is_zero_config_layout() {
+        let user_dir = &discovery.base_dir;
+        let preferred = user_dir.join("keys").join("master.key");
+        let legacy = user_dir.join("master.key");
+        if !preferred.exists() && legacy.is_file() {
+            tracing::warn!(
+                "Using legacy at-rest encryption master key at {}; move it to {} when convenient",
+                legacy.display(),
+                preferred.display()
+            );
+            return legacy;
+        }
+        preferred
+    } else {
+        base_dir.join("master.key")
+    }
+}
+
+fn default_development_anchor_path(base_dir: &Path, data_directory: &str) -> PathBuf {
+    let data = lexical_clean(Path::new(data_directory));
+    let candidate = lexical_clean(&base_dir.join("anchor").join("latest.anchor"));
+    if !candidate.starts_with(&data) {
+        return candidate;
+    }
+    let fallback_base = data
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(base_dir);
+    let alternate = lexical_clean(&fallback_base.join("liven-anchor").join("latest.anchor"));
+    if !alternate.starts_with(&data) {
+        return alternate;
+    }
+    lexical_clean(&base_dir.join("liven-anchor").join("latest.anchor"))
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -1230,6 +1579,23 @@ fn resolve_path(base: &Path, value: &str) -> String {
     out.to_string_lossy().into_owned()
 }
 
+/// A newly generated authentication bootstrap credential that was persisted
+/// by this startup. The raw key is never logged; it may be shown once on an
+/// interactive terminal when it bootstraps the first administrator.
+pub struct GeneratedAuthKey {
+    pub key: String,
+    pub path: PathBuf,
+}
+
+impl std::fmt::Debug for GeneratedAuthKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeneratedAuthKey")
+            .field("key", &"<redacted>")
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MasterKeySource {
     Env,
@@ -1252,6 +1618,23 @@ fn generate_master_key() -> String {
     let mut key_bytes = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut key_bytes);
     key_bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// True when `dir` holds state belonging to an existing database: segments, a
+/// key registry, integrity metadata, or a bootstrap credential.
+pub fn database_has_state(dir: &Path) -> bool {
+    if contains_segments(dir) {
+        return true;
+    }
+    dir.join("keys").is_dir()
+        || dir.join("integrity.log").is_file()
+        || dir.join("anchors").is_dir()
+        || dir.join("liven.key").is_file()
+}
+
+/// True when `dir` is missing or holds no database state (a brand-new folder).
+pub fn database_is_new(dir: &Path) -> bool {
+    !database_has_state(dir)
 }
 
 /// True when `dir` exists and holds at least one `.liven` segment.
@@ -1344,25 +1727,17 @@ fn generate_local_master_key(data_dir: &Path) -> (String, MasterKeySource) {
 }
 
 fn write_master_key_to_keyfile(path: &Path, mkey: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
+    let mut contents = Vec::with_capacity(mkey.len() + 1);
+    contents.extend_from_slice(mkey.as_bytes());
+    contents.push(b'\n');
+    // create_new + 0600, with missing parent directories created 0700.
+    crate::security::write_new_private_file(path, &contents)
+}
 
-    file.write_all(mkey.as_bytes())?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    Ok(())
+fn path_is_within(path: &Path, dir: &Path) -> bool {
+    let p = std::fs::canonicalize(path).unwrap_or_else(|_| lexical_clean(path));
+    let d = std::fs::canonicalize(dir).unwrap_or_else(|_| lexical_clean(dir));
+    p.starts_with(&d)
 }
 
 #[cfg(test)]

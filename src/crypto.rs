@@ -239,6 +239,9 @@ pub fn key_inside_data_dir(key_path: &Path, data_dir: &Path) -> bool {
 /// True when `data_dir` has no key registry and no segment files (a fresh
 /// install). Only then may a missing master key be generated implicitly.
 pub fn data_dir_is_brand_new(data_dir: &Path) -> bool {
+    if data_dir.join("keys").is_dir() {
+        return false;
+    }
     if data_dir.join("keys").join("manifest.log").exists() {
         return false;
     }
@@ -1562,10 +1565,10 @@ pub fn open_with_provider(
 ) -> Result<OpenedCrypto> {
     let fingerprint = provider.provider_id().to_string();
     let registry = KeyRegistry::open(data_dir, provider.clone(), &source)?;
-    tracing::info!(
+    tracing::debug!(
         key_source = %source,
         key_fingerprint = %fingerprint,
-        "encryption key loaded"
+        "at-rest encryption key source resolved"
     );
     Ok(OpenedCrypto {
         provider,
@@ -2020,7 +2023,7 @@ fn write_private_temp(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)?;
+        crate::security::create_private_dir_all(parent)?;
     }
     // Unique per process *and* per call: a fixed `<name>.tmp` let two
     // concurrent writers truncate and interleave the same temp file.

@@ -36,6 +36,47 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+/// Create a directory and any missing parents with mode `0700` on Unix.
+///
+/// Existing directories keep their permissions: this never chmods a path the
+/// user already manages. On non-Unix platforms it is a plain recursive create.
+pub fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
+    }
+}
+
+/// Write a new sensitive file with mode `0600` on Unix, refusing to overwrite an
+/// existing file (`create_new`). Creates missing parent directories with mode
+/// `0700` so configuration/bootstrap cannot leave insecure directories behind.
+pub fn write_new_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        create_private_dir_all(parent)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    Ok(())
+}
+
 /// A filesystem permission problem found during the startup check.
 #[derive(Debug, Clone)]
 pub struct PermissionIssue {

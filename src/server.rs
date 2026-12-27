@@ -662,27 +662,62 @@ fn bootstrap_admin(
     bootstrap_admin_inner(engine, config_master_key, allow_generation, None)
 }
 
+fn root_admin_exists(engine: &StorageEngine) -> bool {
+    for key_name in engine.list_keys(AUTH_SYSTEM_STREAM) {
+        if let Ok(Some(record)) = engine.get(AUTH_SYSTEM_STREAM, &key_name)
+            && let DataValue::String(json_str) = record.value
+            && let Ok(auth_rec) = serde_json::from_str::<AuthKeyRecord>(&json_str)
+            && auth_rec.role == "admin"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Bootstrap the first administrator after validation and listener binding.
+/// Authentication bootstrap key generation happens here (not during config
+/// loading), only when authentication is enabled and no administrator exists.
+/// A generated key file is removed again if persisting the administrator fails,
+/// so a failed startup cannot leave a credential the user never saw.
+fn bootstrap_admin_for_config(
+    engine: &StorageEngine,
+    config: &mut crate::config::AppConfig,
+    generated_auth_key_path: Option<&Path>,
+) -> crate::error::Result<()> {
+    if config.security.mode == "none" {
+        return Ok(());
+    }
+    let admin_exists = root_admin_exists(engine);
+    let generated = config
+        .ensure_auth_bootstrap_key(admin_exists)
+        .map_err(LivenError::Config)?;
+    let path = generated
+        .as_ref()
+        .map(|g| g.path.as_path())
+        .or(generated_auth_key_path);
+    let result = bootstrap_admin_inner(
+        engine,
+        config.security.master_key.as_deref(),
+        config.security.allow_auth_generation(),
+        path,
+    );
+    if let Err(e) = result {
+        if let Some(generated) = generated {
+            let _ = std::fs::remove_file(&generated.path);
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
 fn bootstrap_admin_inner(
     engine: &StorageEngine,
     config_master_key: Option<&str>,
     allow_generation: bool,
     generated_auth_key_path: Option<&Path>,
 ) -> crate::error::Result<()> {
-    let keys = engine.list_keys(AUTH_SYSTEM_STREAM);
-    let mut root_admin_exists = false;
-
-    for key_name in &keys {
-        if let Ok(Some(record)) = engine.get(AUTH_SYSTEM_STREAM, key_name)
-            && let DataValue::String(json_str) = record.value
-            && let Ok(auth_rec) = serde_json::from_str::<AuthKeyRecord>(&json_str)
-            && auth_rec.role == "admin"
-        {
-            root_admin_exists = true;
-            break;
-        }
-    }
-
-    if root_admin_exists {
+    if root_admin_exists(engine) {
         // Complete the boot sequence completely silently regarding credentials.
         return Ok(());
     }
@@ -729,6 +764,10 @@ fn bootstrap_admin_inner(
     // shown, and only in an interactive terminal. Never log the credential,
     // and never print supplied/existing credentials.
     if let Some(path) = generated_auth_key_path {
+        tracing::info!(
+            "Authentication bootstrap key generated at {} (separate from the at-rest encryption key)",
+            path.display()
+        );
         let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
         let mut out = std::io::stdout().lock();
         let _ = write_initial_admin_key_notice(&mut out, &raw_key, path, interactive);
@@ -770,6 +809,62 @@ fn write_initial_admin_key_notice<W: std::io::Write>(
     out.write_all(initial_admin_key_notice(key, path).as_bytes())?;
     out.flush()?;
     Ok(true)
+}
+
+/// Print the actionable startup summary. Key material is never included.
+fn log_startup_summary(
+    config: &crate::config::AppConfig,
+    db_addr: &str,
+    ui_addr: &str,
+    serve_ui: bool,
+) {
+    let environment = config.server.environment.trim();
+    tracing::info!("LivenDB {} (environment: {})", config.version, environment);
+    tracing::info!("Environment: {}", environment);
+    tracing::info!("Data directory: {}", config.storage.data_directory);
+    let authentication = if config.security.mode == "none" {
+        "disabled (security.mode = none)".to_string()
+    } else {
+        format!("enabled (security.mode = {})", config.security.mode)
+    };
+    tracing::info!("Authentication: {}", authentication);
+    let encryption_mode = config.effective_encryption_mode();
+    let encryption = if encryption_mode == "off" {
+        "disabled".to_string()
+    } else {
+        format!(
+            "enabled (mode = {}, provider = {})",
+            encryption_mode, config.security.encryption.provider
+        )
+    };
+    tracing::info!("Encryption: {}", encryption);
+    let integrity = if config.integrity.enabled {
+        format!(
+            "enabled (level = {}, external anchor = {})",
+            config.integrity.level,
+            config
+                .integrity
+                .external_anchor_path
+                .as_deref()
+                .unwrap_or("not configured")
+        )
+    } else {
+        "disabled".to_string()
+    };
+    tracing::info!("Integrity: {}", integrity);
+    tracing::info!("Native protocol: liven://{}", db_addr);
+    if serve_ui {
+        if config.server.allow_insecure_webui {
+            tracing::info!(
+                "Web UI: http://{} (trusted HTTPS reverse proxy mode; Secure cookies enabled)",
+                ui_addr
+            );
+        } else {
+            tracing::info!("Web UI: http://{}", ui_addr);
+        }
+    } else {
+        tracing::info!("Web UI: disabled");
+    }
 }
 
 fn load_certs(
@@ -854,7 +949,7 @@ pub async fn run_server(
 /// succeeds (interactive terminals only).
 pub async fn run_server_with_generated_auth_key(
     engine: Arc<StorageEngine>,
-    config: crate::config::AppConfig,
+    mut config: crate::config::AppConfig,
     run_ui: bool,
     generated_auth_key_path: Option<PathBuf>,
 ) -> crate::error::Result<()> {
@@ -886,61 +981,6 @@ pub async fn run_server_with_generated_auth_key(
         query_gate: Arc::new(tokio::sync::Semaphore::new(SERVER_READ_BLOCKING_PERMITS)),
         login_limiter: LoginRateLimiter::new(),
     });
-
-    if config.security.mode == "none" {
-        println!("\x1b[1;31m");
-        println!("########################################################################");
-        println!("# WARNING: SECURITY IS EXPLICITLY DISABLED.                            #");
-        println!("# LIVENDB IS OPEN TO UNAUTHENTICATED TRAFFIC.                          #");
-        println!("########################################################################");
-        println!("\x1b[0m");
-    } else {
-        // Bootstrap default-admin key if necessary
-        bootstrap_admin_inner(
-            &engine,
-            config.security.master_key.as_deref(),
-            config.security.allow_auth_generation(),
-            generated_auth_key_path.as_deref(),
-        )?;
-    }
-
-    // P12: Development mode warning banner
-    if config.security.mode == "none"
-        && (config.server.environment == "development" || config.server.environment == "test")
-    {
-        println!("┌─────────────────────────────────────────────┐");
-        println!("│  🔓 WARNING: Authentication is disabled.       │");
-        println!("│  LIVEN accepts all connections.             │");
-        println!("│  Set security.mode = auth_key in liven.toml │");
-        println!("│  before deploying to production.            │");
-        println!("└─────────────────────────────────────────────┘");
-    }
-
-    // Populate identity_cache on startup from database stream keys
-    {
-        let keys = engine.list_keys(AUTH_SYSTEM_STREAM);
-        let mut identity_cache = state.identity_cache.write().unwrap();
-        for k in keys {
-            if let Ok(Some(rec)) = engine.get(AUTH_SYSTEM_STREAM, &k)
-                && let DataValue::String(json_str) = rec.value
-                && let Ok(auth_rec) = serde_json::from_str::<AuthKeyRecord>(&json_str)
-                && auth_rec.status == "active"
-            {
-                let capabilities = crate::server::capabilities_for_role(&auth_rec.role);
-                let client_cn = auth_rec.key_id.clone();
-                identity_cache.insert(
-                    client_cn.clone(),
-                    ClientIdentity {
-                        client_cn,
-                        capabilities,
-                        allowed_tags: auth_rec.allowed_tags.clone(),
-                        auth_key_hash: auth_rec.auth_key.clone(),
-                        stream_rules: auth_rec.stream_rules.clone(),
-                    },
-                );
-            }
-        }
-    }
 
     // Background checker task to instantly locate and close connections when keys
     // are revoked or their role is changed.
@@ -1167,6 +1207,7 @@ pub async fn run_server_with_generated_auth_key(
     } else {
         format!("{}:{}", config.server.host, config.server.db_port)
     };
+    let ui_addr = format!("{}:{}", config.server.host, config.server.webui_port);
 
     let db_listener = match tokio::net::TcpListener::bind(&db_addr).await {
         Ok(l) => l,
@@ -1183,9 +1224,68 @@ pub async fn run_server_with_generated_auth_key(
             std::process::exit(1);
         }
     };
+    let ui_listener = if serve_ui {
+        match tokio::net::TcpListener::bind(&ui_addr).await {
+            Ok(l) => Some(l),
+            Err(e) => {
+                tracing::error!(
+                    "PORT COLLISION: Failed to bind Web UI to {}: {}",
+                    ui_addr,
+                    e
+                );
+                eprintln!(
+                    "PORT COLLISION: Failed to bind Web UI to {}: {}",
+                    ui_addr, e
+                );
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
 
-    info!("LIVEN listening on native wire scheme liven://{}", db_addr);
+    // Authentication bootstrap happens only after listeners have bound, so a
+    // subsequent startup failure cannot lose a freshly generated credential.
+    if config.security.mode == "none"
+        && !loopback_only
+        && !ztna_enabled
+        && std::env::var("LIVEN_ALLOW_INSECURE").as_deref() != Ok("1")
+    {
+        tracing::warn!(
+            "Authentication is disabled on non-loopback host '{}'; this configuration is unsafe",
+            config.server.host
+        );
+    }
+    bootstrap_admin_for_config(&engine, &mut config, generated_auth_key_path.as_deref())?;
 
+    // Populate identity_cache from database stream keys after bootstrap.
+    {
+        let keys = engine.list_keys(AUTH_SYSTEM_STREAM);
+        let mut identity_cache = state.identity_cache.write().unwrap();
+        for k in keys {
+            if let Ok(Some(rec)) = engine.get(AUTH_SYSTEM_STREAM, &k)
+                && let DataValue::String(json_str) = rec.value
+                && let Ok(auth_rec) = serde_json::from_str::<AuthKeyRecord>(&json_str)
+                && auth_rec.status == "active"
+            {
+                let capabilities = crate::server::capabilities_for_role(&auth_rec.role);
+                let client_cn = auth_rec.key_id.clone();
+                identity_cache.insert(
+                    client_cn.clone(),
+                    ClientIdentity {
+                        client_cn,
+                        capabilities,
+                        allowed_tags: auth_rec.allowed_tags.clone(),
+                        auth_key_hash: auth_rec.auth_key.clone(),
+                        stream_rules: auth_rec.stream_rules.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    log_startup_summary(&config, &db_addr, &ui_addr, serve_ui);
+    let version_for_ready = config.version.clone();
     let state_for_tcp = state.clone();
     // Connections still authenticating hold one of these slots as well as a
     // connection slot, so unauthenticated clients cannot use up every slot.
@@ -1845,32 +1945,12 @@ pub async fn run_server_with_generated_auth_key(
         active_guard.clear();
     }
 
-    if serve_ui {
-        let ui_addr = format!("{}:{}", config.server.host, config.server.webui_port);
-        let ui_listener = match tokio::net::TcpListener::bind(&ui_addr).await {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::error!(
-                    "PORT COLLISION: Failed to bind Web UI to {}: {}",
-                    ui_addr,
-                    e
-                );
-                eprintln!(
-                    "PORT COLLISION: Failed to bind Web UI to {}: {}",
-                    ui_addr, e
-                );
-                std::process::exit(1);
-            }
-        };
+    info!(
+        "Server ready — LivenDB {} accepting connections",
+        version_for_ready
+    );
 
-        if config.server.allow_insecure_webui {
-            info!(
-                "Liven Web UI listening on http://{} (trusted HTTPS reverse proxy mode; Secure cookies enabled)",
-                ui_addr
-            );
-        } else {
-            info!("Liven Web UI listening on http://{}", ui_addr);
-        }
+    if let Some(ui_listener) = ui_listener {
         let ui_server = axum::serve(
             ui_listener,
             ui_app.into_make_service_with_connect_info::<SocketAddr>(),

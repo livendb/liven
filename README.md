@@ -40,6 +40,18 @@
 
 Liven is a database built for data that moves. It ingests streaming data, transforms it on the fly, and stores it durably — all with a single pipeline query language. One binary.
 
+<p align="center">
+  <iframe
+    width="560"
+    height="315"
+    src="https://www.youtube.com/embed/BTOzZTyV-Lw"
+    title="LivenDB walkthrough"
+    frameborder="0"
+    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+    allowfullscreen
+  ></iframe>
+</p>
+
 ```sh
 # Install via crates.io (server binary)
 cargo install liven --features full
@@ -52,11 +64,11 @@ docker pull ghcr.io/livendb/liven:latest
 docker run -p 43121:43121 \
   -v liven-data:/var/lib/liven -v liven-anchor:/var/lib/liven-anchor ghcr.io/livendb/liven
 
-# Launch locally with integrity.external_anchor_path set outside the data directory
+# Zero-configuration local start (creates ~/.liven/{data,keys/master.key,anchor/latest.anchor})
 liven start
 ```
 
-On Linux and macOS the installer verifies the release checksum and installs under `~/.liven` unless run as root. Pass `--env development` for a local cleartext install. Production installs require OpenSSL and preserve an existing configuration and certificate files on upgrade.
+On Linux and macOS the installer verifies the release checksum and installs under `~/.liven` unless run as root. Pass `--env development` for a local cleartext install. Production installs require OpenSSL and preserve an existing configuration and certificate files on upgrade. A fresh local development database provisions its external integrity anchor automatically, enables at-rest encryption and integrity, binds to loopback and disables authentication. Production stays strict and fail-closed.
 
 ---
 
@@ -99,11 +111,13 @@ docker run -p 43121:43121 \
 cargo build --release --features full
 ./target/release/liven start
 # → Open http://localhost:43120
-# → With local generation, read the initial admin key from data/liven.key (keep it private).
+# → Repository auth_key config: a generated initial admin key is shown once interactively
+#   or stored in data/liven.key (0600, keep it private).
 
 # Insert and query via the embedded Web UI at http://localhost:43120
 
-# With the repository's auth_key configuration, supply a valid key
+# The repository's own liven.toml is project-local configuration with mode="auth_key".
+# Supply a valid key with it (a zero-configuration install disables auth on loopback):
 liven vibe --auth-key "<key>"
 
 # Tail a stream in real time
@@ -119,23 +133,23 @@ Add the dependency with the features you need:
 
 ```toml
 [dependencies]
-liven = "0.6.0"                        # embedded + integrity; add features = ["full"] for the server bundle
+liven = "0.7.0"                        # embedded + integrity; add features = ["full"] for the server bundle
 ```
 
 For a minimal embedded build with no server, TUI, or TLS:
 
 ```toml
 [dependencies]
-liven = { version = "0.6.0", default-features = false }      # core only
+liven = { version = "0.7.0", default-features = false }      # core only
 ```
 
 Select one of these alternatives:
 
 ```toml
 [dependencies]
-liven = { version = "0.6.0", default-features = false, features = ["tls"] }   # core + TLS
-liven = { version = "0.6.0", default-features = false, features = ["server", "tls"] }  # core + server + TLS
-liven = { version = "0.6.0", features = ["tui"] }  # embedded + integrity + TUI
+liven = { version = "0.7.0", default-features = false, features = ["tls"] }   # core + TLS
+liven = { version = "0.7.0", default-features = false, features = ["server", "tls"] }  # core + server + TLS
+liven = { version = "0.7.0", features = ["tui"] }  # embedded + integrity + TUI
 ```
 
 ---
@@ -581,9 +595,9 @@ session cookies are marked `Secure` in addition to `HttpOnly` and `SameSite=Lax`
 Client-supplied forwarding headers such as `X-Forwarded-Proto` are not trusted;
 the proxy-to-LivenDB hop must remain on a trusted network.
 
-### Master key
+### Keys
 
-The first admin credential defaults to `<data_directory>/liven.key` (mode 0600). Override with `LIVEN_SECURITY_MASTER_KEY` environment variable. Keys left at the pre-0.1.4 `./liven.key` location (including `/liven.key`) are still read with a migration warning.
+The authentication bootstrap key (which supplies the first admin credential) defaults to `<data_directory>/liven.key` (mode 0600) and is separate from the at-rest encryption master key (`~/.liven/keys/master.key` in the user layout, or `master.key` next to a project-local/explicit config). Override the auth key with `LIVEN_SECURITY_MASTER_KEY`. Keys left at the pre-0.1.4 `./liven.key` location (including `/liven.key`) are still read with a migration warning. No auth bootstrap key is generated when authentication is disabled or an administrator already exists.
 
 Under `[security.auth_key]`, omit `system_stream` or use exactly `"auth_keys"`;
 custom names fail validation. `allow_local_auto_generation` defaults to `true`.

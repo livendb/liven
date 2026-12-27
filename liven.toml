@@ -59,7 +59,9 @@ max_segment_size_mb = 1024
 # level = "tamper" additionally signs anchors with an Ed25519 key outside the
 # data directory (signing_key_path / signing_key_env) or a Vault Transit key.
 # Server mode requires external_anchor_path, and it must be outside the data
-# directory. Use a path on durable, separately-protected storage in production.
+# directory. New zero-configuration development databases get
+# ~/.liven/anchor/latest.anchor automatically; production and existing databases
+# must configure a durable, separately-protected path.
 enabled = true
 level = "corruption"
 anchor_interval = 1024
@@ -88,9 +90,9 @@ max_concurrent_streams = 32
 max_open_file_descriptors = 64
 
 # Primary-index budget in MiB.
-# If not set (or set to exactly 16), LIVEN auto-allocates 25% of detected
-# host RAM, clamped to 32 MiB..4096 MiB. The 4 GiB value is an auto-detect
-# ceiling, not a hard cap; an explicit larger value is accepted.
+# When omitted, LIVEN auto-allocates 25% of detected host RAM, clamped to
+# 32 MiB..4096 MiB. The 4 GiB value is an auto-detect ceiling, not a hard cap;
+# any explicit value is respected, including values above 4096 MiB.
 #
 # The budget charges len("stream:key") + 128 bytes per live key: a 64-byte
 # primary-index node and a 64-byte timestamp-index node. Actual RSS is slightly
@@ -151,9 +153,10 @@ check_interval_secs = 60
 #
 # At-rest encryption (see docs/threat-model.md and docs/vault-transit.md).
 # Default mode "auto": a brand-new data folder is encrypted, with the master key
-# created as master.key next to this file on first start (back it up: without
-# it the data cannot be read). An existing plaintext folder stays plaintext
-# until you set mode = "on".
+# created as master.key next to this file for project-local/explicit configs,
+# or ~/.liven/keys/master.key for the user layout (back it up: without it the
+# data cannot be read). An existing plaintext folder stays plaintext until you
+# set mode = "on".
 # [security.encryption]
 # mode = "auto"            # auto | off | on | required
 # provider = "local"       # local | vault

@@ -292,16 +292,26 @@ fi
 
 chmod +x "$BINARY_PATH"
 
-# Ensure directories exist
+# Ensure directories exist. Only newly created directories get 0700;
+# existing user-managed directories keep their permissions.
+CONFIG_DIR_WAS_NEW=false
+DATA_DIR_WAS_NEW=false
+LOG_DIR_WAS_NEW=false
+ANCHOR_DIR_WAS_NEW=false
+[ -d "$CONFIG_DIR" ] || CONFIG_DIR_WAS_NEW=true
+[ -d "$DATA_DIR" ] || DATA_DIR_WAS_NEW=true
+[ -d "$LOG_DIR" ] || LOG_DIR_WAS_NEW=true
+[ -d "$ANCHOR_DIR" ] || ANCHOR_DIR_WAS_NEW=true
 $USE_SUDO mkdir -p "$INSTALL_DIR"
 $USE_SUDO mkdir -p "$CONFIG_DIR"
+if [ "$CONFIG_DIR_WAS_NEW" = true ]; then $USE_SUDO chmod 700 "$CONFIG_DIR"; fi
 $USE_SUDO mkdir -p "$LOG_DIR"
-$USE_SUDO chmod 700 "$LOG_DIR"
+if [ "$LOG_DIR_WAS_NEW" = true ]; then $USE_SUDO chmod 700 "$LOG_DIR"; fi
 $USE_SUDO mkdir -p "$DATA_DIR"
-$USE_SUDO chmod 700 "$DATA_DIR"
+if [ "$DATA_DIR_WAS_NEW" = true ]; then $USE_SUDO chmod 700 "$DATA_DIR"; fi
 # The external integrity anchor must live outside the data directory.
 $USE_SUDO mkdir -p "$ANCHOR_DIR"
-$USE_SUDO chmod 700 "$ANCHOR_DIR"
+if [ "$ANCHOR_DIR_WAS_NEW" = true ]; then $USE_SUDO chmod 700 "$ANCHOR_DIR"; fi
 
 # Install binary
 $USE_SUDO cp "$BINARY_PATH" "$INSTALL_DIR/liven"
@@ -510,10 +520,26 @@ fi
 echo "✨ LIVEN ${VERSION} installation completed successfully!"
 echo "   Binary: $INSTALL_DIR/liven"
 echo "   Config: $CONFIG_DIR/liven.toml"
+echo "   Data:   $DATA_DIR"
+echo "   Anchor: $ANCHOR_DIR/latest.anchor"
 
 if [ "$SYSTEM_WIDE" = false ]; then
   echo ""
   echo "   Open a new terminal, or run: $SOURCE_CMD"
-  echo "   Then: liven start --config \"$CONFIG_DIR/liven.toml\""
-  echo "   Or run directly now: $INSTALL_DIR/liven start --config \"$CONFIG_DIR/liven.toml\""
+  echo "   Then: liven start"
+  echo "   (liven automatically loads $CONFIG_DIR/liven.toml)"
+  echo "   Or run directly now: $INSTALL_DIR/liven start"
+  if [ "$ENV" = production ]; then
+    echo ""
+    echo "   Production: authentication is enabled and TLS uses the generated certificates."
+    echo "   On first interactive start an initial admin key is generated, shown once,"
+    echo "   and stored in $DATA_DIR/liven.key (mode 0600)."
+  else
+    echo ""
+    echo "   Development: authentication is disabled for loopback (127.0.0.1) only."
+  fi
+else
+  echo ""
+  echo "   Start with: liven start --config \"/etc/liven/liven.toml\""
+  echo "   (the system-wide config lives in /etc/liven, not in a user home directory)"
 fi

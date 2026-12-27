@@ -1531,6 +1531,10 @@ pub struct StorageOptions {
     encrypt_metadata: bool,
     scan_threads: usize,
     cipher: Option<Arc<dyn Cipher>>,
+    /// Deferred cipher construction, resolved only after the data-directory
+    /// lock is held. Used by `liven start` so a losing concurrent process does
+    /// not create key-registry state before it discovers the directory is busy.
+    cipher_factory: Option<CipherFactory>,
     /// Benchmark/test only (feature `test-hooks`). `"always"` is the durable
     /// default; anything else skips the per-batch `sync_data`.
     #[cfg(feature = "test-hooks")]
@@ -1539,6 +1543,8 @@ pub struct StorageOptions {
     backup_root: Option<PathBuf>,
     shutdown_snapshot: bool,
 }
+
+type CipherFactory = Arc<dyn Fn(&Path) -> crate::error::Result<Arc<dyn Cipher>> + Send + Sync>;
 
 impl std::fmt::Debug for StorageOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1549,6 +1555,7 @@ impl std::fmt::Debug for StorageOptions {
             .field("format_version", &self.format_version)
             .field("encryption_mode", &self.encryption_mode)
             .field("cipher", &self.cipher.is_some())
+            .field("cipher_factory", &self.cipher_factory.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -1576,6 +1583,7 @@ impl StorageOptions {
             encrypt_metadata: false,
             scan_threads: 0,
             cipher: None,
+            cipher_factory: None,
             #[cfg(feature = "test-hooks")]
             sync_mode: "always".to_string(),
             integrity: IntegrityOptions::default(),
@@ -1690,6 +1698,17 @@ impl StorageOptions {
         self
     }
 
+    /// Install a deferred cipher constructor. It runs only after the exclusive
+    /// data-directory lock is held, so initialization cannot create key
+    /// registry files before another process has been ruled out.
+    pub fn cipher_factory<F>(mut self, factory: F) -> Self
+    where
+        F: Fn(&Path) -> crate::error::Result<Arc<dyn Cipher>> + Send + Sync + 'static,
+    {
+        self.cipher_factory = Some(Arc::new(factory));
+        self
+    }
+
     /// Hide the metadata prefix (stream, key and namespace components) inside
     /// the envelope as well. Off by default: cleartext metadata lets recovery
     /// index without decrypting.
@@ -1755,6 +1774,7 @@ impl StorageOptions {
             self.encrypt_metadata,
             self.scan_threads,
             self.cipher,
+            self.cipher_factory,
             {
                 #[cfg(feature = "test-hooks")]
                 {
@@ -2197,6 +2217,7 @@ impl StorageEngine {
             false,
             0,
             None,
+            None,
             "always".to_string(),
             IntegrityOptions::default(),
         )
@@ -2224,6 +2245,7 @@ impl StorageEngine {
         encrypt_metadata: bool,
         scan_threads: usize,
         cipher: Option<Arc<dyn Cipher>>,
+        cipher_factory: Option<CipherFactory>,
         sync_mode: String,
         integrity_options: IntegrityOptions,
     ) -> crate::error::Result<Self> {
@@ -2232,7 +2254,7 @@ impl StorageEngine {
                 "storage.format_version = {format_version}: only 1 and 2 are supported"
             )));
         }
-        if encryption_mode.encrypts_writes() && cipher.is_none() {
+        if encryption_mode.encrypts_writes() && cipher.is_none() && cipher_factory.is_none() {
             return Err(LivenError::Config(
                 "encryption_mode requires a cipher, but none was configured".to_string(),
             ));
@@ -2248,6 +2270,16 @@ impl StorageEngine {
         let dir_lock = lock_data_dir(&path)?;
         ensure_shred_log(&path)?;
         let integrity_open = Integrity::open(&path, &integrity_options)?;
+        let cipher = match (cipher, cipher_factory) {
+            (Some(cipher), _) => Some(cipher),
+            (None, Some(factory)) => Some(factory(&path)?),
+            (None, None) => None,
+        };
+        if encryption_mode.encrypts_writes() && cipher.is_none() {
+            return Err(LivenError::Config(
+                "encryption_mode requires a cipher, but none was configured".to_string(),
+            ));
+        }
         let integrity = integrity_open.manager;
         let integrity_status = Arc::new(RwLock::new(integrity_open.status));
 

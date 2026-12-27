@@ -9,7 +9,7 @@
 #   curl --proto '=https' --tlsv1.2 -sSfL https://livendb.com/install | sh
 #   curl ... | sh -s -- --dir ~/.local/bin          # custom install dir
 #   curl ... | sh -s -- --no-service                 # skip systemd/launchd
-#   curl ... | sh -s -- --version v0.6.0            # specific release tag
+#   curl ... | sh -s -- --version v0.7.0            # specific release tag
 #
 # Environment variables:
 #   LIVEN_VERSION    — release tag (default: latest)
@@ -150,6 +150,14 @@ fi
 # ── Install ───────────────────────────────────────────────────────────
 
 echo "Installing to ${INSTALL_DIR}..."
+case "${INSTALL_DIR}" in
+  "${HOME}"/.liven/*)
+    if [ ! -d "${HOME}/.liven" ]; then
+      mkdir -p "${HOME}/.liven"
+      chmod 700 "${HOME}/.liven"
+    fi
+    ;;
+esac
 mkdir -p "${INSTALL_DIR}"
 cp "${BINARY}" "${INSTALL_DIR}/liven"
 chmod 755 "${INSTALL_DIR}/liven"
@@ -271,7 +279,13 @@ echo "  Start server:  liven start"
 echo "  Check status:  liven status"
 echo "  Open web UI:   http://localhost:43120"
 echo ""
-echo "  On first start, an admin auth key is printed to stdout."
-echo "  Save it securely — it will never be shown again."
+echo "  No configuration is required for local development: liven start creates"
+echo "  ~/.liven/data, ~/.liven/keys/master.key and ~/.liven/anchor/latest.anchor."
+echo "  Local development binds to 127.0.0.1 and disables authentication by default."
+echo ""
+echo "  For production, create ~/.liven/liven.toml with environment = \"production\""
+echo "  and authentication/TLS settings. When authentication is enabled for a new"
+echo "  database, an initial admin key is generated, stored in data/liven.key (0600),"
+echo "  and shown once on an interactive terminal."
 echo ""
 echo "  Docs: https://github.com/${REPO}"

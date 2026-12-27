@@ -3,6 +3,76 @@
 All notable changes to LivenDB are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow semver.
 
+## [0.7.0]
+
+Zero-configuration first-run startup, deterministic configuration discovery,
+secure bootstrap permissions, and clearer startup diagnostics. No storage,
+query, wire-protocol, or SDK API changes; no migration is required for existing
+configured deployments.
+
+### Added
+
+- Zero-configuration `liven start`: a new user needs no config file, data
+directory, encryption key, or integrity anchor. Defaults resolve to the stable
+user layout `~/.liven/{data,keys/master.key,anchor/latest.anchor}`,
+independent of the working directory.
+- Automatic external integrity anchor provisioning for genuinely new local
+development databases. Existing databases keep their configured anchor and
+fail closed if it is missing; production never auto-provisions.
+- Deterministic configuration discovery: environment overrides > explicit
+`--config`/`LIVEN_CONFIG` > project-local `liven.toml`/`liven.conf` > user
+`~/.liven/liven.toml` > built-in defaults. Explicit configs do not inherit
+unrelated project-local or user settings.
+- Release smoke test covering install, zero-config startup, Web API
+insert/retrieve, stop/restart persistence, and key/anchor reuse.
+- First-run startup regression suite covering configuration precedence,
+environment aliases, secure permissions, anchor/key lifecycle, production
+strictness, concurrent startup, interrupted bootstrap, and restart persistence.
+
+### Changed
+
+- `liven start` loads configuration without side effects, validates
+  configuration/security before persisting bootstrap files, takes the data
+directory lock before cipher initialization, and creates the authentication
+bootstrap key and first administrator only after listeners bind. A failed bind
+no longer leaves an unshown credential; bootstrap failure rolls back a newly
+created `liven.key`.
+- Authentication bootstrap key generation is skipped when authentication is
+  disabled or an administrator already exists.
+- New data, key, and integrity anchor directories are created with `0700` on
+  Unix and sensitive key files with `0600`; existing user-managed directory
+  permissions are preserved.
+- Startup summary clearly reports version, environment, resolved data directory,
+  authentication mode, encryption status, integrity status, native address,
+  Web UI address, and `Server ready` after initialization and listener binding.
+  At-rest encryption keys, authentication bootstrap keys, and integrity anchors
+  are distinguished in logs; internal key-loading details moved to `debug`.
+- Automatic index RAM budget logs show the automatic 4096 MiB ceiling (for
+  example `4096 MiB (automatic, capped from 6144 MiB)`); explicit budgets are
+  always respected, including values above 4096 MiB and the legacy `16` value.
+- Both installers now document the working `liven start` flow, correct
+  authentication bootstrap messaging, and preserve existing config/security
+  material. User config is auto-discovered from `~/.liven/liven.toml`.
+
+### Fixed
+
+- Documented `LIVEN_` and `LIVENDB_` environment overrides now work
+  (`LIVEN_SECURITY__MODE`, `LIVEN_LIMITS__MAX_INDEX_RAM_MB`, and nested keys).
+  Legacy `LIVEN__` / `LIVENDB__` prefixes remain accepted with deterministic
+  alias precedence.
+- Environment-variable presence detection no longer overwrites explicitly
+  configured security modes or memory budgets with automatic defaults.
+- Legacy no-config `./data` databases now produce actionable migration guidance
+  instead of silently starting a new empty database in `~/.liven/data`.
+- Existing `~/.liven/master.key` installations reuse the legacy at-rest key
+  location rather than silently creating a new key.
+
+### Compatibility
+
+- Existing configured deployments, storage format, query semantics, wire
+  protocol, and SDK APIs are unchanged. Existing explicit/project-local config
+  discovery and legacy `./liven.key` / `/liven.key` locations remain supported.
+
 ## [0.6.0]
 
 Hardened administrator-key bootstrap output, a native Rust client TLS and

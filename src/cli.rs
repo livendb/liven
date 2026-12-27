@@ -167,32 +167,18 @@ fn build_storage_options(
         options = options.backup_root(config.backup.root.trim());
     }
 
-    let encryption_mode = liven::cipher::EncryptionMode::parse(&config.effective_encryption_mode())
-        .unwrap_or(liven::cipher::EncryptionMode::Off);
-    if encryption_mode.encrypts_writes() {
-        #[cfg(feature = "crypto")]
-        {
-            let cipher = open_configured_cipher(config, data_directory)?;
-            options = options
-                .encryption_mode(encryption_mode)
-                .encrypt_metadata(config.security.encryption.encrypt_metadata)
-                .cipher(cipher);
-        }
-        #[cfg(not(feature = "crypto"))]
-        {
-            return Err(
-                "security.encryption.mode requires a build with the 'crypto' feature".into(),
-            );
-        }
-    }
-
+    // Validate the integrity anchor requirement before opening any key
+    // material, so a configuration error cannot create bootstrap files.
     let mut integrity_options = config
         .integrity_options()
         .map_err(|e| format!("integrity: {e}"))?;
     if require_external_anchor && config.integrity.enabled {
         let Some(anchor) = config.integrity.external_anchor_path.as_ref() else {
             return Err(
-                "server mode requires an external integrity anchor. Add this to liven.toml:\n\n[integrity]\nexternal_anchor_path = \"/var/lib/liven-anchor/latest.anchor\"\n\nThe path must be outside the data directory."
+                "server mode requires an external integrity anchor. Configure \
+                 [integrity] external_anchor_path (outside the data directory). A new local \
+                 development database gets one automatically; an existing database keeps its \
+                 configured anchor."
                     .into(),
             );
         };
@@ -208,6 +194,28 @@ fn build_storage_options(
         integrity_options.require_external_anchor = true;
     }
     options = options.integrity(integrity_options);
+
+    let encryption_mode = liven::cipher::EncryptionMode::parse(&config.effective_encryption_mode())
+        .unwrap_or(liven::cipher::EncryptionMode::Off);
+    if encryption_mode.encrypts_writes() {
+        #[cfg(feature = "crypto")]
+        {
+            let config_for_cipher = config.clone();
+            options = options
+                .encryption_mode(encryption_mode)
+                .encrypt_metadata(config.security.encryption.encrypt_metadata)
+                .cipher_factory(move |data_dir: &Path| {
+                    open_configured_cipher(&config_for_cipher, &data_dir.to_string_lossy())
+                        .map_err(liven::error::LivenError::Config)
+                });
+        }
+        #[cfg(not(feature = "crypto"))]
+        {
+            return Err(
+                "security.encryption.mode requires a build with the 'crypto' feature".into(),
+            );
+        }
+    }
     Ok(options)
 }
 
@@ -1420,11 +1428,17 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let (config, generated_auth_key_path) = load_config_with_metadata(&args)?;
+            // Validate configuration and security requirements before creating
+            // any directory, key, or integrity bootstrap state.
+            config
+                .validate_server()
+                .map_err(|e| format!("configuration error: {e}"))?;
             // A fresh database cannot already contain an administrator. Existing
             // databases are checked after recovery, not by the presence of a key file.
             if config.security.mode == "auth_key"
                 && config.security.master_key.is_none()
-                && !liven::config::contains_segments(Path::new(&config.storage.data_directory))
+                && !config.security.allow_auth_generation()
+                && !liven::config::database_has_state(Path::new(&config.storage.data_directory))
             {
                 return Err("security.auth_key.allow_local_auto_generation = false: provision LIVEN_SECURITY_MASTER_KEY or a local liven.key before starting a new database".into());
             }

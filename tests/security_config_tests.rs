@@ -582,13 +582,12 @@ fn supplied_bootstrap_key_is_not_printed() {
 #[test]
 fn startup_keeps_bootstrap_and_encryption_credentials_out_of_redirected_output() {
     use base64::Engine;
-    use std::{fs, net::TcpListener, process::Command};
+    use std::fs;
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
 
-    // Binding happens after bootstrap. Hold an isolated loopback port so the
-    // child exits deterministically without leaving a running server.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let start = |dir: &std::path::Path, generate: bool, environment_key: Option<&str>| {
+    let write_config = |dir: &std::path::Path, port: u16, generate: bool| {
         fs::write(
             dir.join("custom.toml"),
             format!(
@@ -601,23 +600,71 @@ fn startup_keeps_bootstrap_and_encryption_credentials_out_of_redirected_output()
             ),
         )
         .unwrap();
+    };
+    let run_failing = |dir: &std::path::Path, port: u16, generate: bool, env_key: Option<&str>| {
+        write_config(dir, port, generate);
         let mut command = Command::new(env!("CARGO_BIN_EXE_liven"));
         command
             .current_dir(dir)
             .env_clear()
             .args(["start", "--config", "custom.toml", "--no-ui"]);
-        if let Some(key) = environment_key {
+        if let Some(key) = env_key {
             command.env("LIVEN_SECURITY_MASTER_KEY", key);
         }
         let output = command.output().unwrap();
-        assert!(!output.status.success());
+        let combined = [output.stdout, output.stderr].concat();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&combined).into_owned(),
+        )
+    };
+
+    // A bind failure happens before authentication bootstrap: no liven.key or
+    // administrator credential may be created for a startup that never served.
+    let dir = tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (success, first) = run_failing(dir.path(), port, true, None);
+    assert!(!success);
+    assert!(first.contains("PORT COLLISION"));
+    assert!(!dir.path().join("data/liven.key").exists());
+    assert!(!first.contains("Initial administrator key generated"));
+    drop(listener);
+
+    // `start` with a free port: capture output while the non-interactive child
+    // serves, then stop it and inspect redirected output for secret leakage.
+    let start_ok = |dir: &std::path::Path, port: u16| {
+        write_config(dir, port, true);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_liven"))
+            .current_dir(dir)
+            .env_clear()
+            .args(["start", "--config", "custom.toml", "--no-ui"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let _ = child.kill();
+        let output = child.wait_with_output().unwrap();
         let combined = [output.stdout, output.stderr].concat();
         String::from_utf8_lossy(&combined).into_owned()
     };
 
     let dir = tempdir().unwrap();
-    let first = start(dir.path(), true, None);
-    assert!(first.contains("PORT COLLISION"));
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let first = start_ok(dir.path(), port);
+    assert!(first.contains("Server ready"), "{first}");
     let auth_path = dir.path().join("data/liven.key");
     let auth_key = fs::read_to_string(&auth_path).unwrap();
     let encryption_key = fs::read(dir.path().join("master.key")).unwrap();
@@ -636,8 +683,8 @@ fn startup_keeps_bootstrap_and_encryption_credentials_out_of_redirected_output()
             0o600
         );
     }
-    let second = start(dir.path(), true, None);
-    assert!(second.contains("PORT COLLISION"));
+    let second = start_ok(dir.path(), port);
+    assert!(second.contains("Server ready"), "{second}");
     for output in [&first, &second] {
         assert!(!output.contains("Initial administrator key generated"));
         assert!(!output.contains(auth_key.trim()));
@@ -655,19 +702,32 @@ fn startup_keeps_bootstrap_and_encryption_credentials_out_of_redirected_output()
             1
         );
     }
-    assert_eq!(second.matches("master key loaded from").count(), 1);
+    assert_eq!(
+        second
+            .matches("Authentication bootstrap key loaded from")
+            .count(),
+        1,
+        "{second}"
+    );
     assert!(fs::read_to_string(&auth_path).unwrap() == auth_key);
 
+    // Supplied key: no local file and no secret in output.
     let dir = tempdir().unwrap();
     let supplied = "disposable-environment-credential";
-    let output = start(dir.path(), true, Some(supplied));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (success, output) = run_failing(dir.path(), port, true, Some(supplied));
+    assert!(!success);
     assert!(output.contains("PORT COLLISION"));
     assert!(!output.contains(supplied));
     assert!(!output.contains("Initial administrator key generated"));
     assert!(!dir.path().join("data/liven.key").exists());
 
     let dir = tempdir().unwrap();
-    let output = start(dir.path(), false, None);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (success, output) = run_failing(dir.path(), port, false, None);
+    assert!(!success);
     assert!(output.contains("allow_local_auto_generation = false"));
     assert!(!output.contains("PORT COLLISION"));
     assert!(!dir.path().join("data/liven.key").exists());
@@ -675,42 +735,26 @@ fn startup_keeps_bootstrap_and_encryption_credentials_out_of_redirected_output()
 
 #[cfg(feature = "server")]
 #[test]
-fn failed_local_key_persistence_rejects_config_load() {
-    const MARKER: &str = "RC_KEY_PERSISTENCE_CHILD";
-    if std::env::var_os(MARKER).is_some() {
-        let err = AppConfig::load_from(Some(std::path::Path::new("custom.toml")))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("could not persist liven.key"), "{err}");
-        return;
-    }
+fn failed_local_key_persistence_reports_bootstrap_error_without_creating_directories() {
     let dir = tempdir().unwrap();
     let blocker = dir.path().join("not-a-directory");
     std::fs::write(&blocker, "file").unwrap();
+    let config_path = dir.path().join("custom.toml");
     std::fs::write(
-        dir.path().join("custom.toml"),
+        &config_path,
         format!(
-            "[storage]\ndata_directory = {:?}\n[security]\nmode = \"auth_key\"\n",
+            "[storage]\ndata_directory = {:?}\n[security]\nmode = \"auth_key\"\n[integrity]\nenabled = false\n",
             blocker.join("db")
         ),
     )
     .unwrap();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .current_dir(dir.path())
-        .env_clear()
-        .env(MARKER, "1")
-        .args([
-            "--exact",
-            "failed_local_key_persistence_rejects_config_load",
-            "--nocapture",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    let mut config = AppConfig::load_from(Some(&config_path)).unwrap();
+    // Configuration loading is side-effect free; bootstrap persistence happens
+    // only when the server initializes authentication.
+    assert!(!blocker.join("db").exists());
+    let err = config
+        .ensure_auth_bootstrap_key(false)
+        .expect_err("persisting liven.key under a file must fail");
+    assert!(err.contains("could not persist liven.key"), "{err}");
     assert!(!blocker.join("db").exists());
 }
